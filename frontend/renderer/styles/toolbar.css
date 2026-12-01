@@ -1,0 +1,67 @@
+.tab-content-toolbar {
+    display: flex;
+    gap: 8px;
+    padding: 4px 10px;
+    align-items: center;
+    position: sticky;
+    top: 26px;
+    z-index: 2;
+    background: var(--main);
+    border-radius: 0;
+}
+.tab-content-toolbar .toolbar-btn {
+    background: none;
+    border: none;
+    color: var(--text);
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 4px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background 0.2s;
+}
+.tab-content-toolbar .toolbar-btn:hover {
+    background-color: var(--highlight);
+}
+.tab-content-toolbar .toolbar-btn i,
+.tab-content-toolbar .toolbar-btn [class^="bi-"],
+.tab-content-toolbar .toolbar-btn [class*=" bi-"] {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    width: 1em;
+    height: 1em;
+    margin: 0;
+    padding: 0;
+    font-size: 12px;
+    line-height: 1;
+}
+
+.tab-content-toolbar .toolbar-btn i::before,
+.tab-content-toolbar .toolbar-btn [class^="bi-"]::before,
+.tab-content-toolbar .toolbar-btn [class*=" bi-"]::before {
+    display: block;
+    width: 1em;
+    height: 1em;
+    line-height: 1;
+    text-align: center;
+    vertical-align: 0;
+}
+.tab-content-toolbar .toolbar-btn:disabled {
+    opacity: 0.35;
+    cursor: not-allowed;
+}
+.tab-content-toolbar .toolbar-btn:disabled:hover {
+    background: none;
+}
+.tab-content-toolbar .toolbar-sep {
+    width: 1px;
+    height: 16px;
+    background: var(--border);
+}
+.tab-content-toolbar .toolbar-btn.settings {
+    /* far right */
+    margin-left: auto;
+    margin-right: 5px;
+}

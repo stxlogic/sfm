@@ -1,0 +1,27 @@
+{
+  "name": "electron-file-manager-tauri",
+  "private": true,
+  "version": "2.2.0",
+  "scripts": {
+    "build:bridge": "esbuild frontend/bridge.js --bundle --platform=browser --target=es2020 --outfile=frontend/renderer/tauri-bridge.js",
+    "pretauri": "npm run build:bridge",
+    "tauri": "tauri",
+    "predev": "npm run build:bridge",
+    "dev": "tauri dev",
+    "predev:standalone": "npm run build:bridge",
+    "dev:standalone": "cargo run --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol",
+    "dev:graphics-safe": "WEBKIT_DISABLE_DMABUF_RENDERER=1 npm run dev:standalone",
+    "prebuild": "npm run build:bridge",
+    "build": "tauri build",
+    "pretest:renderer": "npm run build:bridge",
+    "test:renderer": "playwright test tests/renderer.spec.js"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.65.0",
+    "@tauri-apps/cli": "^2",
+    "esbuild": "^0.28.2"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2.12.4"
+  }
+}

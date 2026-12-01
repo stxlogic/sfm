@@ -1,0 +1,2480 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod common;
+#[cfg(target_os = "linux")]
+mod workers;
+
+use serde::{Deserialize, Serialize};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use tauri::ipc::Channel;
+use tauri::{Manager, State, Url, WebviewWindow, WebviewWindowBuilder};
+
+/**
+ * Checks if the given URL is considered trusted for navigation.
+ * In development mode, it also considers the development URL as trusted.
+ *
+ * # Arguments
+ * * `url` - The URL to check.
+ * * `dev_url` - The optional development URL to consider as trusted.
+ *
+ * # Returns
+ * * `true` if the URL is trusted, `false` otherwise.
+ */
+fn is_trusted_navigation(url: &Url, dev_url: Option<&Url>) -> bool {
+    is_trusted_navigation_for_mode(url, dev_url, cfg!(dev))
+}
+
+/**
+ * Checks if the given URL is considered trusted for navigation for a specific mode.
+ *
+ * # Arguments
+ * * `url` - The URL to check.
+ * * `dev_url` - The optional development URL to consider as trusted.
+ * * `development` - A boolean indicating if the application is in development mode.
+ *
+ * # Returns
+ * * `true` if the URL is trusted, `false` otherwise.
+ */
+fn is_trusted_navigation_for_mode(url: &Url, dev_url: Option<&Url>, development: bool) -> bool {
+    let packaged_origin = if cfg!(windows) {
+        url.scheme() == "http" && url.host_str() == Some("tauri.localhost")
+    } else {
+        url.scheme() == "tauri" && url.host_str() == Some("localhost")
+    };
+    let dev_origin = development
+        && dev_url.is_some_and(|configured| {
+            configured.scheme() == "http"
+                && matches!(
+                    configured.host_str(),
+                    Some("127.0.0.1" | "localhost" | "[::1]")
+                )
+                && configured.username().is_empty()
+                && configured.password().is_none()
+                && configured.path() == "/"
+                && configured.query().is_none()
+                && url.origin() == configured.origin()
+        });
+    (packaged_origin && url.port().is_none() || dev_origin)
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.path() == "/renderer/index.html"
+        && url.query().is_none()
+}
+
+/**
+ * Validates if the caller window is trusted for executing commands.
+ *
+ * # Arguments
+ * * `window` - The webview window to validate.
+ *
+ * # Returns
+ * * `Ok(())` if the window is trusted, `Err` with an error message otherwise.
+ */
+fn validate_caller(window: &WebviewWindow) -> Result<(), String> {
+    let url = window.url().map_err(|error| error.to_string())?;
+    if window.label() == "main"
+        && is_trusted_navigation(&url, window.app_handle().config().build.dev_url.as_ref())
+    {
+        Ok(())
+    } else {
+        Err("Command denied for this window".to_owned())
+    }
+}
+
+/**
+ * Validates if the given path is a valid absolute local path.
+ *
+ * # Arguments
+ * * `path` - The local path to validate.
+ *
+ * # Returns
+ * * `Ok(())` if the path is valid, `Err` with an error message otherwise.
+ */
+fn validate_local_path(path: &str) -> Result<(), String> {
+    if path.len() > 65_536 || path.contains('\0') || !Path::new(path).is_absolute() {
+        return Err("Expected an absolute local path".to_owned());
+    }
+    Ok(())
+}
+/**
+ * Validates if the given entry name is a valid single file or folder name.
+ *
+ * # Arguments
+ * * `name` - The entry name to validate.
+ *
+ * # Returns
+ * * `Ok(())` if the entry name is valid, `Err` with an error message otherwise.
+ */
+fn validate_entry_name(name: &str) -> Result<(), String> {
+    let mut components = Path::new(name).components();
+    if name.is_empty()
+        || name.len() > 65_536
+        || name.contains('\0')
+        || !matches!(components.next(), Some(Component::Normal(value)) if value == std::ffi::OsStr::new(name))
+        || components.next().is_some()
+    {
+        return Err("Expected a single file or folder name".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        if name.ends_with(['.', ' '])
+            || name
+                .chars()
+                .any(|character| character.is_control() || "<>:\"/\\|?*".contains(character))
+            || [
+                "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+                "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
+                "LPT9",
+            ]
+            .contains(&stem.as_str())
+        {
+            return Err("Invalid Windows file or folder name".to_owned());
+        }
+    }
+    Ok(())
+}
+
+/**
+ * Represents the collection of active delete jobs.
+ */
+#[derive(Default)]
+struct DeleteJobs {
+    next_id: AtomicU64,
+    active: Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>,
+    close_requested: AtomicBool,
+}
+
+/**
+ * Represents the collection of active copy jobs.
+ */
+#[derive(Default)]
+struct CopyJobs {
+    next_id: AtomicU64,
+    active: Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>,
+    close_requested: AtomicBool,
+}
+
+/**
+ * Methods for managing copy jobs.
+ */
+impl CopyJobs {
+    fn cancel_before_close(&self) -> bool {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if active.is_empty() {
+            return false;
+        }
+        self.close_requested.store(true, Ordering::Release);
+        for flag in active.values() {
+            flag.store(true, Ordering::Release);
+        }
+        true
+    }
+}
+
+/**
+ * Methods for managing delete jobs.
+ */
+impl DeleteJobs {
+    fn cancel_before_close(&self) -> bool {
+        // Keep the window alive until the worker has reported its partial result.
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if active.is_empty() {
+            return false;
+        }
+        self.close_requested.store(true, Ordering::Release);
+        for flag in active.values() {
+            flag.store(true, Ordering::Release);
+        }
+        true
+    }
+}
+
+/**
+ * Represents the different phases of a delete operation on Linux.
+ */
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+enum DeleteEvent {
+    Scanning {
+        count: usize,
+    },
+    Deleting {
+        removed: usize,
+        total: usize,
+    },
+    Finished {
+        result: workers::delete_worker::DeleteResult,
+    },
+    Failed {
+        message: String,
+        cancelled: bool,
+    },
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Serialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+enum CopyEvent {
+    Copying {
+        count: usize,
+        bytes: u64,
+        #[serde(rename = "totalBytes")]
+        total_bytes: Option<u64>,
+        #[serde(rename = "totalEntries")]
+        total_entries: Option<usize>,
+    },
+    Finished {
+        result: workers::copy_worker::CopyResult,
+        entries: Vec<common::libfs::FileEntry>,
+        #[serde(rename = "entryFailures")]
+        entry_failures: Vec<String>,
+    },
+    Failed {
+        message: String,
+        cancelled: bool,
+    },
+}
+
+/**
+ * Checks if the copy operation is supported on the current platform.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ *
+ * # Returns
+ * * `Ok(true)` if copy is supported, `Ok(false)` otherwise.
+ * * `Err` with an error message if the caller is not trusted.
+ */
+#[tauri::command]
+fn copy_supported(window: WebviewWindow) -> Result<bool, String> {
+    validate_caller(&window)?;
+    Ok(cfg!(target_os = "linux"))
+}
+
+/**
+ * Starts a copy operation with the specified sources, destination, and options.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `queue` - The operation queue to manage concurrent operations.
+ * * `jobs` - The shared state for copy jobs.
+ * * `sources` - The list of source paths to copy.
+ * * `destination` - The destination path for the copy operation.
+ * * `overwrites` - Optional list of overwrite choices for conflicting files.
+ * * `move_sources` - Optional flag indicating whether to move the sources instead of copying.
+ * * `archive` - Optional archive operation that uses the same path reservations and progress channel.
+ * * `progress` - The channel to report progress events.
+ *
+ * # Returns
+ * * `Ok(id)` with the ID of the started copy job.
+ * * `Err` with an error message if the operation could not be started.
+ */
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn start_copy(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    jobs: State<'_, Arc<CopyJobs>>,
+    sources: Vec<String>,
+    destination: String,
+    overwrites: Option<Vec<workers::copy_worker::CopyConflict>>,
+    move_sources: Option<bool>,
+    archive: Option<workers::archive_worker::ArchiveMode>,
+    progress: Channel<CopyEvent>,
+) -> Result<String, String> {
+    validate_caller(&window)?;
+    validate_local_path(&destination)?;
+    if sources.is_empty() || sources.len() > 100_000 {
+        return Err("Invalid copy selection".to_owned());
+    }
+    let mut unique = std::collections::HashSet::new();
+    for source in &sources {
+        validate_local_path(source)?;
+        if !unique.insert(source) {
+            return Err("Duplicate copy entry".to_owned());
+        }
+    }
+    let overwrites = overwrites.unwrap_or_default();
+    if archive.is_some()
+        && (move_sources.unwrap_or(false)
+            || overwrites.len() > 1
+            || overwrites
+                .first()
+                .is_some_and(|choice| choice.source != sources[0]))
+    {
+        return Err("Invalid archive operation options".to_owned());
+    }
+    if overwrites.len() > sources.len() {
+        return Err("Invalid copy conflict selection".to_owned());
+    }
+    let mut choices = std::collections::HashSet::new();
+    for choice in &overwrites {
+        validate_local_path(&choice.destination)?;
+        if !unique.contains(&choice.source)
+            || !choices.insert(&choice.source)
+            || choice.expected.len() > 512
+        {
+            return Err("Invalid copy conflict choice".to_owned());
+        }
+    }
+    let (permit, destinations) = {
+        use common::operation_queue::PathAccess;
+        let queue = queue.inner().clone();
+        let destination = destination.clone();
+        let sources = sources.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let directory = Path::new(&destination);
+            let destinations = if let Some(mode) = archive {
+                let canonical = directory
+                    .canonicalize()
+                    .map_err(|error| error.to_string())?;
+                vec![workers::archive_worker::destination(
+                    mode, &sources, &canonical,
+                )?]
+            } else {
+                workers::copy_worker::planned_destinations(&sources, directory)
+                    .map_err(|error| error.to_string())?
+            };
+            let mut paths =
+                vec![PathAccess::transfer_directory(directory).map_err(|error| error.to_string())?];
+            for target in &destinations {
+                let name = target.file_name().ok_or("Invalid transfer target")?;
+                paths.push(
+                    PathAccess::entry(&directory.join(name), true)
+                        .map_err(|error| error.to_string())?,
+                );
+            }
+            for source in sources {
+                paths.push(
+                    PathAccess::entry(Path::new(&source), move_sources.unwrap_or(false))
+                        .map_err(|error| format!("{source}: {error}"))?,
+                );
+            }
+            Ok::<_, String>((queue.try_start_paths(paths)?, destinations))
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let id = jobs.next_id.fetch_add(1, Ordering::Relaxed);
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = jobs
+            .active
+            .lock()
+            .map_err(|_| "Copy state unavailable".to_owned())?;
+        if jobs.close_requested.load(Ordering::Acquire) {
+            return Err("The window is closing".to_owned());
+        }
+        active.insert(id, Arc::clone(&flag));
+    }
+    let jobs = Arc::clone(&jobs);
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            use workers::copy_worker::TransferProgress;
+            let mut estimate = None;
+            let (mut count, mut bytes) = (0, 0u64);
+            let mut last_update = None::<std::time::Instant>;
+            let result = if let Some(mode) = archive {
+                let target = &destinations[0];
+                match workers::archive_worker::run(
+                    mode,
+                    &sources,
+                    target.parent().unwrap(),
+                    target,
+                    &overwrites,
+                    &flag,
+                    |[count, bytes, total_bytes, total_entries]| {
+                        if progress
+                            .send(CopyEvent::Copying {
+                                count: count as usize,
+                                bytes,
+                                total_bytes: Some(total_bytes),
+                                total_entries: Some(total_entries as usize),
+                            })
+                            .is_err()
+                        {
+                            flag.store(true, Ordering::Release);
+                        }
+                    },
+                ) {
+                    Ok(result) => result,
+                    Err(message) => {
+                        return CopyEvent::Failed {
+                            message,
+                            cancelled: flag.load(Ordering::Acquire),
+                        }
+                    }
+                }
+            } else {
+                workers::copy_worker::transfer_with_progress(
+                    &sources,
+                    Path::new(&destination),
+                    Some(&destinations),
+                    &overwrites,
+                    move_sources.unwrap_or(false),
+                    &flag,
+                    |update| {
+                        let previous_bytes = bytes;
+                        match update {
+                            TransferProgress::Estimate { bytes, entries } => {
+                                estimate = Some((bytes, entries))
+                            }
+                            TransferProgress::Written(length) => {
+                                bytes = bytes.saturating_add(length)
+                            }
+                            TransferProgress::Entry(entry) => {
+                                debug_assert!(entry > 0);
+                                count += 1;
+                            }
+                        }
+                        let reached_estimate = estimate
+                            .is_some_and(|(total, _)| previous_bytes < total && bytes >= total);
+                        if reached_estimate
+                            || last_update.is_none_or(|time| time.elapsed().as_millis() >= 100)
+                        {
+                            last_update = Some(std::time::Instant::now());
+                            if progress
+                                .send(CopyEvent::Copying {
+                                    count,
+                                    bytes,
+                                    total_bytes: estimate.map(|value| value.0),
+                                    total_entries: estimate.map(|value| value.1),
+                                })
+                                .is_err()
+                            {
+                                flag.store(true, Ordering::Release);
+                            }
+                        }
+                    },
+                )
+            };
+            let mut entries = Vec::new();
+            let mut entry_failures = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            for changed in &result.changed_destinations {
+                let Some(name) = changed.file_name() else {
+                    continue;
+                };
+                if !seen.insert(name) {
+                    continue;
+                }
+                let path = Path::new(&destination).join(name);
+                match common::libfs::get_file(&path) {
+                    Ok(entry) => entries.push(entry),
+                    Err(_) => entry_failures.push(path.to_string_lossy().into_owned()),
+                }
+            }
+            CopyEvent::Finished {
+                result,
+                entries,
+                entry_failures,
+            }
+        }));
+        let close_window = {
+            let mut active = jobs
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            active.remove(&id);
+            active.is_empty() && jobs.close_requested.load(Ordering::Acquire)
+        };
+        drop(permit);
+        let event = outcome.unwrap_or_else(|_| CopyEvent::Failed {
+            message: "Copy task failed unexpectedly".to_owned(),
+            cancelled: false,
+        });
+        let _ = progress.send(event);
+        if close_window {
+            let _ = window.close();
+        }
+    });
+    Ok(id.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn start_copy(window: WebviewWindow) -> Result<String, String> {
+    validate_caller(&window)?;
+    Err("Safe copy is not available on this platform".to_owned())
+}
+
+/**
+ * Cancels an ongoing copy operation.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `jobs` - The state containing active copy jobs.
+ * * `id` - The ID of the copy operation to cancel.
+ *
+ * # Returns
+ * * `Ok(())` if the operation was successfully cancelled or not found.
+ * * `Err` with an error message if the caller is not trusted or the state is unavailable.
+ */
+#[tauri::command]
+fn cancel_copy(
+    window: WebviewWindow,
+    jobs: State<'_, Arc<CopyJobs>>,
+    id: String,
+) -> Result<(), String> {
+    validate_caller(&window)?;
+    let id = id
+        .parse::<u64>()
+        .map_err(|_| "Invalid copy operation".to_owned())?;
+    let active = jobs
+        .active
+        .lock()
+        .map_err(|_| "Copy state unavailable".to_owned())?;
+    if let Some(flag) = active.get(&id) {
+        flag.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+/**
+ * Checks if the delete operation is supported on the current platform.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ *
+ * # Returns
+ * * `Ok(true)` if delete is supported, `Ok(false)` otherwise.
+ * * `Err` with an error message if the caller is not trusted.
+ */
+#[tauri::command]
+async fn delete_supported(window: WebviewWindow) -> Result<bool, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(workers::delete_worker::supported)
+            .await
+            .map_err(|error| format!("Could not check delete support: {error}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(false)
+    }
+}
+
+/**
+ * Starts a delete operation on Linux.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `queue` - The operation queue to manage concurrent operations.
+ * * `jobs` - The state containing active delete jobs.
+ * * `parent` - The parent directory containing the entries to delete.
+ * * `names` - The list of entry names to delete.
+ * * `progress` - The channel to send delete progress events.
+ *
+ * # Returns
+ * * `Ok(id)` with the ID of the delete operation if successfully started.
+ * * `Err` with an error message if the operation could not be started.
+ */
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn start_delete(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    jobs: State<'_, Arc<DeleteJobs>>,
+    parent: String,
+    names: Vec<String>,
+    progress: Channel<DeleteEvent>,
+) -> Result<String, String> {
+    validate_caller(&window)?;
+    validate_local_path(&parent)?;
+    if names.is_empty() || names.len() > 100_000 {
+        return Err("Invalid delete selection".to_owned());
+    }
+    let mut unique = std::collections::HashSet::new();
+    for name in &names {
+        validate_entry_name(name)?;
+        if !unique.insert(name) {
+            return Err("Duplicate delete entry".to_owned());
+        }
+    }
+    let permit = {
+        use common::operation_queue::PathAccess;
+        let queue = queue.inner().clone();
+        let parent = parent.clone();
+        let names = names.clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            let paths = names
+                .iter()
+                .map(|name| {
+                    PathAccess::entry(&Path::new(&parent).join(name), true)
+                        .map_err(|error| format!("{name}: {error}"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            queue.try_start_paths(paths)
+        })
+        .await
+        .map_err(|error| error.to_string())??
+    };
+    let id = jobs.next_id.fetch_add(1, Ordering::Relaxed);
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = jobs
+            .active
+            .lock()
+            .map_err(|_| "Delete state unavailable".to_owned())?;
+        if jobs.close_requested.load(Ordering::Acquire) {
+            return Err("The window is closing".to_owned());
+        }
+        active.insert(id, Arc::clone(&flag));
+    }
+    let jobs = Arc::clone(&jobs);
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if progress.send(DeleteEvent::Scanning { count: 0 }).is_err() {
+                flag.store(true, Ordering::Release);
+            }
+            let plan = workers::delete_worker::scan(Path::new(&parent), &names, &flag, |count| {
+                if count % 64 == 0 && progress.send(DeleteEvent::Scanning { count }).is_err() {
+                    flag.store(true, Ordering::Release);
+                }
+            });
+            match plan {
+                Ok(plan) => {
+                    if progress
+                        .send(DeleteEvent::Deleting {
+                            removed: 0,
+                            total: plan.total(),
+                        })
+                        .is_err()
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                    let result = plan.execute(&flag, |removed, total| {
+                        if (removed == 1 || removed % 64 == 0 || removed == total)
+                            && progress
+                                .send(DeleteEvent::Deleting { removed, total })
+                                .is_err()
+                        {
+                            flag.store(true, Ordering::Release);
+                        }
+                    });
+                    DeleteEvent::Finished { result }
+                }
+                Err(error) => DeleteEvent::Failed {
+                    cancelled: error.kind() == std::io::ErrorKind::Interrupted
+                        && flag.load(Ordering::Acquire),
+                    message: error.to_string(),
+                },
+            }
+        }));
+        let close_window = {
+            let mut active = jobs
+                .active
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            active.remove(&id);
+            active.is_empty() && jobs.close_requested.load(Ordering::Acquire)
+        };
+        drop(permit);
+        let event = outcome.unwrap_or_else(|_| DeleteEvent::Failed {
+            message: "Delete task failed unexpectedly".to_owned(),
+            cancelled: false,
+        });
+        let _ = progress.send(event);
+        if close_window {
+            let _ = window.close();
+        }
+    });
+    Ok(id.to_string())
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tauri::command]
+fn start_delete(window: WebviewWindow) -> Result<String, String> {
+    validate_caller(&window)?;
+    Err("Safe delete is not available on this platform".to_owned())
+}
+
+/**
+ * Cancels an ongoing delete operation.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `jobs` - The state containing active delete jobs.
+ * * `id` - The ID of the delete operation to cancel.
+ *
+ * # Returns
+ * * `Ok(())` if the operation was successfully cancelled or not found.
+ * * `Err` with an error message if the caller is not trusted or the state is unavailable.
+ */
+#[tauri::command]
+fn cancel_delete(
+    window: WebviewWindow,
+    jobs: State<'_, Arc<DeleteJobs>>,
+    id: String,
+) -> Result<(), String> {
+    validate_caller(&window)?;
+    let id = id
+        .parse::<u64>()
+        .map_err(|_| "Invalid delete operation".to_owned())?;
+    let active = jobs
+        .active
+        .lock()
+        .map_err(|_| "Delete state unavailable".to_owned())?;
+    if let Some(flag) = active.get(&id) {
+        flag.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct EntryChange {
+    path: String,
+    entry: Option<common::libfs::FileEntry>,
+}
+
+/**
+ * Creates a new folder at the specified parent directory.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `queue` - The operation queue to manage concurrent operations.
+ * * `parent` - The parent directory where the new folder will be created.
+ *
+ * # Returns
+ * * The path and available metadata of the newly created folder if successful.
+ * * `Err` with an error message if the operation could not be completed.
+ */
+#[tauri::command]
+async fn create_folder(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    parent: String,
+) -> Result<EntryChange, String> {
+    validate_caller(&window)?;
+    validate_local_path(&parent)?;
+    let permit = queue.try_start()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        let path = common::libfs::mkdir(Path::new(&parent))
+            .map_err(|error| format!("Could not create folder: {error}"))?;
+        Ok(EntryChange {
+            path: path.to_string_lossy().into_owned(),
+            entry: common::libfs::get_file(&path).ok(),
+        })
+    })
+    .await
+    .map_err(|error| format!("Folder creation task failed: {error}"))?
+}
+
+#[derive(Serialize)]
+struct DocumentTemplates {
+    folder: String,
+    names: Vec<String>,
+}
+
+#[tauri::command]
+async fn list_document_templates(window: WebviewWindow) -> Result<DocumentTemplates, String> {
+    validate_caller(&window)?;
+    let folder = dirs::home_dir()
+        .ok_or("Home folder unavailable")?
+        .join("Templates");
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut names = Vec::new();
+        if cfg!(target_os = "linux") {
+            match std::fs::read_dir(&folder) {
+                Ok(entries) => {
+                    for entry in entries.take(500).flatten() {
+                        if let Ok(name) = entry.file_name().into_string() {
+                            if entry.file_type().is_ok_and(|kind| kind.is_file())
+                                && validate_entry_name(&name).is_ok()
+                            {
+                                names.push(name);
+                            }
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+        names.sort();
+        Ok(DocumentTemplates {
+            folder: folder.to_string_lossy().into_owned(),
+            names,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn create_document(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    parent: String,
+    name: String,
+) -> Result<EntryChange, String> {
+    validate_caller(&window)?;
+    validate_local_path(&parent)?;
+    validate_entry_name(&name)?;
+    #[cfg(target_os = "linux")]
+    {
+        let queue = queue.inner().clone();
+        tauri::async_runtime::spawn_blocking(move || {
+            use common::operation_queue::PathAccess;
+            let source = dirs::home_dir()
+                .ok_or("Home folder unavailable")?
+                .join("Templates")
+                .join(&name);
+            if !std::fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file()) {
+                return Err("Template is no longer a regular file".to_owned());
+            }
+            let directory = Path::new(&parent)
+                .canonicalize()
+                .map_err(|error| error.to_string())?;
+            let mut target = directory.join(&name);
+            for index in 1..=100 {
+                match std::fs::symlink_metadata(&target) {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                    Err(error) => return Err(error.to_string()),
+                    Ok(_) if index == 100 => return Err("No available document name".into()),
+                    Ok(_) => {
+                        let stem = target.file_stem().unwrap_or_default();
+                        let mut duplicate = stem.to_os_string();
+                        duplicate.push(format!(" (Copy {index})"));
+                        if let Some(extension) = target.extension() {
+                            duplicate.push(".");
+                            duplicate.push(extension);
+                        }
+                        target.set_file_name(duplicate);
+                    }
+                }
+            }
+            let access = [
+                PathAccess::entry(&source, false),
+                PathAccess::entry(&target, true),
+                PathAccess::transfer_directory(&directory),
+            ]
+            .into_iter()
+            .collect::<std::io::Result<Vec<_>>>()
+            .map_err(|error| error.to_string())?;
+            let _permit = queue.try_start_paths(access)?;
+            let source = source
+                .to_str()
+                .ok_or("Unsupported template path")?
+                .to_owned();
+            let result = workers::copy_worker::transfer_with_progress(
+                &[source],
+                &directory,
+                Some(&[target.clone()]),
+                &[],
+                false,
+                &AtomicBool::new(false),
+                |_| {},
+            );
+            if let Some(failure) = result.failures.first() {
+                return Err(failure.message.clone());
+            }
+            if !result.conflicts.is_empty() || result.completed.is_empty() {
+                return Err("The document name is no longer available. Try again.".into());
+            }
+            let path = Path::new(&parent).join(target.file_name().unwrap());
+            Ok(EntryChange {
+                path: path.to_string_lossy().into_owned(),
+                entry: common::libfs::get_file(&path).ok(),
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Document templates are currently available on Linux".into())
+}
+
+/**
+ * Renames an entry within the specified parent directory.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `queue` - The operation queue to manage concurrent operations.
+ * * `parent` - The parent directory containing the entry to rename.
+ * * `source_name` - The current name of the entry.
+ * * `new_name` - The new name for the entry.
+ *
+ * # Returns
+ * * The path and available metadata of the renamed entry if successful.
+ * * `Err` with an error message if the operation could not be completed.
+ */
+#[tauri::command]
+async fn rename_entry(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    parent: String,
+    source_name: String,
+    new_name: String,
+) -> Result<EntryChange, String> {
+    validate_caller(&window)?;
+    validate_local_path(&parent)?;
+    validate_entry_name(&source_name)?;
+    validate_entry_name(&new_name)?;
+    let queue = queue.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = Path::new(&parent).join(&source_name);
+        let destination = Path::new(&parent).join(&new_name);
+        let _permit = queue.try_start_rename(&source, &destination)?;
+        if source == destination {
+            std::fs::symlink_metadata(&source)
+                .map_err(|error| format!("Could not inspect entry: {error}"))?;
+        } else {
+            common::libfs::rename_noreplace(&source, &destination)
+                .map_err(|error| format!("Could not rename entry: {error}"))?;
+        }
+        Ok(EntryChange {
+            path: destination.to_string_lossy().into_owned(),
+            entry: common::libfs::get_file(&destination).ok(),
+        })
+    })
+    .await
+    .map_err(|error| format!("Rename task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn entry_properties(
+    window: WebviewWindow,
+    path: String,
+) -> Result<common::libfs::FileEntry, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        common::libfs::get_file(Path::new(&path))
+            .map_err(|error| format!("Could not read properties: {error}"))
+    })
+    .await
+    .map_err(|error| format!("Properties task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn folder_size(window: WebviewWindow, path: String) -> Result<u64, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    static SCAN: Mutex<()> = Mutex::new(());
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scan = SCAN
+            .try_lock()
+            .map_err(|_| "Another folder size calculation is in progress".to_owned())?;
+        common::libfs::folder_size(Path::new(&path))
+            .map_err(|error| format!("Could not calculate folder size: {error}"))
+    })
+    .await
+    .map_err(|error| format!("Folder size task failed: {error}"))?
+}
+
+#[tauri::command]
+async fn image_preview(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    let Some(permit) = common::image_preview::PreviewPermit::acquire() else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        common::image_preview::read_preview(Path::new(&path))
+    })
+    .await
+    .map_err(|error| format!("Image preview task failed: {error}"))
+}
+
+#[derive(Serialize)]
+struct UserPlace {
+    name: &'static str,
+    path: String,
+}
+
+/**
+ * Retrieves the system file icon for the specified content type and directory status.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `content_type` - The MIME type of the file.
+ * * `is_directory` - Whether the entry is a directory.
+ *
+ * # Returns
+ * * `Ok(Some(icon))` with the icon if available.
+ * * `Ok(None)` if the icon could not be retrieved.
+ * * `Err` with an error message if the caller is not trusted or an error occurred.
+ */
+#[tauri::command]
+async fn system_file_icon(
+    window: WebviewWindow,
+    content_type: String,
+    is_directory: bool,
+) -> Result<Option<String>, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        if !common::icon_manager::valid_content_type(&content_type) {
+            return Err("Invalid content type".to_owned());
+        }
+        let Some(permit) = common::icon_manager::IconPermit::acquire() else {
+            return Ok(None);
+        };
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        window
+            .run_on_main_thread(move || {
+                common::icon_manager::request_icon(content_type, is_directory, sender, permit);
+            })
+            .map_err(|error| error.to_string())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .ok()
+                .flatten()
+        })
+        .await
+        .map_err(|error| format!("Icon lookup failed: {error}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (content_type, is_directory);
+        Ok(None)
+    }
+}
+
+/// Lists devices already reported by the operating system.
+#[tauri::command]
+async fn list_devices(window: WebviewWindow) -> Result<Vec<common::devices::Device>, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        window
+            .run_on_main_thread(move || {
+                let _ = sender.send(common::devices::discover());
+            })
+            .map_err(|error| error.to_string())?;
+        tauri::async_runtime::spawn_blocking(move || {
+            receiver
+                .recv_timeout(std::time::Duration::from_secs(3))
+                .map_err(|error| format!("Device discovery failed: {error}"))?
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        tauri::async_runtime::spawn_blocking(common::devices::discover)
+            .await
+            .map_err(|error| error.to_string())?
+    }
+}
+
+#[tauri::command]
+async fn device_disk_space(
+    window: WebviewWindow,
+    path: String,
+) -> Result<common::devices::DiskSpace, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        use common::{devices, operation_queue::OperationQueue};
+        let is_home = configured_home_directory().as_deref() == Some(path.as_str());
+        static PROBES: std::sync::LazyLock<[OperationQueue; 4]> =
+            std::sync::LazyLock::new(|| std::array::from_fn(|_| OperationQueue::default()));
+        let permit = PROBES
+            .iter()
+            .find_map(|slot| slot.try_start().ok())
+            .ok_or_else(|| "Disk space probes are busy.".to_owned())?;
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+
+        #[cfg(target_os = "linux")]
+        let cancellable = {
+            let cancellable = gio::Cancellable::new();
+            let worker_cancel = cancellable.clone();
+            window
+                .run_on_main_thread(move || match devices::filesystem_uri(&path, is_home) {
+                    Ok(uri) => {
+                        tauri::async_runtime::spawn_blocking(move || {
+                            let result = devices::disk_space(&uri, &worker_cancel);
+                            drop(permit);
+                            let _ = sender.send(result);
+                        });
+                    }
+                    Err(error) => {
+                        let _ = sender.send(Err(error));
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            cancellable
+        };
+
+        #[cfg(windows)]
+        tauri::async_runtime::spawn_blocking(move || {
+            let result = devices::disk_space(&path, is_home);
+            drop(permit);
+            let _ = sender.send(result);
+        });
+
+        tauri::async_runtime::spawn_blocking(move || {
+            match receiver.recv_timeout(std::time::Duration::from_secs(3)) {
+                Ok(result) => result,
+                Err(_) => {
+                    #[cfg(target_os = "linux")]
+                    {
+                        use gio::prelude::CancellableExt;
+                        cancellable.cancel();
+                    }
+                    Err("Disk space probe did not finish.".to_owned())
+                }
+            }
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    Err("Disk space probes are unavailable on this platform.".to_owned())
+}
+
+#[cfg(target_os = "linux")]
+async fn run_device_operation<T: Send + 'static>(
+    window: WebviewWindow,
+    operation: impl FnOnce(
+            gtk::ApplicationWindow,
+            tauri::async_runtime::Sender<Result<T, String>>,
+            common::operation_queue::OperationPermit,
+        ) + Send
+        + 'static,
+) -> Result<T, String> {
+    use common::operation_queue::OperationQueue;
+    static OPERATIONS: std::sync::OnceLock<OperationQueue> = std::sync::OnceLock::new();
+    let permit = OPERATIONS
+        .get_or_init(OperationQueue::default)
+        .try_start()
+        .map_err(|_| "Another device operation is in progress.".to_owned())?;
+    let (sender, mut receiver) = tauri::async_runtime::channel(1);
+    let app_window = window.clone();
+    window
+        .run_on_main_thread(move || match app_window.gtk_window() {
+            Ok(parent) => operation(parent, sender, permit),
+            Err(error) => {
+                let _ = sender.try_send(Err(error.to_string()));
+            }
+        })
+        .map_err(|error| error.to_string())?;
+    receiver
+        .recv()
+        .await
+        .ok_or_else(|| "The device operation did not finish.".to_owned())?
+}
+
+#[tauri::command]
+async fn mount_device(window: WebviewWindow, id: String) -> Result<String, String> {
+    validate_caller(&window)?;
+    validate_device_id(&id)?;
+    #[cfg(target_os = "linux")]
+    {
+        let path = run_device_operation(window, move |parent, sender, permit| {
+            common::devices::mount_device(&id, &parent, move |result| {
+                let _permit = permit;
+                let _ = sender.try_send(result);
+            });
+        })
+        .await?;
+        validate_local_path(&path)?;
+        Ok(path)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Mounting devices from Tauri is currently available on Linux.".to_owned())
+    }
+}
+
+fn validate_device_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 8192 || id.contains('\0') {
+        return Err("Invalid device identity.".to_owned());
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn unmount_device(window: WebviewWindow, id: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_device_id(&id)?;
+    #[cfg(target_os = "linux")]
+    {
+        run_device_operation(window, move |parent, sender, permit| {
+            common::devices::unmount_device(&id, &parent, move |result| {
+                let _permit = permit;
+                let _ = sender.try_send(result);
+            });
+        })
+        .await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err("Unmounting devices from Tauri is currently available on Linux.".to_owned())
+    }
+}
+
+#[tauri::command]
+async fn user_places(window: WebviewWindow) -> Result<Vec<UserPlace>, String> {
+    validate_caller(&window)?;
+    tauri::async_runtime::spawn_blocking(|| {
+        [
+            ("Documents", dirs::document_dir()),
+            ("Downloads", dirs::download_dir()),
+            ("Music", dirs::audio_dir()),
+            ("Pictures", dirs::picture_dir()),
+            ("Videos", dirs::video_dir()),
+        ]
+        .into_iter()
+        .filter_map(|(name, path)| {
+            path.map(|path| UserPlace {
+                name,
+                path: path.to_string_lossy().into_owned(),
+            })
+        })
+        .collect()
+    })
+    .await
+    .map_err(|error| format!("Could not load user folders: {error}"))
+}
+
+/**
+ * Retrieves the home directory of the current user.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ *
+ * # Returns
+ * * `Ok(path)` with the path of the home directory if available.
+ * * `Err` with an error message if the caller is not trusted or the home directory could not be determined.
+ */
+#[tauri::command]
+fn home_directory(window: WebviewWindow) -> Result<String, String> {
+    validate_caller(&window)?;
+    configured_home_directory().ok_or_else(|| "Could not determine the home directory".to_owned())
+}
+
+fn configured_home_directory() -> Option<String> {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|path| path.to_string_lossy().into_owned())
+}
+
+/**
+ * Lists the contents of a directory.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `path` - The path of the directory to list.
+ *
+ * # Returns
+ * * `Ok(directory_listing)` with the contents of the directory if available.
+ * * `Err` with an error message if the caller is not trusted, the path is invalid, or an error occurred.
+ */
+#[tauri::command]
+fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+    validate_caller(&window)?;
+    if paths.len() > 100 {
+        return Err("Too many folders to watch".to_owned());
+    }
+    for path in &paths {
+        validate_local_path(path)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = window.clone();
+        window
+            .run_on_main_thread(move || common::directory_watch::sync(&target, paths))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn list_directory(
+    window: WebviewWindow,
+    path: String,
+) -> Result<common::libfs::DirectoryListing, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    tauri::async_runtime::spawn_blocking(move || common::libfs::list_directory(&path))
+        .await
+        .map_err(|error| format!("Directory listing task failed: {error}"))?
+}
+
+/// Returns bounded local directory suggestions for the location editor.
+#[tauri::command]
+async fn complete_location(window: WebviewWindow, path: String) -> Result<Vec<String>, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    static COMPLETION: Mutex<()> = Mutex::new(());
+    tauri::async_runtime::spawn_blocking(move || {
+        let Ok(_permit) = COMPLETION.try_lock() else {
+            return Ok(Vec::new());
+        };
+        common::libfs::complete_directories(&path).map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn parse_network_location(address: &str) -> Result<Url, String> {
+    if address.len() > 65_536 || address.contains('\0') {
+        return Err("Invalid network location".to_owned());
+    }
+    let uri = Url::parse(address).map_err(|_| "Invalid network location".to_owned())?;
+    if !matches!(
+        uri.scheme(),
+        "smb" | "sftp" | "ftp" | "ftps" | "afp" | "dav" | "davs" | "mtp"
+    ) || uri.host_str().is_none()
+        || uri.password().is_some()
+        || uri.query().is_some()
+        || uri.fragment().is_some()
+    {
+        return Err(
+            "Enter a supported network URL without a password, query or fragment.".to_owned(),
+        );
+    }
+    Ok(uri)
+}
+
+#[tauri::command]
+async fn connect_network(window: WebviewWindow, address: String) -> Result<Option<String>, String> {
+    validate_caller(&window)?;
+    let uri = parse_network_location(&address)?;
+    if !matches!(uri.scheme(), "smb" | "sftp") {
+        return Err("Enter an SMB or SFTP address.".into());
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gio::prelude::*;
+        run_device_operation(window, move |parent, sender, permit| {
+            let file = gio::File::for_uri(uri.as_str());
+            let operation = gtk::MountOperation::new(Some(&parent));
+            let cancellable = gio::Cancellable::new();
+            let deadline = cancellable.clone();
+            let timeout = gtk::glib::timeout_add_local_once(
+                std::time::Duration::from_secs(60),
+                move || deadline.cancel(),
+            );
+            let target = file.clone();
+            let cancel_mount = cancellable.clone();
+            file.mount_enclosing_volume(
+                gio::MountMountFlags::NONE,
+                Some(&operation),
+                Some(&cancel_mount),
+                move |result| {
+                    if !cancellable.is_cancelled() {
+                        timeout.remove();
+                    }
+                    let result = result.or_else(|error| {
+                        if error.matches(gio::IOErrorEnum::AlreadyMounted) {
+                            Ok(())
+                        } else {
+                            Err(error)
+                        }
+                    }).map(|()| target.path().and_then(|path| path.into_os_string().into_string().ok()))
+                        .map_err(|error| if cancellable.is_cancelled() {
+                            "Connection timed out.".to_owned()
+                        } else {
+                            error.message().to_string()
+                        });
+                    drop(permit);
+                    let _ = sender.try_send(result);
+                },
+            );
+        }).await
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Connecting to network shares is currently available on Linux.".into())
+}
+
+#[tauri::command]
+async fn resolve_mounted_location(
+    window: WebviewWindow,
+    address: String,
+) -> Result<String, String> {
+    validate_caller(&window)?;
+    let uri = parse_network_location(&address)?;
+    #[cfg(target_os = "linux")]
+    {
+        use gio::prelude::FileExt;
+        static RESOLVER: Mutex<()> = Mutex::new(());
+        tauri::async_runtime::spawn_blocking(move || {
+            let _permit = RESOLVER
+                .try_lock()
+                .map_err(|_| "Another network location is being resolved.".to_owned())?;
+            let path = gio::File::for_uri(uri.as_str())
+                .path()
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .ok_or_else(|| {
+                    "Mount this share in the desktop file manager before opening it here."
+                        .to_owned()
+                })?;
+            validate_local_path(&path)?;
+            Ok(path)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Err(
+            "Network URLs require a Linux GVFS mount. Enter a mounted filesystem path instead."
+                .to_owned(),
+        )
+    }
+}
+
+/// Launches a local regular file through the platform default application.
+#[tauri::command]
+async fn open_entry(window: WebviewWindow, path: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let uri = common::libfs::entry_uri(Path::new(&path))?;
+            gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("Open task failed: {error}"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Opening files is not available on this platform yet".to_owned())
+}
+
+#[derive(Serialize)]
+struct AssociatedApp {
+    id: String,
+    name: String,
+}
+
+#[cfg(target_os = "linux")]
+fn app_content_type(path: &str) -> Result<String, String> {
+    use gio::prelude::*;
+
+    let info = gio::File::for_path(path)
+        .query_info(
+            "standard::type,standard::content-type",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
+        .map_err(|error| error.to_string())?;
+    match info.file_type() {
+        gio::FileType::Directory => Ok("inode/directory".into()),
+        gio::FileType::Regular => info
+            .content_type()
+            .map(|value| value.to_string())
+            .ok_or_else(|| "File type is unavailable".to_owned()),
+        _ => Err("Only regular files and folders can be opened with an application".into()),
+    }
+}
+
+#[tauri::command]
+async fn open_with(
+    window: WebviewWindow,
+    path: String,
+    app_id: Option<String>,
+) -> Result<Option<Vec<AssociatedApp>>, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            use gio::prelude::*;
+
+            let content_type = app_content_type(&path)?;
+            let file = gio::File::for_path(&path);
+            let mut seen = std::collections::HashSet::new();
+            let mut choices = Vec::new();
+            for app in gio::AppInfo::all_for_type(&content_type) {
+                let Some(id) = app.id() else { continue };
+                if !app.should_show()
+                    || !(app.supports_files() || app.supports_uris())
+                    || !seen.insert(id.to_string())
+                {
+                    continue;
+                }
+                if app_id.as_deref() == Some(id.as_str()) {
+                    app.launch(&[file], gio::AppLaunchContext::NONE)
+                        .map_err(|error| error.to_string())?;
+                    return Ok(Some(Vec::new()));
+                }
+                if app_id.is_none() && choices.len() < 100 {
+                    choices.push(AssociatedApp {
+                        id: id.to_string(),
+                        name: app.display_name().to_string(),
+                    });
+                }
+            }
+            if app_id.is_some() {
+                return Err("That application is no longer associated with this item type".into());
+            }
+            Ok(Some(choices))
+        })
+        .await
+        .map_err(|error| format!("Open With task failed: {error}"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = app_id;
+        Ok(None)
+    }
+}
+
+#[tauri::command]
+async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    #[cfg(target_os = "linux")]
+    {
+        let target = path.clone();
+        let content_type = tauri::async_runtime::spawn_blocking(move || app_content_type(&target))
+            .await
+            .map_err(|error| error.to_string())??;
+        let (sender, mut receiver) = tauri::async_runtime::channel(1);
+        let app_window = window.clone();
+        window
+            .run_on_main_thread(move || {
+                use gtk::prelude::*;
+
+                let parent = match app_window.gtk_window() {
+                    Ok(parent) => parent,
+                    Err(error) => {
+                        let _ = sender.try_send(Err(error.to_string()));
+                        return;
+                    }
+                };
+                // The chooser widget can launch an app without changing associations.
+                let dialog = gtk::Dialog::with_buttons(
+                    Some("Open With Other Application"),
+                    Some(&parent),
+                    gtk::DialogFlags::MODAL | gtk::DialogFlags::DESTROY_WITH_PARENT,
+                    &[
+                        ("Cancel", gtk::ResponseType::Cancel),
+                        ("Open", gtk::ResponseType::Ok),
+                    ],
+                );
+                dialog.set_default_size(520, 420);
+                dialog.set_default_response(gtk::ResponseType::Ok);
+                let chooser = gtk::AppChooserWidget::new(&content_type);
+                chooser.set_show_all(true);
+                dialog.content_area().pack_start(&chooser, true, true, 0);
+                chooser.show();
+                dialog.set_response_sensitive(
+                    gtk::ResponseType::Ok,
+                    chooser
+                        .app_info()
+                        .is_some_and(|app| app.supports_files() || app.supports_uris()),
+                );
+                let weak_dialog = dialog.downgrade();
+                chooser.connect_application_selected(move |_, app| {
+                    if let Some(dialog) = weak_dialog.upgrade() {
+                        dialog.set_response_sensitive(
+                            gtk::ResponseType::Ok,
+                            app.supports_files() || app.supports_uris(),
+                        );
+                    }
+                });
+                let weak_dialog = dialog.downgrade();
+                chooser.connect_application_activated(move |_, app| {
+                    if let Some(dialog) = weak_dialog
+                        .upgrade()
+                        .filter(|_| app.supports_files() || app.supports_uris())
+                    {
+                        dialog.response(gtk::ResponseType::Ok);
+                    }
+                });
+
+                gtk::glib::MainContext::default().spawn_local(async move {
+                    let response = dialog.run_future().await;
+                    let app = chooser
+                        .app_info()
+                        .filter(|app| app.supports_files() || app.supports_uris());
+                    dialog.close();
+                    let result = if response == gtk::ResponseType::Ok {
+                        app.ok_or_else(|| "Select an application".to_owned())
+                            .and_then(|app| {
+                                app.launch(
+                                    &[gio::File::for_path(path)],
+                                    gio::AppLaunchContext::NONE,
+                                )
+                                .map_err(|error| error.to_string())
+                            })
+                    } else {
+                        Ok(())
+                    };
+                    let _ = sender.try_send(result);
+                });
+            })
+            .map_err(|error| error.to_string())?;
+        receiver
+            .recv()
+            .await
+            .ok_or("The application chooser closed unexpectedly")?
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("The system application chooser is unavailable on this platform".into())
+}
+
+#[tauri::command]
+async fn open_terminal(window: WebviewWindow, path: String) -> Result<(), String> {
+    launch_folder_tool(window, path, false).await
+}
+
+#[tauri::command]
+async fn disk_usage_analyzer(window: WebviewWindow, path: String) -> Result<(), String> {
+    launch_folder_tool(window, path, true).await
+}
+
+async fn launch_folder_tool(
+    window: WebviewWindow,
+    path: String,
+    analyze: bool,
+) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::{
+                process::{Command, Stdio},
+                sync::mpsc,
+                thread,
+                time::Duration,
+            };
+
+            if !std::fs::metadata(&path)
+                .map_err(|error| error.to_string())?
+                .is_dir()
+            {
+                return Err("This action requires a folder".to_owned());
+            }
+            // Resolve executables before changing directory, and keep relative
+            // PATH entries out of the desktop launcher's own search.
+            let search: Vec<_> =
+                std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+                    .filter(|directory| directory.is_absolute())
+                    .collect();
+            let executable_path =
+                std::env::join_paths(&search).map_err(|error| error.to_string())?;
+            let mut failures = Vec::new();
+            let terminals = [
+                ("xdg-terminal-exec", Some("--dir=")),
+                ("gnome-terminal", Some("--working-directory=")),
+                ("x-terminal-emulator", None),
+                ("xterm", None),
+            ];
+            let candidates = if analyze {
+                &[("baobab", None)][..]
+            } else {
+                &terminals[..]
+            };
+            for &(program, directory_flag) in candidates {
+                let Some(executable) = search
+                    .iter()
+                    .map(|directory| directory.join(program))
+                    .find(|candidate| candidate.is_file())
+                else {
+                    continue;
+                };
+                let mut command = Command::new(executable);
+                command
+                    .current_dir(&path)
+                    .env("PATH", &executable_path)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if analyze {
+                    command.arg(&path);
+                } else if let Some(flag) = directory_flag {
+                    command.arg(format!("{flag}{path}"));
+                }
+                let mut child = match command.spawn() {
+                    Ok(child) => child,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(error) => {
+                        failures.push(format!("{program}: {error}"));
+                        continue;
+                    }
+                };
+                // Reap the child without keeping the request open for the lifetime
+                // of the terminal. An immediate launcher failure can use a fallback.
+                let (sender, receiver) = mpsc::sync_channel(1);
+                thread::spawn(move || {
+                    let _ = sender.send(child.wait());
+                });
+                match receiver.recv_timeout(Duration::from_millis(300)) {
+                    Ok(Ok(status)) if status.success() => return Ok(()),
+                    Ok(Ok(status)) => failures.push(format!("{program}: {status}")),
+                    Ok(Err(error)) => failures.push(format!("{program}: {error}")),
+                    Err(mpsc::RecvTimeoutError::Timeout) => return Ok(()),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("Application launcher stopped unexpectedly".to_owned());
+                    }
+                }
+            }
+            if failures.is_empty() {
+                Err(if analyze {
+                    "Disk Usage Analyzer (Baobab) is not installed"
+                } else {
+                    "No supported terminal is installed"
+                }
+                .to_owned())
+            } else {
+                Err(format!(
+                    "Application launch failed ({})",
+                    failures.join(", ")
+                ))
+            }
+        })
+        .await
+        .map_err(|error| format!("Launcher task failed: {error}"))?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = analyze;
+        Err("This action is currently available on Linux".to_owned())
+    }
+}
+
+#[tauri::command]
+async fn start_search(
+    window: WebviewWindow,
+    searches: State<'_, Arc<common::search::Searches>>,
+    path: String,
+    query: String,
+    show_hidden: bool,
+    options: common::search::SearchOptions,
+) -> Result<String, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    let searches = Arc::clone(searches.inner());
+    tauri::async_runtime::spawn_blocking(move || {
+        searches.start(Path::new(&path), &query, show_hidden, options)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn next_search(
+    window: WebviewWindow,
+    searches: State<'_, Arc<common::search::Searches>>,
+    id: String,
+) -> Result<common::search::SearchPage, String> {
+    validate_caller(&window)?;
+    let id = id.parse().map_err(|_| "Invalid search identifier")?;
+    let searches = Arc::clone(searches.inner());
+    tauri::async_runtime::spawn_blocking(move || searches.next(id))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+fn cancel_search(
+    window: WebviewWindow,
+    searches: State<'_, Arc<common::search::Searches>>,
+    id: String,
+) -> Result<(), String> {
+    validate_caller(&window)?;
+    searches.cancel(id.parse().map_err(|_| "Invalid search identifier")?);
+    Ok(())
+}
+
+/**
+ * Retrieves the parent directory of the specified path.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `path` - The path for which to retrieve the parent directory.
+ *
+ * # Returns
+ * * `Ok(Some(parent))` with the parent directory if available.
+ * * `Ok(None)` if the path has no parent.
+ * * `Err` with an error message if the caller is not trusted or the path is invalid.
+ */
+
+#[tauri::command]
+fn parent_directory(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    Ok(Path::new(&path)
+        .parent()
+        .map(|parent| parent.to_string_lossy().into_owned()))
+}
+
+/**
+ * Retrieves the root of the filesystem for the specified path.
+ *
+ * # Arguments
+ * * `window` - The webview window making the request.
+ * * `path` - The path for which to retrieve the filesystem root.
+ *
+ * # Returns
+ * * `Ok(root)` with the root of the filesystem if available.
+ * * `Err` with an error message if the caller is not trusted or the path is invalid.
+ */
+#[tauri::command]
+fn filesystem_root(window: WebviewWindow, path: String) -> Result<String, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    let mut root = PathBuf::new();
+    for component in Path::new(&path).components() {
+        root.push(component.as_os_str());
+        if matches!(component, Component::RootDir) {
+            break;
+        }
+    }
+    Ok(root.to_string_lossy().into_owned())
+}
+
+/**
+ * Minimizes the specified window.
+ *
+ * # Arguments
+ * * `window` - The webview window to minimize.
+ *
+ * # Returns
+ * * `Ok(())` if the window was successfully minimized.
+ * * `Err` with an error message if the caller is not trusted or the operation failed.
+ */
+#[tauri::command]
+async fn minimize_window(window: WebviewWindow) -> Result<(), String> {
+    validate_caller(&window)?;
+    window.minimize().map_err(|error| error.to_string())
+}
+
+/**
+ * Toggles the maximized state of the specified window.
+ *
+ * # Arguments
+ * * `window` - The webview window to toggle maximization for.
+ *
+ * # Returns
+ * * `Ok(())` if the window was successfully toggled.
+ * * `Err` with an error message if the caller is not trusted or the operation failed.
+ */
+#[tauri::command]
+async fn toggle_maximize(window: WebviewWindow) -> Result<(), String> {
+    validate_caller(&window)?;
+    if window.is_maximized().map_err(|error| error.to_string())? {
+        window.unmaximize().map_err(|error| error.to_string())
+    } else {
+        window.maximize().map_err(|error| error.to_string())
+    }
+}
+#[tauri::command]
+fn toggle_fullscreen(window: WebviewWindow) -> Result<(), String> {
+    validate_caller(&window)?;
+    let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
+    window
+        .set_fullscreen(!fullscreen)
+        .map_err(|error| error.to_string())
+}
+
+/**
+ * Closes the specified window.
+ *
+ * # Arguments
+ * * `window` - The webview window to close.
+ *
+ * # Returns
+ * * `Ok(())` if the window was successfully closed.
+ * * `Err` with an error message if the caller is not trusted or the operation failed.
+ */
+#[tauri::command]
+async fn close_window(window: WebviewWindow) -> Result<(), String> {
+    validate_caller(&window)?;
+    window.close().map_err(|error| error.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    name: String,
+    version: String,
+    description: &'static str,
+}
+
+#[tauri::command]
+fn app_info(window: WebviewWindow) -> Result<AppInfo, String> {
+    validate_caller(&window)?;
+    let package = window.app_handle().package_info();
+    Ok(AppInfo {
+        name: package.name.clone(),
+        version: package.version.to_string(),
+        description: env!("CARGO_PKG_DESCRIPTION"),
+    })
+}
+
+#[tauri::command]
+async fn open_project_homepage(window: WebviewWindow) -> Result<(), String> {
+    validate_caller(&window)?;
+    const HOMEPAGE: &str = "https://github.com/michael-vanderford/sfm";
+    #[cfg(target_os = "linux")]
+    {
+        gio::AppInfo::launch_default_for_uri(HOMEPAGE, None::<&gio::AppLaunchContext>)
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("/usr/bin/open")
+            .arg(HOMEPAGE)
+            .spawn()
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+    #[cfg(windows)]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let url: Vec<u16> = HOMEPAGE.encode_utf16().chain(std::iter::once(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(
+                null_mut(), null(), url.as_ptr(), null(), null(), SW_SHOWNORMAL,
+            )
+        };
+        if result as isize > 32 {
+            Ok(())
+        } else {
+            Err(format!("Default browser launch failed ({})", result as isize))
+        }
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+    Err("Opening the project homepage is unavailable on this platform".into())
+}
+
+#[tauri::command]
+fn recent_supported(window: WebviewWindow) -> Result<bool, String> {
+    validate_caller(&window)?;
+    Ok(cfg!(target_os = "linux"))
+}
+
+#[tauri::command]
+async fn list_recent(window: WebviewWindow) -> Result<common::libfs::ProgressiveListing, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(|| {
+            Ok(common::libfs::ProgressiveListing::read_recent(
+                common::recent::paths()?,
+                Vec::new(),
+                Default::default(),
+            ))
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Recent is currently available on Linux".into())
+}
+
+#[tauri::command]
+async fn load_recent_entry(
+    window: WebviewWindow,
+    uri: String,
+) -> Result<Option<common::libfs::FileEntry>, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        tauri::async_runtime::spawn_blocking(move || common::recent::deferred_entry(&uri))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = uri;
+        Err("Recent is currently available on Linux".into())
+    }
+}
+
+#[tauri::command]
+async fn list_dashboard(
+    window: WebviewWindow,
+    workspace_paths: Vec<String>,
+) -> Result<common::libfs::ProgressiveListing, String> {
+    validate_caller(&window)?;
+    for path in &workspace_paths {
+        validate_local_path(path)?;
+    }
+    tauri::async_runtime::spawn_blocking(move || {
+        use common::libfs::{ListingFailure, ProgressiveListing};
+        let mut listing = ProgressiveListing::default();
+        #[cfg(target_os = "linux")]
+        {
+            let paths = common::recent::paths().unwrap_or_else(|message| {
+                listing.failures.push(ListingFailure {
+                    path: "Recent".into(),
+                    message,
+                });
+                Vec::new()
+            });
+            ProgressiveListing::read_recent(paths, workspace_paths, listing)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            for path in workspace_paths.into_iter().collect::<std::collections::HashSet<_>>() {
+                match common::libfs::get_file(Path::new(&path)) {
+                    Ok(entry) => listing.entries.push(entry),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => listing.failures.push(ListingFailure {
+                        path,
+                        message: error.to_string(),
+                    }),
+                }
+            }
+            listing
+        }
+    })
+    .await
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn load_config(
+    window: WebviewWindow,
+    config: State<'_, common::config::Config>,
+    legacy: common::config::Values,
+) -> Result<common::config::Values, String> {
+    validate_caller(&window)?;
+    let path = window
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?
+        .join("settings.json");
+    config
+        .load(&path, legacy)
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn save_config(
+    window: WebviewWindow,
+    config: State<'_, common::config::Config>,
+    key: String,
+    value: String,
+) -> Result<(), String> {
+    validate_caller(&window)?;
+    let path = window
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?
+        .join("settings.json");
+    config
+        .save(&path, key, value)
+        .map_err(|error| error.to_string())
+}
+
+#[derive(Clone, Copy, Deserialize, Serialize)]
+struct WindowSize {
+    width: u32,
+    height: u32,
+}
+
+impl WindowSize {
+    fn valid(self) -> bool {
+        (1..=16_384).contains(&self.width) && (1..=16_384).contains(&self.height)
+    }
+
+    fn from_dimensions(width: u32, height: u32) -> Option<Self> {
+        let size = Self { width, height };
+        size.valid().then_some(size)
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn from_resize(window: &tauri::Window, physical: tauri::PhysicalSize<u32>) -> Option<Self> {
+        if window.is_maximized().ok()?
+            || window.is_minimized().ok()?
+            || window.is_fullscreen().ok()?
+        {
+            return None;
+        }
+        let size = physical.to_logical::<u32>(window.scale_factor().ok()?);
+        Self::from_dimensions(size.width, size.height)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn current_gtk(window: &gtk::ApplicationWindow) -> Option<Self> {
+        use gtk::{gdk::WindowState, prelude::*};
+
+        let native = window.window()?;
+        if native.state().intersects(
+            WindowState::MAXIMIZED
+                | WindowState::ICONIFIED
+                | WindowState::FULLSCREEN
+                | WindowState::TILED,
+        ) {
+            return None;
+        }
+        let (width, height) = if window.is_decorated() {
+            // GtkWindow::size excludes the client-side resize margins.
+            window.size()
+        } else {
+            (native.width(), native.height())
+        };
+        Self::from_dimensions(width.try_into().ok()?, height.try_into().ok()?)
+    }
+
+    fn read(path: &Path) -> Option<Self> {
+        let size = serde_json::from_slice::<Self>(&std::fs::read(path).ok()?).ok()?;
+        size.valid().then_some(size)
+    }
+
+    fn save(self, path: &Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
+        let result = std::fs::write(&temporary, serde_json::to_vec(&self)?)
+            .and_then(|()| std::fs::rename(&temporary, path));
+        if result.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        result
+    }
+}
+
+/**
+ * The main entry point for the Tauri application.
+ */
+fn main() {
+    tauri::Builder::default()
+        .manage(common::config::Config::default())
+        .manage(common::operation_queue::OperationQueue::default())
+        .manage(Arc::new(common::search::Searches::default()))
+        .manage(Arc::new(DeleteJobs::default()))
+        .manage(Arc::new(CopyJobs::default()))
+        .manage(Arc::new(Mutex::new(None::<WindowSize>)))
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::Resized(_physical) = event {
+                    #[cfg(not(target_os = "linux"))]
+                    if let Some(size) = WindowSize::from_resize(window, *_physical) {
+                        *window.state::<Arc<Mutex<Option<WindowSize>>>>().lock().unwrap() = Some(size);
+                    }
+                    #[cfg(not(target_os = "linux"))]
+                    if let Some(webview) = window.get_webview_window("main") {
+                        let square = window.is_maximized().unwrap_or(false)
+                            || window.is_fullscreen().unwrap_or(false);
+                        let _ = webview.eval(&format!(
+                            "document.documentElement.classList.toggle('window-maximized', {square})"
+                        ));
+                    }
+                }
+                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                    let deletes = window.state::<Arc<DeleteJobs>>();
+                    let copies = window.state::<Arc<CopyJobs>>();
+                    deletes.close_requested.store(true, Ordering::Release);
+                    copies.close_requested.store(true, Ordering::Release);
+                    let deleting = deletes.cancel_before_close();
+                    let copying = copies.cancel_before_close();
+                    if deleting || copying {
+                        api.prevent_close();
+                    } else {
+                        let state = window.state::<Arc<Mutex<Option<WindowSize>>>>();
+                        #[cfg(target_os = "linux")]
+                        let size = window.gtk_window().ok().as_ref().and_then(WindowSize::current_gtk)
+                            .or(*state.lock().unwrap());
+                        #[cfg(not(target_os = "linux"))]
+                        let size = window.inner_size().ok()
+                            .and_then(|physical| WindowSize::from_resize(window, physical))
+                            .or(*state.lock().unwrap());
+                        if let (Some(size), Ok(config_dir)) = (size, window.path().app_config_dir()) {
+                            if let Err(error) = size.save(&config_dir.join("window-size.json")) {
+                                eprintln!("Could not save window size: {error}");
+                            }
+                        }
+                    }
+                }
+            }
+        })
+        .setup(|app| {
+            let dev_url = app.config().build.dev_url.clone();
+            let config = app
+                .config()
+                .app
+                .windows
+                .iter()
+                .find(|window| window.label == "main")
+                .ok_or_else(|| std::io::Error::other("Missing main window configuration"))?;
+            let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+            #[cfg(target_os = "linux")]
+            { builder = builder.visible(false); }
+            if let Some(saved) = app.path().app_config_dir().ok()
+                .and_then(|dir| WindowSize::read(&dir.join("window-size.json")))
+            {
+                let min_width = config.min_width.unwrap_or(1.0);
+                let min_height = config.min_height.unwrap_or(1.0);
+                let (width, height) = if let Ok(Some(monitor)) = app.primary_monitor() {
+                    let available = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
+                    (f64::from(saved.width).min(available.width), f64::from(saved.height).min(available.height))
+                } else {
+                    (f64::from(saved.width), f64::from(saved.height))
+                };
+                builder = builder.inner_size(width.max(min_width), height.max(min_height));
+            }
+            let main_window = builder
+                .on_navigation(move |url| is_trusted_navigation(url, dev_url.as_ref()))
+                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+                .build()?;
+            #[cfg(target_os = "linux")]
+            {
+                use gtk::prelude::*;
+
+                // GTK theme decorations sit outside the webview's rounded clip.
+                let native_window = main_window.gtk_window()?;
+                let state = Arc::clone(app.state::<Arc<Mutex<Option<WindowSize>>>>().inner());
+                // Tauri can report the previous GTK allocation. Wait for the
+                // native window state to settle before saving a normal size.
+                let resize_pending = std::rc::Rc::new(std::cell::Cell::new(false));
+                native_window.connect_configure_event(move |window, _| {
+                    if !resize_pending.replace(true) {
+                        let window = window.downgrade();
+                        let pending = resize_pending.clone();
+                        let state = Arc::clone(&state);
+                        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
+                            pending.set(false);
+                            if let Some(size) = window.upgrade().as_ref().and_then(WindowSize::current_gtk) {
+                                *state.lock().unwrap() = Some(size);
+                            }
+                        });
+                    }
+                    false
+                });
+                let app_handle = app.handle().clone();
+                native_window.connect_window_state_event(move |_, event| {
+                    use gtk::gdk::WindowState;
+                    let square_states = WindowState::MAXIMIZED | WindowState::FULLSCREEN | WindowState::TILED;
+                    if event.changed_mask().intersects(square_states) {
+                        if let Some(webview) = app_handle.get_webview_window("main") {
+                            let square = event.new_window_state().intersects(square_states);
+                            let _ = webview.eval(&format!(
+                                "document.documentElement.classList.toggle('window-maximized', {square})"
+                            ));
+                        }
+                    }
+                    gtk::glib::Propagation::Proceed
+                });
+                native_window.style_context().add_class("sfm-window");
+                // On Wayland, retain GTK's client-side resize handles and
+                // let the webview paint the only visible titlebar.
+                if let Some(titlebar) = native_window.titlebar() {
+                    titlebar.set_no_show_all(true);
+                    titlebar.hide();
+                    native_window.style_context().add_class("sfm-wayland");
+                    native_window.set_decorated(true);
+                }
+                let css = gtk::CssProvider::new();
+                css.load_from_data(
+                    b"window.sfm-window, window.sfm-window decoration { border: none; box-shadow: none; background: transparent; }
+                    window.sfm-wayland decoration { margin: 8px; }
+                    window.sfm-wayland.maximized decoration, window.sfm-wayland.fullscreen decoration,
+                    window.sfm-wayland.tiled decoration { margin: 0; }",
+                )?;
+                if let Some(screen) = gtk::prelude::WidgetExt::screen(&native_window) {
+                    gtk::StyleContext::add_provider_for_screen(
+                        &screen,
+                        &css,
+                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                    );
+                }
+                common::devices::watch_changes(app.handle());
+                main_window.show()?;
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = main_window;
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            app_info,
+            open_project_homepage,
+            load_config,
+            save_config,
+            image_preview,
+            home_directory,
+            user_places,
+            list_devices,
+            device_disk_space,
+            mount_device,
+            unmount_device,
+            list_directory,
+            list_recent,
+            load_recent_entry,
+            list_dashboard,
+            recent_supported,
+            watch_directories,
+            complete_location,
+            resolve_mounted_location,
+            connect_network,
+            entry_properties,
+            folder_size,
+            system_file_icon,
+            create_folder,
+            list_document_templates,
+            create_document,
+            rename_entry,
+            delete_supported,
+            start_delete,
+            cancel_delete,
+            start_copy,
+            cancel_copy,
+            copy_supported,
+            parent_directory,
+            open_entry,
+            open_with,
+            open_with_other,
+            open_terminal,
+            disk_usage_analyzer,
+            start_search,
+            next_search,
+            cancel_search,
+            filesystem_root,
+            minimize_window,
+            toggle_maximize,
+            toggle_fullscreen,
+            close_window
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running Tauri application");
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::{
+        is_trusted_navigation, is_trusted_navigation_for_mode, validate_entry_name,
+        validate_local_path, Url,
+    };
+
+    #[test]
+    fn close_requests_cancel_and_wait_for_the_active_delete() {
+        use super::{Arc, AtomicBool, DeleteJobs, Ordering};
+        let jobs = DeleteJobs::default();
+        assert!(!jobs.cancel_before_close());
+        let flag = Arc::new(AtomicBool::new(false));
+        jobs.active.lock().unwrap().insert(7, Arc::clone(&flag));
+        assert!(jobs.cancel_before_close());
+        assert!(flag.load(Ordering::Acquire));
+        assert!(jobs.close_requested.load(Ordering::Acquire));
+        assert!(!jobs.active.lock().unwrap().is_empty());
+        jobs.active.lock().unwrap().clear();
+        assert!(!jobs.cancel_before_close());
+    }
+
+    #[test]
+    fn close_requests_cancel_and_wait_for_the_active_copy() {
+        use super::{Arc, AtomicBool, CopyJobs, Ordering};
+        let jobs = CopyJobs::default();
+        assert!(!jobs.cancel_before_close());
+        let flag = Arc::new(AtomicBool::new(false));
+        let other_flag = Arc::new(AtomicBool::new(false));
+        jobs.active.lock().unwrap().insert(9, Arc::clone(&flag));
+        jobs.active
+            .lock()
+            .unwrap()
+            .insert(10, Arc::clone(&other_flag));
+        assert!(jobs.cancel_before_close());
+        assert!(flag.load(Ordering::Acquire));
+        assert!(other_flag.load(Ordering::Acquire));
+        assert!(jobs.close_requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn navigation_allows_only_the_packaged_page() {
+        let origin = if cfg!(windows) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        assert!(is_trusted_navigation(
+            &Url::parse(&format!("{origin}/renderer/index.html")).unwrap(),
+            None
+        ));
+        for value in [
+            "https://example.com/renderer/index.html",
+            "file:///renderer/index.html",
+            "about:blank",
+            "tauri://evil/renderer/index.html",
+            "http://tauri.localhost.evil/renderer/index.html",
+            "tauri://localhost/renderer/dialogs/connect.html",
+            "tauri://localhost/renderer/index.html?redirect=external",
+        ] {
+            assert!(
+                !is_trusted_navigation(&Url::parse(value).unwrap(), None),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn development_origin_must_match_configured_loopback_server() {
+        let configured = Url::parse("http://127.0.0.1:1430/").unwrap();
+        let page = Url::parse("http://127.0.0.1:1430/renderer/index.html").unwrap();
+        assert!(is_trusted_navigation_for_mode(
+            &page,
+            Some(&configured),
+            true
+        ));
+        assert!(!is_trusted_navigation_for_mode(
+            &page,
+            Some(&configured),
+            false
+        ));
+        assert_eq!(is_trusted_navigation(&page, Some(&configured)), cfg!(dev));
+        for value in [
+            "http://127.0.0.1:1431/renderer/index.html",
+            "http://localhost:1430/renderer/index.html",
+            "http://127.0.0.1:1430/other.html",
+            "http://127.0.0.1:1430/renderer/index.html?redirect=external",
+            "https://example.com/renderer/index.html",
+        ] {
+            assert!(
+                !is_trusted_navigation(&Url::parse(value).unwrap(), Some(&configured)),
+                "{value}"
+            );
+        }
+        let remote = Url::parse("http://example.com:1430/").unwrap();
+        let remote_page = Url::parse("http://example.com:1430/renderer/index.html").unwrap();
+        assert!(!is_trusted_navigation(&remote_page, Some(&remote)));
+    }
+
+    #[test]
+    fn local_paths_must_be_absolute_and_well_formed() {
+        assert!(validate_local_path(std::env::temp_dir().to_str().unwrap()).is_ok());
+        for value in [
+            "",
+            "relative/path",
+            "sftp://host/path",
+            "file:///tmp/test",
+            "\0",
+        ] {
+            assert!(validate_local_path(value).is_err(), "{value:?}");
+        }
+        assert!(validate_local_path(&"x".repeat(65_537)).is_err());
+    }
+
+    #[test]
+    fn entry_names_cannot_escape_their_parent() {
+        for value in ["", ".", "..", "a/b", "a/", "/absolute", "\0"] {
+            assert!(validate_entry_name(value).is_err(), "{value:?}");
+        }
+        for value in ["name.txt", ".hidden", "space name", "name;$(literal)"] {
+            assert!(validate_entry_name(value).is_ok(), "{value:?}");
+        }
+        #[cfg(windows)]
+        for value in ["a\\b", "CON", "nul.txt", "name:stream", "name.", "name "] {
+            assert!(validate_entry_name(value).is_err(), "{value:?}");
+        }
+    }
+}

@@ -1,0 +1,393 @@
+use serde::Serialize;
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Device {
+    name: String,
+    path: Option<String>,
+    root_path: Option<String>,
+    kind: &'static str,
+    mounted: bool,
+    mount_id: Option<String>,
+    unmount_id: Option<String>,
+}
+
+#[derive(Serialize)]
+pub struct DiskSpace {
+    total: u64,
+    available: u64,
+}
+
+#[cfg(target_os = "linux")]
+pub fn filesystem_uri(path: &str, is_home: bool) -> Result<String, String> {
+    use gio::prelude::*;
+
+    if path == "/" || is_home {
+        return Ok(gio::File::for_path(path).uri().to_string());
+    }
+    VOLUME_MONITOR.with(|monitor| {
+        monitor
+            .mounts()
+            .into_iter()
+            .take(128)
+            .filter(|mount| !mount.is_shadowed())
+            .find(|mount| mounted_path(mount).as_deref() == Some(path))
+            .map(|mount| mount.root().uri().to_string())
+            .ok_or_else(|| "Device is no longer mounted.".to_owned())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn disk_space(uri: &str, cancellable: &gio::Cancellable) -> Result<DiskSpace, String> {
+    use gio::prelude::*;
+
+    let info = gio::File::for_uri(uri)
+        .query_filesystem_info("filesystem::size,filesystem::free", Some(cancellable))
+        .map_err(|error| error.message().to_string())?;
+    if !info.has_attribute("filesystem::size") || !info.has_attribute("filesystem::free") {
+        return Err("The filesystem did not report disk space.".to_owned());
+    }
+    Ok(DiskSpace {
+        total: info.attribute_uint64("filesystem::size"),
+        available: info.attribute_uint64("filesystem::free"),
+    })
+}
+
+#[cfg(windows)]
+pub fn disk_space(path: &str, is_home: bool) -> Result<DiskSpace, String> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+
+    if !is_home
+        && !discover()?
+            .iter()
+            .any(|row| row.path.as_deref() == Some(path))
+    {
+        return Err("Device is no longer mounted.".to_owned());
+    }
+    let path: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+    let (mut available, mut total) = (0, 0);
+    if unsafe {
+        GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            &mut available,
+            &mut total,
+            std::ptr::null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok(DiskSpace { total, available })
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static VOLUME_MONITOR: gio::VolumeMonitor = gio::VolumeMonitor::get();
+}
+
+#[cfg(target_os = "linux")]
+pub fn watch_changes(app: &tauri::AppHandle) {
+    use gio::prelude::ObjectExt;
+    use tauri::Emitter;
+
+    VOLUME_MONITOR.with(|monitor| {
+        for signal in [
+            "drive-connected",
+            "drive-disconnected",
+            "drive-changed",
+            "mount-added",
+            "mount-removed",
+            "mount-changed",
+            "volume-added",
+            "volume-removed",
+            "volume-changed",
+        ] {
+            let app = app.clone();
+            monitor.connect_local(signal, false, move |_| {
+                let _ = app.emit_to("main", "devices-changed", ());
+                None
+            });
+        }
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub fn discover() -> Result<Vec<Device>, String> {
+    Ok(VOLUME_MONITOR.with(discover_linux))
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
+    use gio::prelude::*;
+    use std::collections::HashSet;
+
+    let mut seen = HashSet::new();
+    let mut devices = Vec::new();
+    for mount in monitor.mounts().into_iter().take(128) {
+        if mount.is_shadowed() {
+            continue;
+        }
+        let root = mount.root();
+        if !seen.insert(root.uri()) {
+            continue;
+        }
+        let scheme = root.uri_scheme();
+        let kind = match scheme.as_deref() {
+            Some("mtp" | "afc") => "phone",
+            Some("file") | None => "disk",
+            _ => "network",
+        };
+        devices.push(Device {
+            name: mount.name().to_string(),
+            path: mounted_path(&mount),
+            root_path: root
+                .path()
+                .and_then(|path| path.into_os_string().into_string().ok()),
+            kind,
+            mounted: true,
+            mount_id: None,
+            unmount_id: unmount_id(&mount),
+        });
+    }
+    for volume in monitor.volumes().into_iter().take(128) {
+        if volume.get_mount().is_some() || !volume.can_mount() {
+            continue;
+        }
+        let phone = volume
+            .activation_root()
+            .is_some_and(|root| root.has_uri_scheme("mtp") || root.has_uri_scheme("afc"));
+        devices.push(Device {
+            name: volume.name().to_string(),
+            path: None,
+            root_path: None,
+            kind: if phone { "phone" } else { "disk" },
+            mounted: false,
+            mount_id: local_volume_id(&volume),
+            unmount_id: None,
+        });
+    }
+    devices.sort_by_key(|device| device.name.to_lowercase());
+    devices
+}
+
+#[cfg(target_os = "linux")]
+fn unmount_id(mount: &gio::Mount) -> Option<String> {
+    use gio::prelude::*;
+    let root = mount.root();
+    (mount.can_unmount()
+        && !mount.is_shadowed()
+        && root.path().as_deref() != Some(std::path::Path::new("/")))
+    .then(|| root.uri().to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn unmount_device(
+    id: &str,
+    parent: &impl gtk::prelude::IsA<gtk::Window>,
+    finish: impl FnOnce(Result<(), String>) + 'static,
+) {
+    use gio::prelude::*;
+
+    let mount = VOLUME_MONITOR.with(|monitor| {
+        let mut matches = monitor
+            .mounts()
+            .into_iter()
+            .filter(|mount| unmount_id(mount).as_deref() == Some(id));
+        let mount = matches.next()?;
+        matches.next().is_none().then_some(mount)
+    });
+    let Some(mount) = mount else {
+        finish(Err(
+            "This device is no longer available to unmount.".to_owned()
+        ));
+        return;
+    };
+    let operation = gtk::MountOperation::new(Some(parent));
+    mount.unmount_with_operation(
+        gio::MountUnmountFlags::NONE,
+        Some(&operation),
+        gio::Cancellable::NONE,
+        move |result| finish(result.map_err(|error| error.message().to_string())),
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn mounted_path(mount: &gio::Mount) -> Option<String> {
+    use gio::prelude::*;
+    let root = mount.root();
+    // MTP exposes storage directories at the device root.
+    let path = if root.has_uri_scheme("mtp") {
+        root.path().or_else(|| mount.default_location().path())
+    } else {
+        mount.default_location().path().or_else(|| root.path())
+    }?;
+    path.into_os_string().into_string().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn local_volume_id(volume: &gio::Volume) -> Option<String> {
+    use gio::prelude::*;
+    if let Some(root) = volume.activation_root() {
+        if root.has_uri_scheme("mtp") {
+            return Some(root.uri().to_string());
+        }
+        if !root.has_uri_scheme("file") {
+            return None;
+        }
+    }
+    let device = volume.identifier("unix-device")?;
+    Some(match volume.uuid() {
+        Some(uuid) => format!("{device}:{uuid}"),
+        None => device.to_string(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub fn mount_device(
+    id: &str,
+    parent: &impl gtk::prelude::IsA<gtk::Window>,
+    finish: impl FnOnce(Result<String, String>) + 'static,
+) {
+    use gio::prelude::*;
+    use std::time::Duration;
+
+    let volume = VOLUME_MONITOR.with(|monitor| {
+        let mut matches = monitor
+            .volumes()
+            .into_iter()
+            .filter(|volume| local_volume_id(volume).as_deref() == Some(id));
+        let volume = matches.next()?;
+        matches.next().is_none().then_some(volume)
+    });
+    let Some(volume) = volume else {
+        finish(Err("Device is no longer available.".to_owned()));
+        return;
+    };
+    if volume.get_mount().is_some() {
+        wait_for_mount_path(volume, finish);
+        return;
+    }
+    if !volume.can_mount() {
+        finish(Err("This device cannot be mounted.".to_owned()));
+        return;
+    }
+    let operation = gtk::MountOperation::new(Some(parent));
+    let cancellable = gio::Cancellable::new();
+    let cancel_after_timeout = cancellable.clone();
+    let timeout = gtk::glib::timeout_add_local_once(Duration::from_secs(60), move || {
+        cancel_after_timeout.cancel()
+    });
+    let finished_volume = volume.clone();
+    let mount_cancellable = cancellable.clone();
+    volume.mount(
+        gio::MountMountFlags::NONE,
+        Some(&operation),
+        Some(&mount_cancellable),
+        move |result| {
+            if !cancellable.is_cancelled() {
+                timeout.remove();
+            }
+            if let Err(error) = result {
+                if !error.matches(gio::IOErrorEnum::AlreadyMounted) {
+                    finish(Err(if cancellable.is_cancelled() {
+                        "Device mount timed out.".to_owned()
+                    } else {
+                        error.message().to_string()
+                    }));
+                    return;
+                }
+            }
+            wait_for_mount_path(finished_volume, finish);
+        },
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn wait_for_mount_path(volume: gio::Volume, finish: impl FnOnce(Result<String, String>) + 'static) {
+    use gio::prelude::*;
+    use std::time::Duration;
+
+    let find_path = move || {
+        volume
+            .get_mount()
+            .and_then(|mount| mounted_path(&mount))
+            .or_else(|| {
+                let root = volume.activation_root()?;
+                if !root.has_uri_scheme("mtp") {
+                    return None;
+                }
+                root.path()?.into_os_string().into_string().ok()
+            })
+    };
+    if let Some(path) = find_path() {
+        finish(Ok(path));
+        return;
+    }
+    let mut completion = Some(finish);
+    let mut attempts = 0;
+    gtk::glib::timeout_add_local(Duration::from_millis(200), move || {
+        attempts += 1;
+        if let Some(path) = find_path() {
+            completion.take().unwrap()(Ok(path));
+        } else if attempts == 10 {
+            completion.take().unwrap()(Err(
+                "Mounted, but the device has no filesystem path yet.".to_owned()
+            ));
+        } else {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        gtk::glib::ControlFlow::Break
+    });
+}
+
+#[cfg(windows)]
+pub fn discover() -> Result<Vec<Device>, String> {
+    use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+
+    // This call returns a drive-letter mask without opening the volumes.
+    let mask = unsafe { GetLogicalDrives() };
+    if mask == 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    Ok((0..26)
+        .filter(|index| mask & (1 << index) != 0)
+        .map(|index| {
+            let letter = char::from(b'A' + index);
+            Device {
+                name: format!("{letter}:"),
+                path: Some(format!("{letter}:{}", std::path::MAIN_SEPARATOR)),
+                root_path: None,
+                kind: "disk",
+                mounted: true,
+                mount_id: None,
+                unmount_id: None,
+            }
+        })
+        .collect())
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+pub fn discover() -> Result<Vec<Device>, String> {
+    Ok(Vec::new())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gio_reports_capacity_for_the_local_filesystem() {
+        let space = disk_space(&filesystem_uri("/", false).unwrap(), &gio::Cancellable::new()).unwrap();
+        assert!(space.total > 0);
+        assert!(space.available <= space.total);
+    }
+    #[test]
+    fn gio_reports_capacity_for_home_inside_a_mount() {
+        let home = std::env::current_dir().unwrap();
+        let path = home.to_str().unwrap();
+        let uri = filesystem_uri(path, true).unwrap();
+        let space = disk_space(&uri, &gio::Cancellable::new()).unwrap();
+        assert!(space.total > 0);
+        assert!(space.available <= space.total);
+    }
+}

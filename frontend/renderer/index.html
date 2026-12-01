@@ -1,0 +1,421 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data: blob:; media-src 'self' file: blob:; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';" />
+        <title></title>
+        <link rel="stylesheet" href="styles/index.css">
+        <link rel="stylesheet" href="../assets/font/bootstrap-icons.css">
+        <link rel="stylesheet" href="styles/titlebar.css">
+        <link rel="stylesheet" href="styles/toolbar.css">
+        <link rel="stylesheet" href="styles/tauri-conversion.css">
+        <!-- <link rel="stylesheet" href="../../node_modules/material-design-icons/iconfont/material-icons.css"> -->
+    </head>
+    <body>
+
+        <div class="titlebar" data-tauri-drag-region>
+            <div class="titlebar-menu">
+                <div class="menu-item" tabindex="0">File
+                    <div class="menu-dropdown">
+                        <div class="menu-dropdown-item" data-action="new-window">New Window</div>
+                        <div class="menu-dropdown-item" data-action="new-tab">New Tab<span class="menu-shortcut">Ctrl+T</span></div>
+                        <div class="menu-dropdown-item" data-action="close-tab" tabindex="0" role="button">Close Tab<span class="menu-shortcut">Ctrl+W</span></div>
+                        <div class="menu-dropdown-item disabled" data-action="open-folder-in-tab" tabindex="0" role="button" aria-disabled="true">Open in New Tab</div>
+                        <div class="menu-dropdown-item" data-action="new-folder" data-requires="location">New Folder<span class="menu-shortcut">Ctrl+Shift+N</span></div>
+                        <hr />
+                        <div class="menu-dropdown-item disabled" role="button" tabindex="0" aria-disabled="true" data-action="add-workspace" data-requires="location">Add to Workspace</div>
+                        <div class="menu-dropdown-item disabled" role="button" tabindex="0" aria-disabled="true" data-action="terminal" data-requires="location">Open Terminal Here</div>
+                        <div class="menu-dropdown-item" data-action="properties" tabindex="0" role="button" aria-disabled="true">Properties</div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="settings" tabindex="0" role="button">Settings</div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="connect" tabindex="0" role="button">Connect to Network...</div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="exit">Exit</div>
+                    </div>
+                </div>
+                <div class="menu-item" tabindex="0">Edit
+                    <div class="menu-dropdown">
+                        <div class="menu-dropdown-item" data-action="cut" data-requires="selection">Cut<span class="menu-shortcut">Ctrl+X</span></div>
+                        <div class="menu-dropdown-item" data-action="copy" data-requires="selection">Copy<span class="menu-shortcut">Ctrl+C</span></div>
+                        <div class="menu-dropdown-item" data-action="paste" data-requires="clipboard">Paste<span class="menu-shortcut">Ctrl+V</span></div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="rename" data-requires="single">Rename<span class="menu-shortcut">F2</span></div>
+                        <div class="menu-dropdown-item" data-action="delete" data-requires="selection">Delete<span class="menu-shortcut">Del</span></div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="select-all">Select All<span class="menu-shortcut">Ctrl+A</span></div>
+                        <div class="menu-dropdown-item disabled" role="button" tabindex="0" aria-disabled="true" data-action="find">Find<span class="menu-shortcut">Ctrl+F</span></div>
+                        <hr />
+                        <div class="menu-submenu">
+                            <div class="menu-dropdown-item" tabindex="0" data-requires="selection-location">Compress</div>
+                            <div class="menu-subdropdown">
+                                <div class="menu-dropdown-item disabled" aria-disabled="true" role="button" tabindex="0" data-action="compress-zip" data-requires="selection-location">ZIP</div>
+                                <div class="menu-dropdown-item disabled" aria-disabled="true" tabindex="0" role="button" data-action="compress-gz" data-requires="selection-location">tar.gz</div>
+                                <div class="menu-dropdown-item disabled" aria-disabled="true" tabindex="0" role="button" data-action="compress-xz" data-requires="selection-location">tar.xz</div>
+                            </div>
+                        </div>
+                        <div class="menu-dropdown-item disabled" aria-disabled="true" role="button" tabindex="0" data-action="extract" data-requires="archive">Extract</div>
+                    </div>
+                </div>
+                <div class="menu-item" tabindex="0">View
+                    <div class="menu-dropdown">
+                        <div class="menu-submenu">
+                            <div class="menu-dropdown-item">Layout</div>
+                            <div class="menu-subdropdown">
+                                <div class="menu-dropdown-item" data-action="view-grid" data-view="grid_view">Grid View</div>
+                                <div class="menu-dropdown-item" data-action="view-list" data-view="list_view">List View</div>
+                            </div>
+                        </div>
+                        <div class="menu-submenu">
+                            <div class="menu-dropdown-item">Group By</div>
+                            <div class="menu-subdropdown">
+                                <div class="menu-dropdown-item" data-action="group-none" data-group="None">None</div>
+                                <div class="menu-dropdown-item" data-action="group-type" data-group="Type">Type</div>
+                                <div class="menu-dropdown-item" data-action="group-date" data-group="Date Modified">Date Modified</div>
+                                <div class="menu-dropdown-item" data-action="group-size" data-group="Size">Size</div>
+                            </div>
+                        </div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="sidebar" data-checked="sidebar">SideBar<span class="menu-shortcut">Ctrl+B</span></div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="refresh" data-requires="location" tabindex="0" role="button">Refresh<span class="menu-shortcut">F5</span></div>
+                        <div class="menu-dropdown-item" data-action="reload">Reload<span class="menu-shortcut">Ctrl+R</span></div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="toggle-devtools">Toggle Developer Tools</div>
+                        <div class="menu-dropdown-item" role="button" tabindex="0" data-action="fullscreen">Toggle Full Screen</div>
+                    </div>
+                </div>
+                <div class="menu-item" tabindex="0">Go
+                    <div class="menu-dropdown">
+                        <div class="menu-dropdown-item" data-action="back">Back<span class="menu-shortcut">Alt+Left</span></div>
+                        <div class="menu-dropdown-item" data-action="forward">Forward<span class="menu-shortcut">Alt+Right</span></div>
+                        <div class="menu-dropdown-item" data-action="up" data-requires="up">Up One Level<span class="menu-shortcut">Alt+Up</span></div>
+                        <hr />
+                        <div class="menu-dropdown-item" data-action="go-home">Home</div>
+                        <div class="menu-dropdown-item" role="button" tabindex="0" data-action="go-dashboard">Dashboard</div>
+                        <div class="menu-dropdown-item disabled" role="button" tabindex="0" aria-disabled="true" data-action="go-recent">Recent</div>
+                        <div class="menu-dropdown-item" data-action="go-root">File System</div>
+                    </div>
+                </div>
+                <div class="menu-item" tabindex="0">Help
+                    <div class="menu-dropdown">
+                        <div class="menu-dropdown-item" data-action="keyboard-shortcuts" tabindex="0" role="button">Keyboard Shortcuts</div>
+                        <div class="menu-dropdown-item" data-action="about" tabindex="0" role="button">About</div>
+                    </div>
+                </div>
+            </div>
+            <div class="titlebar-drag" data-tauri-drag-region></div>
+            <div class="titlebar-title"></div>
+            <div class="titlebar-controls">
+                <button class="titlebar-btn titlebar-min" title="Minimize">&#x2013;</button>
+                <button class="titlebar-btn titlebar-max" title="Maximize">&#x25A1;</button>
+                <button class="titlebar-btn titlebar-close" title="Close">&#x2715;</button>
+            </div>
+        </div>
+        <div class="menu">
+            <div class="nav_header hidden">
+                <button class="button new folder"><i class="bi bi-folder-plus"></i></button>
+                <button class="button cut"><i class="bi bi-scissors"></i></button>
+                <button class="button copy"><i class="bi bi-copy"></i></button>
+                <button class="button paste"><i class="bi bi-clipboard-check"></i></button>
+                <button class="button delete"><i class="bi bi-trash"></i></button>
+
+                <button class="button settings"><i class="bi bi-sliders right"></i></button>
+
+            </div>
+            <div class="navigation">
+                <button id="btn_back" class="back button" type="button" title="Back" aria-label="Back" disabled><i class="bi bi-chevron-left" aria-hidden="true"></i></button>
+                <button id="btn_forward" class="forward button" type="button" title="Forward" aria-label="Forward" disabled><i class="bi bi-chevron-right" aria-hidden="true"></i></button>
+                <button id="btn_up" class="up button" type="button" title="Up One Level" aria-label="Up One Level" disabled><i class="bi bi-chevron-up" aria-hidden="true"></i></button>
+                <div class="breadcrumbs"></div>
+                <input type="text" spellcheck="false" autocomplete="off" class="location hidden" role="combobox"
+                    aria-label="Location" aria-autocomplete="list" aria-controls="location-suggestions" aria-expanded="false">
+                <div id="location-suggestions" class="autocomplete-popup hidden" role="listbox" aria-label="Folder suggestions"></div>
+                <div class="filter" contenteditable="true" role="textbox" aria-label="Filter files" data-placeholder="Filter"></div>
+                <div class="find_menu">
+                    <button class="button find" type="button" title="Find Files" aria-label="Find Files" aria-expanded="false" aria-controls="tauri-search-form">
+                        <i class="bi bi-search"></i>
+                    </button>
+                </div>
+                <input type="text" class="placeholder" style="width: 0; position: absolute; z-index: -1;"></input>
+                <div class="disk_space" role="status" aria-label="Current location disk space" hidden>
+                    <span></span><span></span><span></span>
+                </div>
+                <!-- <div class="settings_menu">
+                    <div class="button settings" title="Settings">
+                        <i class="bi bi-gear"></i>
+                    </div>
+                </div> -->
+            </div>
+        </div>
+
+        <!-- Keep the selection rectangle outside of container for now -->
+        <div class="selection-rectangle" aria-hidden="true" hidden></div>
+
+        <div class="container">
+
+            <div class="sidebar" id="tauri-sidebar" aria-label="Places"></div>
+            <div class="sidebar_draghandle" role="separator" aria-orientation="vertical"
+                aria-label="Resize sidebar" aria-controls="tauri-sidebar" tabindex="0"></div>
+
+            <div class="tauri-workspace">
+                <div class="tab-header" role="tablist" aria-label="Open folders"></div>
+                <div class="tab-content-toolbar" role="toolbar" aria-label="File actions">
+                    <button class="toolbar-btn tauri-new-folder" type="button" title="New Folder" aria-label="New Folder" disabled><i class="bi bi-folder-plus" aria-hidden="true"></i></button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-cut" type="button" title="Cut" aria-label="Cut" disabled><i class="bi bi-scissors" aria-hidden="true"></i></button>
+                    <button class="toolbar-btn tauri-copy" type="button" title="Copy" aria-label="Copy" disabled><i class="bi bi-copy" aria-hidden="true"></i></button>
+                    <button class="toolbar-btn tauri-paste" type="button" title="Paste" aria-label="Paste" disabled><i class="bi bi-clipboard-check" aria-hidden="true"></i></button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-rename" type="button" title="Rename" aria-label="Rename" disabled><i class="bi bi-pencil" aria-hidden="true"></i></button>
+                    <button class="toolbar-btn tauri-delete" type="button" title="Delete" aria-label="Delete" disabled><i class="bi bi-trash" aria-hidden="true"></i></button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-compress" type="button" title="Compress to Zip" aria-label="Compress" disabled><i class="bi bi-file-earmark-zip" aria-hidden="true"></i></button>
+                    <button class="toolbar-btn tauri-extract" type="button" title="Extract archive" aria-label="Extract" disabled><i class="bi bi-box-arrow-in-down" aria-hidden="true"></i></button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-properties" type="button" title="Properties" aria-label="Properties" disabled><i class="bi bi-info-circle" aria-hidden="true"></i></button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-hidden-toggle" type="button" title="Hide Hidden Files" aria-label="Hide Hidden Files" aria-pressed="true"><i class="bi bi-eye-slash" aria-hidden="true"></i></button>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-sort-control" type="button" title="Sort By" aria-label="Sort By" aria-haspopup="menu" aria-expanded="false" aria-controls="toolbar-view-menu">
+                        <i class="bi bi-sort-down" aria-hidden="true"></i>
+                    </button>
+                    <select class="tauri-sort-select" hidden>
+                        <option value="mtime:desc">Last Modified</option>
+                        <option value="mtime:asc">First Modified</option>
+                        <option value="ctime:desc">Last Changed</option>
+                        <option value="ctime:asc">First Changed</option>
+                        <option value="atime:desc">Last Accessed</option>
+                        <option value="atime:asc">First Accessed</option>
+                        <option value="name:asc">A-Z</option>
+                        <option value="name:desc">Z-A</option>
+                        <option value="size:asc">Size: Smallest First</option>
+                        <option value="size:desc">Size: Largest First</option>
+                        <option value="location:asc">Location: A-Z</option>
+                        <option value="location:desc">Location: Z-A</option>
+                        <option value="type:asc">Type: A-Z</option>
+                        <option value="type:desc">Type: Z-A</option>
+                        <option value="count:asc">Items: Fewest First</option>
+                        <option value="count:desc">Items: Most First</option>
+                    </select>
+                    <button class="toolbar-btn tauri-group-control" type="button" title="Group By" aria-label="Group By" aria-haspopup="menu" aria-expanded="false" aria-controls="toolbar-view-menu">
+                        <i class="bi bi-collection" aria-hidden="true"></i>
+                    </button>
+                    <select class="tauri-group-select" hidden><option value="None">None</option><option value="Type">Type</option><option value="Date Modified">Date Modified</option><option value="Size">Size</option></select>
+                    <span class="toolbar-sep" aria-hidden="true"></span>
+                    <button class="toolbar-btn tauri-view-toggle" type="button" title="List View" aria-label="List View"><i class="bi bi-list" aria-hidden="true"></i></button>
+                    <button class="toolbar-btn settings" type="button" title="Settings" aria-label="Settings"><i class="bi bi-gear" aria-hidden="true"></i></button>
+                </div>
+                <form id="tauri-search-form" class="tauri-search-form" hidden>
+                    <div class="tauri-search-row tauri-search-primary">
+                        <label class="tauri-search-term">Search term
+                            <input type="search" name="query" class="tauri-search-query" aria-label="Search filenames" placeholder="Search from current location" maxlength="1024" required>
+                        </label>
+                        <div class="tauri-search-actions">
+                            <button type="submit">Search</button>
+                            <button class="tauri-search-options" type="button" aria-expanded="false" aria-controls="tauri-search-filters">More options</button>
+                            <button class="tauri-search-stop" type="button" disabled hidden>Stop</button>
+                            <button class="tauri-search-close" type="button" aria-label="Close Search">Close</button>
+                        </div>
+                    </div>
+                    <div id="tauri-search-filters" class="tauri-search-row" hidden>
+                        <div class="tauri-search-range tauri-search-dates">
+                            <label>Modified from <input type="datetime-local" name="modifiedFrom"></label>
+                            <label>Modified to <input type="datetime-local" name="modifiedTo"></label>
+                        </div>
+                        <div class="tauri-search-range tauri-search-sizes">
+                            <label>Minimum size (bytes) <input type="number" name="minSize" min="0" step="1"></label>
+                            <label>Maximum size (bytes) <input type="number" name="maxSize" min="0" step="1"></label>
+                        </div>
+                        <label>Max Search Depth <input type="number" name="folderDepth" min="1" max="5" step="1" value="1"></label>
+                    </div>
+                    <div class="tauri-search-status" role="status" aria-live="polite"></div>
+                </form>
+                <div class="main" tabindex="-1" role="region" aria-label="Folder contents" aria-busy="false"></div>
+                <div class="footer">
+                    <div class="msg" role="status" aria-live="polite" aria-atomic="true"></div>
+                    <div class="tauri-operation-progress"></div>
+                    <template id="tauri-operation-progress-template">
+                        <div class="progress" role="group">
+                            <span class="tauri-operation-target" aria-hidden="true"></span>
+                            <div class="progress_status" role="status" aria-live="polite" aria-atomic="true"></div>
+                            <progress aria-label="File operation progress" class="progress_bar" value="0" max="100"></progress>
+                            <button class="progress_cancel" type="button">Cancel</button>
+                        </div>
+                    </template>
+                    <div class="zoom_controls"></div>
+                </div>
+            </div>
+            <div class="sentinel"></div>
+
+        </div>
+        <div id="toolbar-view-menu" class="menu-dropdown tauri-toolbar-menu" role="menu" hidden></div>
+        <div class="context_menu tauri-file-menu hidden" role="menu" aria-label="File actions"></div>
+        <template id="tauri-inline-rename-template">
+            <form class="tauri-inline-rename">
+                <input aria-label="Name" title="Enter to save · Esc to cancel"
+                    type="text" autocomplete="off" spellcheck="false" required>
+                <div class="tauri-rename-error" role="alert"></div>
+            </form>
+        </template>
+        <dialog class="tauri-view-dialog" aria-labelledby="tauri-view-title">
+            <h2 id="tauri-view-title">View preferences</h2>
+            <div class="tauri-appearance-preferences">
+                <label class="tauri-preference-row">Theme
+                    <select class="tauri-theme-select" aria-label="Theme">
+                        <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
+                        <option value="modern-light">Modern Light</option><option value="modern-dark">Modern Dark</option>
+                    </select>
+                </label>
+                <label class="tauri-preference-row">Grid icon size
+                    <select class="tauri-grid-size" aria-label="Grid icon size"></select>
+                </label>
+                <label class="tauri-preference-row">List icon size
+                    <select class="tauri-list-size" aria-label="List icon size"></select>
+                </label>
+                <div class="tauri-column-preferences">
+                    <fieldset class="tauri-grid-columns"><legend>Grid details</legend></fieldset>
+                    <fieldset class="tauri-list-columns"><legend>List columns</legend></fieldset>
+                </div>
+            </div>
+            <div class="tauri-delete-actions"><button class="tauri-view-close" type="button">Close</button></div>
+        </dialog>
+        <template id="tauri-network-template">
+            <section class="tauri-network" aria-label="Network">
+                <form class="tauri-network-form">
+                    <h2><i class="bi bi-hdd-network" aria-hidden="true"></i> Connect to Server</h2>
+                    <label for="tauri-server-address">Server Address</label>
+                    <div class="tauri-network-connect">
+                        <input id="tauri-server-address" required spellcheck="false" autocomplete="off"
+                            inputmode="url" aria-describedby="tauri-network-address-help" placeholder="smb://server/share">
+                        <button type="submit"><i class="bi bi-plug" aria-hidden="true"></i> Connect</button>
+                    </div>
+                    <p id="tauri-network-address-help">Use an SMB or SFTP address, such as <code>smb://server/share</code> or <code>sftp://server</code>.</p>
+                    <p class="tauri-network-status" role="status"></p>
+                </form>
+                <section class="tauri-network-connections" aria-labelledby="tauri-connected-shares">
+                    <h2 id="tauri-connected-shares">Connected Shares</h2>
+                    <p class="tauri-network-empty">No connected shares</p>
+                    <ul class="tauri-network-shares"></ul>
+                </section>
+            </section>
+        </template>
+        <template id="tauri-settings-template">
+            <section class="tauri-settings" aria-label="Settings">
+                <h2>Default View</h2>
+                <label class="tauri-preference-row">View <select name="view" aria-label="View"><option value="grid">Grid</option><option value="list">List</option></select></label>
+                <label class="tauri-preference-row">Sort By <select name="sort" aria-label="Sort By"></select></label>
+                <label class="tauri-preference-row">Sort Direction <select name="direction" aria-label="Sort Direction"><option value="asc">Ascending</option><option value="desc">Descending</option></select></label>
+                <label class="tauri-preference-row">Group By <select name="group" aria-label="Group By"></select></label>
+                <label class="tauri-preference-row">Show Hidden <input name="hidden" type="checkbox"></label>
+                <label class="tauri-preference-row">Show Tab Toolbar <input name="toolbar" type="checkbox"></label>
+                <label class="tauri-preference-row">Show Remote Folder Sizes <input name="remoteSizes" type="checkbox"></label>
+                <h2>Icons</h2>
+                <label class="tauri-preference-row">Ctrl+Wheel Resize Icons <input name="wheelResize" type="checkbox"></label>
+            </section>
+        </template>
+        <dialog class="tauri-view-dialog tauri-archive-destination" aria-labelledby="tauri-archive-destination-title">
+            <form method="dialog">
+                <h2 id="tauri-archive-destination-title">Choose archive destination</h2>
+                <label>Destination folder <input type="text" required spellcheck="false" autocomplete="off"></label>
+                <div class="tauri-delete-actions">
+                    <button type="button" value="cancel">Cancel</button>
+                    <button value="compress">Compress</button>
+                </div>
+            </form>
+        </dialog>
+        <dialog class="tauri-delete-dialog" aria-labelledby="tauri-delete-title" aria-describedby="tauri-delete-description">
+            <form class="tauri-delete-form">
+                <h2 id="tauri-delete-title">Delete items?</h2>
+                <p id="tauri-delete-description"></p>
+                <div class="tauri-delete-actions">
+                    <button class="tauri-delete-cancel" type="button">Cancel</button>
+                    <button class="tauri-delete-confirm" type="submit">Delete</button>
+                </div>
+            </form>
+        </dialog>
+        <dialog class="tauri-conflict-dialog" aria-labelledby="tauri-conflict-title" aria-describedby="tauri-conflict-description">
+            <h2 id="tauri-conflict-title">Copy conflicts</h2>
+            <p id="tauri-conflict-description">Choose Overwrite to replace an existing item, or Keep to leave it unchanged. Previous items are retained in recovery folders.</p>
+            <div class="tauri-conflict-list"></div>
+            <div class="tauri-delete-actions">
+                <button class="tauri-conflict-skip" type="button">Skip All</button>
+                <button class="tauri-conflict-overwrite" type="button">Overwrite All</button>
+            </div>
+        </dialog>
+        <dialog class="tauri-properties-dialog" aria-labelledby="tauri-properties-title">
+            <h2 id="tauri-properties-title">Properties</h2>
+            <div class="tauri-properties-body"></div>
+            <form method="dialog" class="tauri-delete-actions"><button autofocus>Close</button></form>
+        </dialog>
+        <!-- Keyboard shortcuts use the same overlay and panel styling as About. -->
+        <dialog id="shortcuts-dialog" class="tauri-help-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" aria-describedby="shortcuts-description">
+            <div class="about-dialog-content shortcuts-dialog-content">
+                <h2 id="shortcuts-title" class="about-dialog-title">Keyboard Shortcuts</h2>
+                <p id="shortcuts-description">Use shortcuts with the file view focused. Text fields keep their editing shortcuts.</p>
+                <div class="shortcuts-list" tabindex="0" aria-label="Keyboard shortcut reference">
+                    <table>
+                        <thead><tr><th scope="col">Shortcut</th><th scope="col">Action</th></tr></thead>
+                        <tbody>
+                            <tr><td><kbd>Ctrl+T</kbd></td><td>New tab</td></tr>
+                            <tr><td><kbd>Ctrl+Tab</kbd> / <kbd>Ctrl+Shift+Tab</kbd></td><td>Switch tabs</td></tr>
+                            <tr><td><kbd>Ctrl+W</kbd></td><td>Close the active tab</td></tr>
+                            <tr><td><kbd>Ctrl+Enter</kbd></td><td>Open focused folder in a new tab</td></tr>
+                            <tr><td><kbd>Ctrl+Shift+N</kbd></td><td>New folder</td></tr>
+                            <tr><td><kbd>Ctrl+L</kbd></td><td>Edit location</td></tr>
+                            <tr><td><kbd>Alt+Left / Backspace</kbd></td><td>Go back</td></tr>
+                            <tr><td><kbd>Alt+Right</kbd></td><td>Go forward</td></tr>
+                            <tr><td><kbd>Alt+Up</kbd></td><td>Go to the parent folder</td></tr>
+                            <tr><td><kbd>Arrow keys</kbd></td><td>Move selection; Up/Down follow grid rows</td></tr>
+                            <tr><td><kbd>Shift+Arrow keys</kbd></td><td>Extend or contract a selection range</td></tr>
+                            <tr><td><kbd>Ctrl+Arrow keys</kbd></td><td>Move focus without changing selection</td></tr>
+                            <tr><td><kbd>Ctrl+Space</kbd></td><td>Toggle the focused item</td></tr>
+                            <tr><td><kbd>Home / End</kbd></td><td>First / last visible item</td></tr>
+                            <tr><td><kbd>Page Up / Page Down</kbd></td><td>Move by one visible page</td></tr>
+                            <tr><td><kbd>Enter</kbd></td><td>Open the focused file or folder</td></tr>
+                            <tr><td><kbd>Ctrl+A</kbd></td><td>Select all</td></tr>
+                            <tr><td><kbd>Ctrl+X</kbd></td><td>Cut selection</td></tr>
+                            <tr><td><kbd>Ctrl+C</kbd></td><td>Copy selection</td></tr>
+                            <tr><td><kbd>Ctrl+V</kbd></td><td>Paste</td></tr>
+                            <tr><td><kbd>F2</kbd></td><td>Rename selection</td></tr>
+                            <tr><td><kbd>Ctrl+B</kbd></td><td>Toggle sidebar</td></tr>
+                            <tr><td><kbd>F5</kbd> / <kbd>Ctrl+R</kbd></td><td>Refresh folder</td></tr>
+                            <tr><td><kbd>Ctrl+Wheel</kbd></td><td>Resize file icons</td></tr>
+                            <tr><td><kbd>Escape</kbd></td><td>Clear selection; Escape in the filter clears it</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="about-dialog-footer">
+                    <button type="button" class="about-dialog-close-btn" data-dialog-close>Close</button>
+                </div>
+            </div>
+        </dialog>
+        <!-- About Dialog -->
+        <dialog id="about-dialog" class="tauri-help-dialog" role="dialog" aria-modal="true" aria-label="About">
+            <div class="about-dialog-content">
+                <!-- <div class="about-dialog-title">About SFM</div> -->
+                <div class="about-dialog-body">
+                    <div id="about-app-name" style="font-size:1.2em;font-weight:bold;margin-bottom:2px;"></div>
+                    <div id="about-app-description" style="color:#bbb;font-size:0.98em;margin-bottom:10px;"></div>
+                    <div id="about-app-version" style="margin-bottom:2px;"></div>
+                    <div style="margin-bottom:10px;">Powered by Tauri</div>
+                    <div style="margin-bottom:6px;">© 2026 Michael Vanderford</div>
+                    <div style="margin-bottom:6px;"><a id="project-homepage" href="https://github.com/michael-vanderford/sfm">Project Homepage</a></div>
+                    <div id="project-homepage-status" role="status"></div>
+                    <div style="color:#aaa;">Licensed under MIT</div>
+                </div>
+                <div class="about-dialog-footer">
+                    <button id="about-dialog-close" class="about-dialog-close-btn" data-dialog-close>Close</button>
+                </div>
+            </div>
+        </dialog>
+        <script src="recent-groups.js"></script>
+        <script src="file-groups.js"></script>
+        <script src="tauri-bridge.js"></script>
+        <script src="drag-selection.js"></script>
+        <script src="file-drag-drop.js"></script>
+        <script src="directory-watch.js"></script>
+        <script src="tauri-app.js"></script>
+    </body>
+</html>
