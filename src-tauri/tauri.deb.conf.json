@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": ["deb"],
+    "linux": {
+      "deb": {
+        "depends": ["libarchive13 | libarchive13t64", "gvfs-backends"],
+        "recommends": ["gvfs-fuse", "ffmpeg (>= 7:6.1)"],
+        "files": {
+          "/usr/share/pixmaps/electron-file-manager-tauri.png": "icons/icon.png"
+        },
+        "desktopTemplate": "packaging/x11.desktop"
+      }
+    }
+  }
+}

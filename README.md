@@ -60,25 +60,38 @@ globally bounded and in-flight filesystem calls are not cancellable.
 - Tauri v2 Linux system dependencies, including WebKitGTK 4.1
 - Linux libarchive runtime with gzip, xz and bzip2 support (`libarchive.so.13`, supplied by packages such as `libarchive13` or `libarchive13t64` on Debian-based distributions)
 - A `C.UTF-8` locale for archive filenames
+- FFmpeg 6.1 or later for Linux video previews. The Debian package recommends it.
 
 Create ZIP, tar.gz and tar.xz archives. Extract ZIP, TAR, tar.gz, tgz, tar.xz,
 tar.bz2 and 7z to folders. Extract standalone gzip, xz and bzip2 streams to
 files. If the output already exists, choose Keep or Overwrite. Each job
 allows up to 100,000 entries and 16 GiB of uncompressed data.
 
-From this directory, run `npm install` once and then `npm run tauri dev`.
-`npm run dev` remains available as a shortcut.
-If the Tauri CLI fails while creating a file watcher, `npm run dev:standalone`
-builds the bridge and launches the app with bundled assets through Cargo. Run the
-command again after changing source files to pick up edits.
-On Linux, `npm run dev:graphics-safe` launches the same bundled app with
-WebKitGTK's DMA-BUF renderer disabled. Use it to compare graphics crashes with
-the normal launch. This setting applies to that launch and its webview only.
-See the [Tauri Linux graphics guide](https://v2.tauri.app/develop/debug/linux-graphics/).
-The npm scripts build the generated Tauri bridge automatically. Before invoking
-Cargo or the Tauri CLI directly, run `npm run build:bridge`.
+From this directory, run `npm install` once and then `npm run dev`.
+`npm run tauri -- dev` starts the same app. Both commands use X11 on Linux.
+The first Linux dev launch registers a hidden desktop entry under
+`${XDG_DATA_HOME:-~/.local/share}/applications` so GNOME can match the window to
+its icon without installing the Debian package.
+If the Tauri file watcher fails to start, use `npm run dev -- --no-watch`.
+On X11, WebKitGTK versions before 2.54 use the fallback renderer to avoid
+titlebar clipping during live resize. An explicit
+`WEBKIT_DISABLE_DMABUF_RENDERER` value takes precedence.
+Tauri builds the bridge before development and packaging. For direct Cargo
+launches or builds, run `npm run build:bridge` first.
 For a standalone debug binary that loads bundled assets without a development
 server, use `cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol`.
+
+On Linux, `npm run build:deb` builds the Debian package under
+`src-tauri/target/release/bundle/deb/`. The installed application-menu launcher
+sets `GDK_BACKEND=x11` for GTK and WebKitGTK. On a Wayland desktop this uses
+XWayland. For a direct terminal launch, use
+`GDK_BACKEND=x11 electron-file-manager-tauri`.
+
+On Windows, run `npm ci` and then `npm run build:windows` from a machine
+configured with the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows).
+The MSI is written under `src-tauri/target/release/bundle/msi/` and the
+NSIS setup EXE under `src-tauri/target/release/bundle/nsis/`. These are
+conversion test builds. See the plan for Windows features and acceptance still open.
 
 Local filesystem commands require absolute paths. The location editor also accepts
 local `file://` URLs and completes directory names. On Linux, supported network
@@ -100,8 +113,8 @@ identity checks and unlink are separate system calls: concurrent external change
 can still race them. Closing the window during Delete requests cancellation and waits for the worker
 before closing; a blocked filesystem call can delay this. Linux X11 debug-app checks cover confirmation, completion,
 permission failures, cancellation and titlebar close using disposable fixtures.
-Windows, Wayland, packaged builds, hostile race testing and mount-boundary fixtures
-remain outstanding; see the tracker for acceptance limits.
+Windows, Wayland, broader packaged file-operation checks, hostile race testing and
+mount-boundary fixtures remain outstanding; see the tracker for acceptance limits.
 
 
 Clipboard intent and listing/status UI now have complete renderer workflows with

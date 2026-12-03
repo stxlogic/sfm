@@ -1350,15 +1350,15 @@ fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), St
         return Err("Too many folders to watch".to_owned());
     }
     for path in &paths {
+        #[cfg(target_os = "linux")]
+        if !Path::new(path).is_absolute() {
+            parse_network_location(path)?;
+            continue;
+        }
         validate_local_path(path)?;
     }
     #[cfg(target_os = "linux")]
-    {
-        let target = window.clone();
-        window
-            .run_on_main_thread(move || common::directory_watch::sync(&target, paths))
-            .map_err(|error| error.to_string())?;
-    }
+    common::directory_watch::sync(window, paths);
     Ok(())
 }
 
@@ -1417,6 +1417,156 @@ fn parse_network_location(address: &str) -> Result<Url, String> {
         );
     }
     Ok(uri)
+}
+
+#[cfg(target_os = "linux")]
+fn mount_browse_location(file: &gio::File, cancellable: &gio::Cancellable) -> Result<(), String> {
+    use gio::prelude::*;
+    use gtk::glib::{self, ControlFlow, MainContext, MainLoop, Priority};
+
+    let context = MainContext::new();
+    let result = std::rc::Rc::new(std::cell::Cell::new(None));
+    context
+        .with_thread_default(|| {
+            let event_loop = MainLoop::new(Some(&context), false);
+            let finish_loop = event_loop.clone();
+            let finish_result = result.clone();
+            let operation = gio::MountOperation::new();
+            operation.connect_ask_password(|operation, _, _, _, flags| {
+                if flags.contains(gio::AskPasswordFlags::ANONYMOUS_SUPPORTED) {
+                    operation.set_anonymous(true);
+                    operation.reply(gio::MountOperationResult::Handled);
+                } else {
+                    operation.reply(gio::MountOperationResult::Aborted);
+                }
+            });
+            file.mount_enclosing_volume(
+                gio::MountMountFlags::NONE,
+                Some(&operation),
+                Some(cancellable),
+                move |mounted| {
+                    finish_result.set(Some(mounted));
+                    finish_loop.quit();
+                },
+            );
+            let cancel_loop = event_loop.clone();
+            let deadline = cancellable.clone();
+            let timeout = glib::timeout_source_new(
+                std::time::Duration::from_millis(100),
+                None,
+                Priority::DEFAULT,
+                move || {
+                    if deadline.is_cancelled() {
+                        cancel_loop.quit();
+                        ControlFlow::Break
+                    } else {
+                        ControlFlow::Continue
+                    }
+                },
+            );
+            timeout.attach(Some(&context));
+            event_loop.run();
+            timeout.destroy();
+        })
+        .map_err(|error| error.to_string())?;
+    match result.take() {
+        Some(Ok(())) => Ok(()),
+        Some(Err(error)) if error.matches(gio::IOErrorEnum::AlreadyMounted) => Ok(()),
+        Some(Err(error)) => Err(error.to_string()),
+        None => Err("Timed out opening the network location.".into()),
+    }
+}
+
+#[derive(serde::Serialize)]
+struct NetworkBrowseEntry {
+    name: String,
+    address: String,
+    server: bool,
+}
+
+#[tauri::command]
+async fn browse_network(
+    window: WebviewWindow,
+    server: Option<String>,
+) -> Result<Vec<NetworkBrowseEntry>, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        let location = match server {
+            Some(address) => {
+                let uri = parse_network_location(&address)?;
+                if uri.scheme() != "smb"
+                    || !matches!(uri.path(), "" | "/")
+                    || !uri.username().is_empty()
+                {
+                    return Err(
+                        "Enter an SMB server address without a share or credentials.".into(),
+                    );
+                }
+                uri.into()
+            }
+            None => "network:///".to_owned(),
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            use gio::prelude::*;
+
+            common::libfs::with_provider_timeout(|cancellable| {
+                let file = gio::File::for_uri(&location);
+                let enumerate = || {
+                    file.enumerate_children(
+                        "standard::name,standard::display-name,standard::target-uri",
+                        gio::FileQueryInfoFlags::NONE,
+                        Some(cancellable),
+                    )
+                };
+                let enumerator = match enumerate() {
+                    Err(error) if error.matches(gio::IOErrorEnum::NotMounted) => {
+                        mount_browse_location(&file, cancellable)?;
+                        enumerate()
+                    }
+                    result => result,
+                }
+                .map_err(|error| error.to_string())?;
+                let mut entries = Vec::new();
+                let mut seen = std::collections::HashSet::new();
+                while let Some(info) = enumerator
+                    .next_file(Some(cancellable))
+                    .map_err(|error| error.to_string())?
+                {
+                    let address = info
+                        .attribute_string("standard::target-uri")
+                        .unwrap_or_else(|| enumerator.child(&info).uri());
+                    let Ok(mut uri) = parse_network_location(&address) else {
+                        continue;
+                    };
+                    if matches!(uri.scheme(), "mtp" | "ftps") || !uri.username().is_empty() {
+                        continue;
+                    }
+                    let server = uri.scheme() == "smb" && matches!(uri.path(), "" | "/");
+                    if server {
+                        uri.set_path("/");
+                    }
+                    let address = uri.to_string();
+                    if seen.insert(address.clone()) {
+                        entries.push(NetworkBrowseEntry {
+                            name: info.display_name().to_string(),
+                            address,
+                            server,
+                        });
+                    }
+                }
+                entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
+                Ok(entries)
+            })
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = server;
+        Err("Network browsing is available on Linux.".into())
+    }
 }
 
 #[tauri::command]
@@ -1866,6 +2016,11 @@ async fn start_search(
     options: common::search::SearchOptions,
 ) -> Result<String, String> {
     validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    if !Path::new(&path).is_absolute() {
+        let uri = parse_network_location(&path)?;
+        return searches.start_provider(uri.into(), &query, show_hidden, options);
+    }
     validate_local_path(&path)?;
     let searches = Arc::clone(searches.inner());
     tauri::async_runtime::spawn_blocking(move || {
@@ -2245,13 +2400,6 @@ async fn list_dashboard(
     .map_err(|error| error.to_string())
 }
 
-#[tauri::command]
-fn electron_import_available(window: WebviewWindow) -> Result<bool, String> {
-    validate_caller(&window)?;
-    Ok(electron_import().is_some()
-        || read_electron_network().is_ok_and(|profiles| !profiles.is_empty()))
-}
-
 fn electron_import() -> Option<(common::config::Values, Option<WindowSize>)> {
     let root = dirs::config_dir()?;
     ["electron-file-manager", "Electron File Manager"]
@@ -2317,17 +2465,9 @@ impl ElectronNetworkProfile {
     }
 }
 
-#[tauri::command]
-fn import_electron_network(window: WebviewWindow) -> Result<common::config::NetworkProfiles, String> {
-    validate_caller(&window)?;
-    read_electron_network()
-}
-
-fn read_electron_network() -> Result<common::config::NetworkProfiles, String> {
-    use std::io::Read;
-
+fn read_electron_network() -> common::config::NetworkProfiles {
     let Some(root) = dirs::config_dir() else {
-        return Ok(Default::default());
+        return Default::default();
     };
     let mut addresses = common::config::NetworkProfiles::new();
     for name in [
@@ -2336,20 +2476,12 @@ fn read_electron_network() -> Result<common::config::NetworkProfiles, String> {
         "string-file-manager",
         "sfm",
     ] {
-        let file = match std::fs::File::open(root.join(name).join("network.json")) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return Err("Could not read Electron network settings.".into()),
+        let Some(serde_json::Value::Array(profiles)) = common::config::read_electron_json(
+            &root.join(name).join("network.json"),
+            1024 * 1024,
+        ) else {
+            continue;
         };
-        let mut bytes = Vec::new();
-        file.take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|_| "Could not read Electron network settings.")?;
-        if bytes.len() > 1024 * 1024 {
-            return Err("Electron network settings are too large.".into());
-        }
-        let profiles: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
-            .map_err(|_| "Electron network settings are invalid.")?;
         for profile in profiles.into_iter().filter_map(|profile| {
             serde_json::from_value::<ElectronNetworkProfile>(profile).ok()
         }) {
@@ -2359,58 +2491,7 @@ fn read_electron_network() -> Result<common::config::NetworkProfiles, String> {
             }
         }
     }
-    Ok(addresses.into_iter().collect())
-}
-
-#[tauri::command]
-fn resolve_electron_import(
-    window: WebviewWindow,
-    config: State<'_, common::config::Config>,
-    accept: bool,
-) -> Result<common::config::Values, String> {
-    validate_caller(&window)?;
-    let directory = window
-        .path()
-        .app_config_dir()
-        .map_err(|error| error.to_string())?;
-    let path = directory.join("settings.json");
-    let current = config
-        .load(&path, common::config::Values::new())
-        .map_err(|error| error.to_string())?;
-    if current.contains_key("sfm.import.electron") {
-        return Ok(current);
-    }
-    let (mut values, size) = if accept {
-        electron_import().unwrap_or_default()
-    } else {
-        (common::config::Values::new(), None)
-    };
-    if accept {
-        let profiles = read_electron_network().unwrap_or_default();
-        if !profiles.is_empty() {
-            let mut merged = current
-                .get("sfm.network.profiles")
-                .and_then(|value| common::config::network_profiles(value).ok())
-                .unwrap_or_default();
-            for (address, reconnect) in profiles {
-                merged.entry(address).or_insert(reconnect);
-            }
-            values.insert(
-                "sfm.network.profiles".into(),
-                serde_json::to_string(&merged).map_err(|error| error.to_string())?,
-            );
-        }
-    }
-    if let Some(size) = size {
-        size.save(&directory.join("window-size.json"))
-            .map_err(|error| error.to_string())?;
-        window
-            .set_size(tauri::LogicalSize::new(size.width, size.height))
-            .map_err(|error| error.to_string())?;
-    }
-    config
-        .merge(&path, values)
-        .map_err(|error| error.to_string())
+    addresses
 }
 
 #[tauri::command]
@@ -2420,14 +2501,42 @@ fn load_config(
     legacy: common::config::Values,
 ) -> Result<common::config::Values, String> {
     validate_caller(&window)?;
-    let path = window
+    let directory = window
         .path()
         .app_config_dir()
-        .map_err(|error| error.to_string())?
-        .join("settings.json");
-    config
-        .load(&path, legacy)
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string())?;
+    let mut imported_size = None;
+    let settings = config
+        .load(&directory.join("settings.json"), legacy, |current| {
+            let (values, size) = electron_import().unwrap_or_default();
+            for (key, value) in values {
+                current.entry(key).or_insert(value);
+            }
+            let profiles = read_electron_network();
+            if !profiles.is_empty() {
+                let mut merged = current
+                    .get("sfm.network.profiles")
+                    .and_then(|value| common::config::network_profiles(value).ok())
+                    .unwrap_or_default();
+                for (address, reconnect) in profiles {
+                    merged.entry(address).or_insert(reconnect);
+                }
+                current.insert("sfm.network.profiles".into(), serde_json::to_string(&merged)?);
+            }
+            let size_path = directory.join("window-size.json");
+            if let Some(size) = size.filter(|_| WindowSize::read(&size_path).is_none()) {
+                size.save(&size_path)?;
+                imported_size = Some(size);
+            }
+            Ok(())
+        })
+        .map_err(|error| error.to_string())?;
+    if let Some(size) = imported_size {
+        if let Err(error) = window.set_size(tauri::LogicalSize::new(size.width, size.height)) {
+            eprintln!("Could not apply imported window size: {error}");
+        }
+    }
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -2521,6 +2630,28 @@ impl WindowSize {
  * The main entry point for the Tauri application.
  */
 fn main() {
+    #[cfg(target_os = "linux")]
+    {
+        let x11 = std::env::var_os("GDK_BACKEND").map_or_else(
+            || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|session| session == "x11"),
+            |backend| backend == "x11",
+        );
+        if x11
+            && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+            && tauri::webview_version().is_ok_and(|version| {
+                version
+                    .strip_prefix("2.")
+                    .and_then(|rest| rest.split('.').next())
+                    .and_then(|minor| minor.parse::<u32>().ok())
+                    .is_some_and(|minor| minor < 54)
+            })
+        {
+            // The older X11 DMA-BUF renderer can lose rows during a live resize.
+            // WebKitGTK 2.54 reworked the fallback renderer, so keep its default.
+            std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
+        }
+    }
+
     tauri::Builder::default()
         .manage(common::config::Config::default())
         .manage(common::operation_queue::OperationQueue::default())
@@ -2688,9 +2819,6 @@ fn main() {
             open_project_homepage,
             drag_files_out,
             load_config,
-            electron_import_available,
-            import_electron_network,
-            resolve_electron_import,
             save_config,
             image_preview,
             home_directory,
@@ -2708,6 +2836,7 @@ fn main() {
             complete_location,
             resolve_mounted_location,
             connect_network,
+            browse_network,
             entry_properties,
             folder_contents,
             set_entry_executable,

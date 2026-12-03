@@ -1,5 +1,5 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -27,10 +27,22 @@ impl Drop for PreviewPermit {
     }
 }
 
-/// Read only bounded regular local files. SVG is returned for an isolated <img>
-/// context; raster decoders run in the command's blocking worker, never GTK's UI loop.
+/// Read previews from regular local files in the command's blocking worker.
+/// SVG is returned for an isolated <img> context.
 pub fn read_preview(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    #[cfg(target_os = "linux")]
+    if matches!(extension.as_str(), "mp4" | "mov" | "webm" | "mkv" | "avi") {
+        let file = open_preview_source(path)?;
+        let before = file.metadata().ok()?;
+        if !before.is_file() || before.len() == 0 {
+            return None;
+        }
+        let png = super::video_preview::frame(file.try_clone().ok()?)?;
+        let after = file.metadata().ok()?;
+        return (before.len() == after.len() && before.modified().ok() == after.modified().ok())
+            .then(|| format!("data:image/png;base64,{}", STANDARD.encode(png)));
+    }
     let decoder = match extension.as_str() {
         "svg" => "svg",
         "png" => "png",
@@ -46,14 +58,7 @@ pub fn read_preview(path: &Path) -> Option<String> {
     } else {
         MAX_SOURCE_BYTES
     };
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options.open(path).ok()?;
+    let file = open_preview_source(path)?;
     let before = file.metadata().ok()?;
     if !before.is_file() || before.len() == 0 || before.len() > limit {
         return None;
@@ -79,6 +84,17 @@ pub fn read_preview(path: &Path) -> Option<String> {
         return None;
     }
     raster_preview(&bytes, decoder)
+}
+
+fn open_preview_source(path: &Path) -> Option<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    options.open(path).ok()
 }
 
 fn raster_signature(bytes: &[u8], decoder: &str) -> bool {
@@ -155,6 +171,61 @@ fn raster_preview(_bytes: &[u8], _decoder: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn video_preview_scales_a_frame_and_rejects_invalid_input() {
+        use std::process::Command;
+
+        let supports_fd = Command::new("/usr/bin/ffmpeg")
+            .args(["-hide_banner", "-protocols"])
+            .output()
+            .is_ok_and(|output| {
+                String::from_utf8_lossy(&output.stdout)
+                    .lines()
+                    .any(|line| line.trim() == "fd")
+            });
+        if !supports_fd {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("sfm-video-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let movie = root.join("Video # <example>.mp4");
+        let status = Command::new("/usr/bin/ffmpeg")
+            .args([
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=640x320",
+                "-frames:v",
+                "1",
+                "-threads",
+                "1",
+                "-c:v",
+                "mpeg4",
+            ])
+            .arg(&movie)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let preview = read_preview(&movie).unwrap();
+        let bytes = STANDARD
+            .decode(preview.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 256);
+        assert_eq!(u32::from_be_bytes(bytes[20..24].try_into().unwrap()), 128);
+        let playlist = root.join("Playlist.mp4");
+        std::fs::write(
+            &playlist,
+            format!("#EXTM3U\n#EXTINF:1,Video\n{}\n", movie.display()),
+        )
+        .unwrap();
+        assert!(read_preview(&playlist).is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn bounded_regular_files_and_isolated_svg_data() {

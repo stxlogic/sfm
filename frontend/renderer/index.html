@@ -283,50 +283,58 @@
         </dialog>
         <template id="tauri-network-template">
             <section class="tauri-network" aria-label="Network">
-                <form class="tauri-network-form">
-                    <h2><i class="bi bi-hdd-network" aria-hidden="true"></i> Connect to Server</h2>
-                    <div class="tauri-network-fields">
-                        <label for="tauri-network-type">Connection Type
-                            <select id="tauri-network-type" name="protocol">
-                                <option value="smb">Windows Share (SMB)</option>
-                                <option value="sftp">SFTP (over SSH)</option>
-                                <option value="afp">AppleTalk (AFP)</option>
-                                <option value="ftp">FTP</option>
-                                <option value="nfs">NFS</option>
-                                <option value="davs">WebDAV (HTTPS)</option>
-                                <option value="dav">WebDAV (HTTP)</option>
-                            </select>
-                        </label>
-                        <label for="tauri-server-address">Server Address
-                            <input id="tauri-server-address" name="server" required spellcheck="false" autocomplete="off"
-                                inputmode="url" aria-describedby="tauri-network-address-help" placeholder="server/share">
-                        </label>
-                    </div>
-                    <p id="tauri-network-address-help">Enter a server with an optional port and path, or paste a full server URL. Linux prompts for credentials when needed.</p>
-                    <div class="tauri-network-fields">
-                        <label for="tauri-network-username">Username (optional)
-                            <input id="tauri-network-username" name="username" autocomplete="username" spellcheck="false">
-                        </label>
-                        <label for="tauri-network-password">Password (optional)
-                            <input id="tauri-network-password" name="password" type="password" autocomplete="current-password">
-                        </label>
-                    </div>
-                    <div class="tauri-network-options">
-                        <label class="tauri-network-option" id="tauri-network-ssh-key" hidden><input type="checkbox" checked disabled> Use SSH key authentication</label>
-                        <label class="tauri-network-option"><input type="checkbox" name="saveConnection" checked> Save connection</label>
-                        <label class="tauri-network-option"><input type="checkbox" name="autoReconnect"> Reconnect automatically after startup</label>
-                    </div>
-                    <div class="tauri-network-actions">
-                        <button type="submit"><i class="bi bi-plug" aria-hidden="true"></i> Connect</button>
-                        <button type="button" class="tauri-import-network">Import from Electron</button>
-                    </div>
-                    <p class="tauri-network-status" role="status" aria-label="Connection status"></p>
-                    <p class="tauri-network-import-status" role="status" aria-label="Network import status"></p>
-                </form>
-                <section class="tauri-network-connections" aria-labelledby="tauri-connected-shares">
-                    <h2 id="tauri-connected-shares">Connected Shares</h2>
-                    <p class="tauri-network-empty">No connected shares</p>
-                    <ul class="tauri-network-shares tauri-mounted-shares"></ul>
+                <div class="tauri-network-tabs" role="tablist" aria-label="Network mode">
+                    <button type="button" role="tab" id="tauri-network-connect-tab" aria-selected="true" aria-controls="tauri-network-connect" data-network-mode="connect">Connect</button>
+                    <button type="button" role="tab" id="tauri-network-browse-tab" aria-selected="false" aria-controls="tauri-network-browse" data-network-mode="browse" tabindex="-1">Browse</button>
+                </div>
+                <div class="tauri-network-connect" id="tauri-network-connect" role="tabpanel" aria-labelledby="tauri-network-connect-tab">
+                    <form class="tauri-network-form">
+                        <h2><i class="bi bi-hdd-network" aria-hidden="true"></i> Connect to Server</h2>
+                        <div class="tauri-network-fields">
+                            <label for="tauri-network-type">Connection Type
+                                <select id="tauri-network-type" name="protocol">
+                                    <option value="smb">Windows Share (SMB)</option>
+                                    <option value="sftp">SFTP (over SSH)</option>
+                                    <option value="afp">AppleTalk (AFP)</option>
+                                    <option value="ftp">FTP</option>
+                                    <option value="nfs">NFS</option>
+                                    <option value="davs">WebDAV (HTTPS)</option>
+                                    <option value="dav">WebDAV (HTTP)</option>
+                                </select>
+                            </label>
+                            <label for="tauri-server-address">Server Address
+                                <input id="tauri-server-address" name="server" required spellcheck="false" autocomplete="off"
+                                    inputmode="url" aria-describedby="tauri-network-address-help" placeholder="server/share">
+                            </label>
+                        </div>
+                        <p id="tauri-network-address-help">Enter a server with an optional port and path, or paste a full server URL. Linux prompts for credentials when needed.</p>
+                        <div class="tauri-network-fields">
+                            <label for="tauri-network-username">Username (optional)
+                                <input id="tauri-network-username" name="username" autocomplete="username" spellcheck="false">
+                            </label>
+                            <label for="tauri-network-password">Password (optional)
+                                <input id="tauri-network-password" name="password" type="password" autocomplete="current-password">
+                            </label>
+                        </div>
+                        <div class="tauri-network-options">
+                            <label class="tauri-network-option" id="tauri-network-ssh-key" hidden><input type="checkbox" checked disabled> Use SSH key authentication</label>
+                            <label class="tauri-network-option"><input type="checkbox" name="saveConnection" checked> Save connection</label>
+                            <label class="tauri-network-option"><input type="checkbox" name="autoReconnect"> Reconnect automatically after startup</label>
+                        </div>
+                        <div class="tauri-network-actions">
+                            <button type="submit"><i class="bi bi-plug" aria-hidden="true"></i> Connect</button>
+                        </div>
+                        <p class="tauri-network-status" role="status" aria-label="Connection status"></p>
+                    </form>
+                    <section class="tauri-network-connections" aria-labelledby="tauri-connected-shares">
+                        <h2 id="tauri-connected-shares">Connected Shares</h2>
+                        <p class="tauri-network-empty">No connected shares</p>
+                        <ul class="tauri-network-shares tauri-mounted-shares"></ul>
+                    </section>
+                </div>
+                <section id="tauri-network-browse" role="tabpanel" aria-labelledby="tauri-network-browse-tab" hidden>
+                    <p class="tauri-network-browse-status" role="status"></p>
+                    <div class="tauri-network-discovered tauri-directory tauri-grouped"></div>
                 </section>
             </section>
         </template>
@@ -361,16 +369,6 @@
                 <div class="tauri-delete-actions">
                     <button class="tauri-delete-cancel" type="button">Cancel</button>
                     <button class="tauri-delete-confirm" type="submit">Delete</button>
-                </div>
-            </form>
-        </dialog>
-        <dialog id="electron-import-dialog" class="tauri-delete-dialog" aria-labelledby="electron-import-title" aria-describedby="electron-import-description">
-            <form method="dialog" class="tauri-delete-form">
-                <h2 id="electron-import-title">Import Electron settings?</h2>
-                <p id="electron-import-description">Import view preferences, Workspace shortcuts, window size, and saved network connections from Electron File Manager. Matching preferences will replace the current values.</p>
-                <div class="tauri-delete-actions">
-                    <button value="keep" autofocus>Keep Current Settings</button>
-                    <button value="import">Import Settings</button>
                 </div>
             </form>
         </dialog>

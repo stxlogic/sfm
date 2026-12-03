@@ -12,13 +12,15 @@ function watchOpenDirectories({ listen, watch, list, tabs, apply, reportError })
         pending.set(path, changes);
     }
 
+    const snapshot = tab => (tab.search?.base || tab).entries;
+
     function run() {
         if (stopped) return;
         for (const [path, renames] of pending) {
             if (running.size >= 4) break;
             if (running.has(path)) continue;
             const targets = tabs(path).filter(tab => tab.status === 'ready')
-                .map(tab => ({ tab, requestId: tab.requestId, entries: tab.entries }));
+                .map(tab => ({ tab, requestId: tab.requestId, entries: snapshot(tab) }));
             if (!targets.length) continue;
             pending.delete(path);
             running.add(path);
@@ -27,7 +29,7 @@ function watchOpenDirectories({ listen, watch, list, tabs, apply, reportError })
             void list(path).then(listing => {
                 for (const target of targets) {
                     if (!owns(target)) continue;
-                    if (target.tab.entries !== target.entries) {
+                    if (snapshot(target.tab) !== target.entries) {
                         // An app operation changed this tab while the watcher read its snapshot.
                         record(path, renames);
                         continue;

@@ -134,21 +134,7 @@ async function initializeConfig() {
             break;
         }
     }
-    let saved = await invoke('load_config', { legacy });
-    if (saved && !saved['sfm.import.electron']
-        && await invoke('electron_import_available').catch(() => false) === true) {
-        const dialog = document.getElementById('electron-import-dialog');
-        const decision = new Promise(resolve => {
-            dialog.addEventListener('close', () => resolve(dialog.returnValue === 'import'), { once: true });
-        });
-        dialog.showModal();
-        const accept = await decision;
-        try {
-            saved = await invoke('resolve_electron_import', { accept });
-        } catch (error) {
-            showMessage(`Could not import Electron settings: ${error?.message || String(error)}`);
-        }
-    }
+    const saved = await invoke('load_config', { legacy });
     configValues = new Map(Object.entries(saved));
     deviceLabels = new Map(Object.entries(JSON.parse(configValue('sfm.deviceLabels') ?? '{}')));
     themePreference = readPreference(preferenceKeys.theme, themes, 'system');
@@ -482,7 +468,7 @@ function loadNativeIcon(wrap, request) {
     nativeIconFor(wrap, request.contentType, request.isDirectory).then(source => {
         if (!source || !wrap.isConnected) return;
         const fallback = wrap.querySelector('.tauri-entry-icon');
-        if (!fallback) return;
+        if (!fallback || fallback.classList.contains('tauri-image-preview')) return;
         const image = document.createElement('img');
         image.className = 'tauri-entry-icon';
         image.alt = '';
@@ -590,14 +576,12 @@ function loadImagePreview(wrap, entry) {
     }
     promise.then(source => {
         if (!source || !wrap.isConnected) return;
-        const fallback = wrap.querySelector('.tauri-entry-icon');
-        if (!fallback) return;
         const image = new Image();
         image.className = 'tauri-entry-icon tauri-image-preview';
         image.alt = '';
         image.decoding = 'async';
         image.onload = () => {
-            if (wrap.isConnected && fallback.parentNode === wrap) fallback.replaceWith(image);
+            if (wrap.isConnected) wrap.querySelector('.tauri-entry-icon')?.replaceWith(image);
         };
         image.src = source;
     });
@@ -883,9 +867,10 @@ function updateActionButtons() {
     const canAddWorkspace = canOpenTerminal || Boolean(canSelect && selectedEntries?.length);
     addWorkspaceMenu.classList.toggle('disabled', !canAddWorkspace);
     addWorkspaceMenu.setAttribute('aria-disabled', String(!canAddWorkspace));
-    findButton.disabled = !canOpenTerminal;
-    findMenu.classList.toggle('disabled', !canOpenTerminal);
-    findMenu.setAttribute('aria-disabled', String(!canOpenTerminal));
+    const canSearch = Boolean(validBrowsePath(tab?.path) && canActivateEntry(tab));
+    findButton.disabled = !canSearch;
+    findMenu.classList.toggle('disabled', !canSearch);
+    findMenu.setAttribute('aria-disabled', String(!canSearch));
     terminalMenu.classList.toggle('disabled', !canOpenTerminal);
     terminalMenu.setAttribute('aria-disabled', String(!canOpenTerminal));
     for (const { menu, mode } of archiveMenuActions) {
@@ -1084,9 +1069,9 @@ function patchTransferEntries(tab, removed, entries = [], unreadable = [], {
     }
 }
 
-function applyWatchedListing(tab, listing, renames) {
+function applyWatchedListing(tab, listing, renames, location = tab.path) {
     if (tab.search) {
-        applyWatchedListing(tab.search.base, listing, renames);
+        applyWatchedListing(tab.search.base, listing, renames, location);
         return;
     }
     if (!Array.isArray(listing?.entries) || !Array.isArray(listing.failures)) return;
@@ -1101,7 +1086,10 @@ function applyWatchedListing(tab, listing, renames) {
     const incoming = groupByPath(listing.entries);
     const previous = groupByPath(tab.entries);
     const failures = new Set(listing.failures.map(failure => failure.path));
-    const removed = new Set([...previous.keys()].filter(path => !incoming.has(path) && !failures.has(path)));
+    // A provider enumeration can stop partway through. Missing items are ambiguous in it.
+    const incomplete = providerURL(location) && failures.size > 0;
+    const removed = new Set(incomplete ? [] : [...previous.keys()]
+        .filter(path => !incoming.has(path) && !failures.has(path)));
     const updated = [];
     for (const [path, entries] of incoming) {
         const before = previous.get(path);
@@ -1949,7 +1937,6 @@ function renderSidebar() {
     const places = [
         { label: 'Home', path: homePath, icon: 'bi-house-door' },
         { label: DASHBOARD_LOCATION, icon: 'bi-speedometer2', path: DASHBOARD_LOCATION },
-        { label: NETWORK_LOCATION, icon: 'bi-hdd-network', path: NETWORK_LOCATION, activate: openNetwork },
         ...userPlaces.map(place => ({ label: place.name, path: place.path, icon: placeIcons[place.name] || 'bi-folder' })),
         { label: RECENT_LOCATION, icon: 'bi-clock-history', path: recentSupported ? RECENT_LOCATION : null,
             activate: event => openRecent(event.ctrlKey || event.metaKey) }
@@ -1961,15 +1948,20 @@ function renderSidebar() {
     workspace.className = 'tauri-workspace-shortcuts';
     sidebar.append(workspace);
     renderWorkspace();
-    const heading = document.createElement('div');
-    heading.className = 'tauri-sidebar-section';
-    heading.textContent = 'Devices';
-    sidebar.append(heading);
-    const section = document.createElement('div');
-    section.className = 'tauri-device-list';
-    section.setAttribute('role', 'group');
-    section.setAttribute('aria-label', 'Devices');
-    sidebar.append(section);
+    const appendSection = label => {
+        const heading = document.createElement('div');
+        heading.className = 'tauri-sidebar-section';
+        heading.textContent = label;
+        const group = document.createElement('div');
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', label);
+        sidebar.append(heading, group);
+        return group;
+    };
+    appendSidebarPlace(appendSection('Remote'), {
+        label: NETWORK_LOCATION, icon: 'bi-hdd-network', path: NETWORK_LOCATION, activate: openNetwork
+    });
+    appendSection('Devices').className = 'tauri-device-list';
     renderDevices();
 }
 
@@ -2601,7 +2593,8 @@ function makeFileIcon(entry) {
         emblem.title = label;
         wrap.append(emblem);
     }
-    if (!entry.isDirectory && !entry.isLossy && validSessionPath(entry.path) && type.startsWith('image/')) {
+    if (!entry.isDirectory && !entry.isLossy && validSessionPath(entry.path)
+        && (type.startsWith('image/') || type.startsWith('video/'))) {
         previewTargets.set(wrap, entry);
         if (previewObserver) previewObserver.observe(wrap);
         else queueMicrotask(() => loadImagePreview(wrap, entry));
@@ -2965,6 +2958,34 @@ function sortFiles(files) {
     });
 }
 
+function makeListHeader() {
+    const header = document.createElement('div');
+    header.className = 'tauri-list-header';
+    header.append(document.createElement('span'));
+    for (const { label, key: field } of columns.filter(column => listColumns.includes(column.key))) {
+        if (!sortOptions.includes(`${field}:asc`)) {
+            const heading = document.createElement('span');
+            heading.textContent = label;
+            header.append(heading);
+            continue;
+        }
+        const column = document.createElement('button');
+        column.className = 'tauri-sort-heading';
+        column.type = 'button';
+        column.textContent = label;
+        column.setAttribute('aria-label', `Sort by ${label}${sortBy === field ? `, ${sortDirection === 'asc' ? 'ascending' : 'descending'}` : ''}`);
+        if (sortBy === field) {
+            const indicator = document.createElement('i');
+            indicator.className = `bi ${sortDirection === 'asc' ? 'bi-caret-up-fill' : 'bi-caret-down-fill'}`;
+            indicator.setAttribute('aria-hidden', 'true');
+            column.append(indicator);
+        }
+        column.addEventListener('click', () => setSortMode(field, sortBy === field && sortDirection === 'asc' ? 'desc' : 'asc'));
+        header.append(column);
+    }
+    return header;
+}
+
 function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = false } = {}) {
     if (!keepFileMenu) closeFileMenu();
     directoryWatch?.sync();
@@ -3023,6 +3044,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
             main.replaceChildren(networkView);
             main.scrollTop = tab.scrollTop;
         }
+        renderNetworkBrowse();
         if (!preserveStatus) showMessage('');
         return;
     }
@@ -3143,33 +3165,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
             warning.textContent = `${tab.failures.length} item(s) could not be read. First: ${tab.failures[0].path}: ${tab.failures[0].message}`;
             listing.append(warning);
         }
-        if (viewMode === 'list') {
-            const header = document.createElement('div');
-            header.className = 'tauri-list-header';
-            header.append(document.createElement('span'));
-            for (const { label, key: field } of columns.filter(column => listColumns.includes(column.key))) {
-                if (!sortOptions.includes(`${field}:asc`)) {
-                    const heading = document.createElement('span');
-                    heading.textContent = label;
-                    header.append(heading);
-                    continue;
-                }
-                const column = document.createElement('button');
-                column.className = 'tauri-sort-heading';
-                column.type = 'button';
-                column.textContent = label;
-                column.setAttribute('aria-label', `Sort by ${label}${sortBy === field ? `, ${sortDirection === 'asc' ? 'ascending' : 'descending'}` : ''}`);
-                if (sortBy === field) {
-                    const indicator = document.createElement('i');
-                    indicator.className = `bi ${sortDirection === 'asc' ? 'bi-caret-up-fill' : 'bi-caret-down-fill'}`;
-                    indicator.setAttribute('aria-hidden', 'true');
-                    column.append(indicator);
-                }
-                column.addEventListener('click', () => setSortMode(field, sortBy === field && sortDirection === 'asc' ? 'desc' : 'asc'));
-                header.append(column);
-            }
-            listing.append(header);
-        }
+        if (viewMode === 'list') listing.append(makeListHeader());
         if (orderedEntries.length >= VIRTUAL_THRESHOLD) {
             const grid = viewMode === 'grid';
             const rowHeight = grid
@@ -3395,7 +3391,7 @@ function syncSearchControls(tab) {
 
 function showSearch() {
     const tab = activeTab();
-    if (!tab || !validSessionPath(tab.path) || !canActivateEntry(tab)) return;
+    if (!tab || !validBrowsePath(tab.path) || !canActivateEntry(tab)) return;
     tab.searchPanel = true;
     syncSearchControls(tab);
     searchQuery.focus();
@@ -4256,7 +4252,7 @@ async function start() {
             watch: paths => invoke('watch_directories', { paths }),
             list: path => invoke('list_directory', { path }),
             tabs: path => tabs.filter(tab => (tab.status === 'ready' || tab.status === 'loading')
-                && validSessionPath(tab.path) && (path === undefined || path === tab.path)),
+                && validBrowsePath(tab.path) && (path === undefined || path === tab.path)),
             apply: applyWatchedListing,
             reportError(tab, error) {
                 if (activeTab() === tab && message.textContent === listingMessage(tab)) {
@@ -5034,6 +5030,169 @@ function updateNetworkOptions(pending = false) {
     if (!saveNetworkConnection.checked) autoReconnect.checked = false;
 }
 
+const networkModes = networkView.querySelectorAll('[data-network-mode]');
+const browseList = networkView.querySelector('.tauri-network-discovered');
+const browseStatus = networkView.querySelector('.tauri-network-browse-status');
+const browseGroups = [];
+let browseStarted = false;
+let browseHeaderKey;
+
+function switchNetworkMode(mode) {
+    for (const button of networkModes) {
+        const selected = button.dataset.networkMode === mode;
+        button.setAttribute('aria-selected', selected);
+        button.tabIndex = selected ? 0 : -1;
+        networkView.querySelector(`#${button.getAttribute('aria-controls')}`).hidden = !selected;
+    }
+    if (mode === 'browse') {
+        if (!browseStarted) void loadNetworkBrowse();
+        renderNetworkBrowse();
+    }
+}
+
+function addNetworkGroup(label) {
+    const section = document.createElement('section');
+    section.className = 'tauri-group';
+    section.setAttribute('aria-label', label);
+    const heading = document.createElement('h2');
+    heading.className = 'tauri-group-heading';
+    heading.textContent = label;
+    const status = document.createElement('p');
+    status.setAttribute('role', 'status');
+    const items = document.createElement('div');
+    section.append(heading, status, items);
+    browseList.append(section);
+    const group = { status, items, entries: [] };
+    browseGroups.push(group);
+    return group;
+}
+
+function renderNetworkBrowse() {
+    const tab = activeTab();
+    if (tab?.path !== NETWORK_LOCATION || networkModes[1].getAttribute('aria-selected') !== 'true') return;
+    const filter = tab.filter.toLocaleLowerCase();
+    const viewKey = JSON.stringify([viewMode, sortBy, sortDirection, filter, showHidden, gridColumns, listColumns]);
+    browseList.dataset.view = viewMode;
+    if (browseHeaderKey !== viewKey) {
+        browseHeaderKey = viewKey;
+        browseList.querySelector('.tauri-list-header')?.remove();
+        if (viewMode === 'list') browseList.prepend(makeListHeader());
+    }
+    for (const group of browseGroups) {
+        const { items, entries } = group;
+        if (group.viewKey === viewKey && group.renderedEntries === entries) continue;
+        group.viewKey = viewKey;
+        group.renderedEntries = entries;
+        for (const icon of items.querySelectorAll('.tauri-icon-wrap')) nativeIconObserver?.unobserve(icon);
+        const viewClass = viewMode === 'grid' ? 'grid_view grid3' : 'list_view';
+        items.className = `tauri-group-items ${viewClass}`;
+        const visible = entries.filter(entry =>
+            (showHidden || !entry.name.startsWith('.')) && entry.name.toLocaleLowerCase().includes(filter)
+        );
+        items.replaceChildren(...sortFiles(visible).map(entry => {
+            const card = makeEntryCard(entry, 'tauri-network-card');
+            card.addEventListener('click', () => openDiscoveredLocation(entry.path));
+            return card;
+        }));
+    }
+}
+
+function networkShareEntry({ name, address }) {
+    return { name, path: address, location: address, isDirectory: true };
+}
+
+async function loadNetworkBrowse() {
+    browseStarted = true;
+    browseStatus.textContent = 'Looking for network locations…';
+    try {
+        const entries = await invoke('browse_network', { server: null });
+        browseStatus.textContent = entries.length ? '' : 'No network locations found.';
+        const servers = [];
+        const directGroups = new Map();
+        for (const entry of entries) {
+            if (entry.server) {
+                const group = addNetworkGroup(entry.name.toLowerCase());
+                group.status.textContent = 'Looking for shares…';
+                servers.push({ address: entry.address, group });
+            } else {
+                const label = new URL(entry.address).hostname.toLowerCase();
+                if (!directGroups.has(label)) directGroups.set(label, addNetworkGroup(label));
+                directGroups.get(label).entries.push(networkShareEntry(entry));
+            }
+        }
+        renderNetworkBrowse();
+
+        // Keep discovery responsive without starting a GVFS operation for every host at once.
+        const queue = servers.values();
+        const loadShares = async () => {
+            for (const { address, group } of queue) {
+                try {
+                    const shares = await invoke('browse_network', { server: address });
+                    group.entries = shares.filter(entry => !entry.server).map(networkShareEntry);
+                    group.status.textContent = group.entries.length ? '' : 'No shares found.';
+                    renderNetworkBrowse();
+                } catch (error) {
+                    group.status.textContent = `Could not load shares: ${error?.message || String(error)}`;
+                }
+            }
+        };
+        await Promise.all(servers.slice(0, 3).map(loadShares));
+    } catch (error) {
+        browseStatus.textContent = `Could not browse the network: ${error?.message || String(error)}`;
+    }
+}
+
+function openDiscoveredLocation(address) {
+    const endpoint = new URL(address);
+    const mounted = devices.filter(device => {
+        if (device.kind !== 'network' || !device.mounted || !validBrowsePath(device.path)) return false;
+        const location = device.unmountId || device.rootPath;
+        if (!URL.canParse(location)) return false;
+        const root = new URL(location);
+        const defaultPort = endpoint.protocol === 'smb:' ? '445' : '';
+        return root.protocol === endpoint.protocol
+            && root.hostname.toLowerCase() === endpoint.hostname.toLowerCase()
+            && (root.port || defaultPort) === (endpoint.port || defaultPort)
+            && root.pathname.replace(/\/$/, '') === endpoint.pathname.replace(/\/$/, '');
+    });
+    if (mounted.length === 1) {
+        const tab = tabs.find(tab => tab.path === mounted[0].path);
+        if (tab) activateTab(tab.id);
+        else createTab(mounted[0].path);
+        return;
+    }
+    if (networkAddress.readOnly) {
+        browseStatus.textContent = 'Wait for the current connection to finish before selecting a location.';
+        return;
+    }
+    switchNetworkMode('connect');
+    if (networkAddress.value !== address) {
+        networkAddress.value = address;
+        networkUsername.value = '';
+        networkPassword.value = '';
+        networkProtocol.value = endpoint.protocol.slice(0, -1);
+        networkProtocol.dispatchEvent(new Event('change'));
+        networkView.querySelector('.tauri-network-status').textContent = '';
+    }
+    networkAddress.focus();
+}
+
+for (const [index, button] of networkModes.entries()) {
+    button.addEventListener('click', () => switchNetworkMode(button.dataset.networkMode));
+    button.addEventListener('keydown', event => {
+        const next = {
+            ArrowLeft: (index - 1 + networkModes.length) % networkModes.length,
+            ArrowRight: (index + 1) % networkModes.length,
+            Home: 0,
+            End: networkModes.length - 1
+        }[event.key];
+        if (next === undefined) return;
+        event.preventDefault();
+        event.stopPropagation();
+        switchNetworkMode(networkModes[next].dataset.networkMode);
+        networkModes[next].focus();
+    });
+}
 saveNetworkConnection.addEventListener('change', () => updateNetworkOptions());
 networkProtocol.addEventListener('change', () => {
     networkAddress.placeholder = {
@@ -5041,31 +5200,6 @@ networkProtocol.addEventListener('change', () => {
         ftp: 'server/folder', nfs: 'server/export', davs: 'server/files', dav: 'server/files'
     }[networkProtocol.value];
     updateNetworkOptions();
-});
-
-networkView.querySelector('.tauri-import-network').addEventListener('click', async event => {
-    const button = event.currentTarget;
-    const status = networkView.querySelector('.tauri-network-import-status');
-    button.disabled = true;
-    try {
-        const imported = Object.entries(await invoke('import_electron_network'));
-        const profiles = readNetworkProfiles();
-        const updated = imported.filter(([address, reconnect]) => profiles.get(address) !== reconnect);
-        if (updated.length) {
-            await saveNetworkProfiles(new Map([...profiles, ...updated]));
-        }
-        status.textContent = imported.length ? 'Applying network settings…' : 'No saved network connections to import.';
-        const failures = await reconnectNetworkProfiles(imported);
-        if (imported.length) {
-            status.textContent = failures
-                ? `Network settings applied. Could not reconnect ${failures} connection${failures === 1 ? '' : 's'}.`
-                : 'Network settings applied.';
-        }
-    } catch (error) {
-        status.textContent = `Could not import connections: ${error?.message || String(error)}`;
-    } finally {
-        button.disabled = false;
-    }
 });
 
 networkForm.addEventListener('submit', async event => {
@@ -5129,6 +5263,7 @@ connectMenu.addEventListener('click', event => {
     event.stopPropagation();
     connectMenu.closest('.menu-item').classList.remove('open');
     openNetwork();
+    switchNetworkMode('connect');
     networkAddress.focus();
 });
 connectMenu.addEventListener('keydown', event => {

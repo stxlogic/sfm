@@ -145,7 +145,7 @@ html.window-maximized {
 }
 
 .tauri-crumb:hover,
-:is(.tauri-entry, .tauri-workspace-card):hover {
+:is(.tauri-entry, .tauri-workspace-card, .tauri-network-card):hover {
     background: var(--highlight-select);
 }
 
@@ -228,6 +228,30 @@ html.window-maximized {
     padding: 12px 8px;
     border-radius: 0;
     box-shadow: none;
+}
+
+@media (hover: hover) {
+    #tauri-sidebar {
+        --sidebar-scrollbar-thumb: transparent;
+        --sidebar-scrollbar-track: transparent;
+    }
+
+    #tauri-sidebar:is(:hover, :has(:focus-visible)) {
+        --sidebar-scrollbar-thumb: var(--scrollbar);
+        --sidebar-scrollbar-track: var(--main);
+    }
+
+    #tauri-sidebar::-webkit-scrollbar-thumb {
+        background: var(--sidebar-scrollbar-thumb);
+    }
+
+    #tauri-sidebar::-webkit-scrollbar-thumb:hover {
+        background: var(--scrollbar-hover);
+    }
+
+    #tauri-sidebar::-webkit-scrollbar-track {
+        background: var(--sidebar-scrollbar-track);
+    }
 }
 
 .container > .sidebar_draghandle {
@@ -527,7 +551,7 @@ html.window-maximized {
     padding: 12px;
 }
 
-:is(.tauri-entry, .tauri-workspace-card) {
+:is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) {
     min-width: 0;
     min-height: 76px;
     justify-content: flex-start;
@@ -541,7 +565,7 @@ html.window-maximized {
     background: var(--highlight-select);
 }
 
-:is(.tauri-entry, .tauri-workspace-card):focus-visible {
+:is(.tauri-entry, .tauri-workspace-card, .tauri-network-card):focus-visible {
     outline: 2px solid var(--blue);
     outline-offset: -2px;
 }
@@ -609,7 +633,7 @@ html.window-maximized {
 }
 
 .tauri-list-header,
-.list_view :is(.tauri-entry, .tauri-workspace-card) {
+.list_view :is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) {
     display: grid;
     grid-template-columns: 28px minmax(0, 1fr) 110px 180px;
     align-items: center;
@@ -644,7 +668,7 @@ html.window-maximized {
     outline: 2px solid var(--blue);
 }
 
-.list_view :is(.tauri-entry, .tauri-workspace-card) {
+.list_view :is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) {
     min-height: 34px;
 }
 
@@ -727,7 +751,7 @@ html.window-maximized {
 }
 
 .tauri-entry-name:hover { text-decoration: underline; }
-:is(.tauri-entry, .tauri-workspace-card) :is(.tauri-icon-wrap, .tauri-entry-name) { cursor: pointer; }
+:is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) :is(.tauri-icon-wrap, .tauri-entry-name) { cursor: pointer; }
 
 .tauri-state {
     display: grid;
@@ -969,7 +993,7 @@ html.window-maximized {
 .grid_view .tauri-entry-icon.bi { font-size: calc(var(--grid-icon-size) * 0.67); }
 .list_view .tauri-icon-wrap, .list_view .tauri-entry-icon { width: var(--list-icon-size); height: var(--list-icon-size); flex-basis: var(--list-icon-size); }
 .list_view .tauri-entry-icon.bi { font-size: calc(var(--list-icon-size) * 0.875); }
-.tauri-list-header, .list_view :is(.tauri-entry, .tauri-workspace-card) { grid-template-columns: var(--list-columns); }
+.tauri-list-header, .list_view :is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) { grid-template-columns: var(--list-columns); }
 .tauri-directory[data-view="list"] { min-width: var(--list-min-width); }
 .tauri-workspace .main { overflow-x: auto; }
 
@@ -1253,6 +1277,45 @@ html.window-maximized {
     color: var(--text);
 }
 
+.tauri-network-connect {
+    display: grid;
+    gap: 16px;
+}
+
+.tauri-network [hidden] {
+    display: none;
+}
+
+.tauri-network-tabs {
+    display: flex;
+    align-items: stretch;
+}
+
+.tauri-network-tabs [role="tab"] {
+    min-height: 34px;
+    padding: 0 18px;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+}
+
+.tauri-network-tabs [aria-selected="true"] {
+    border-bottom-color: var(--blue);
+    font-weight: 700;
+}
+
+.tauri-network .tauri-network-discovered {
+    padding: 0;
+}
+
+.tauri-network .tauri-group-heading {
+    margin: 0 0 8px;
+    font-size: 12px;
+    font-weight: normal;
+}
+
 .tauri-network-form,
 .tauri-network-connections {
     min-width: 0;
@@ -1303,7 +1366,7 @@ html.window-maximized {
     margin-top: 6px;
 }
 
-.tauri-network :is(input:not([type="checkbox"]), select, button) {
+.tauri-network :is(input:not([type="checkbox"]), select, button:not([role="tab"], .card, .tauri-sort-heading)) {
     box-sizing: border-box;
     min-height: 36px;
     padding: 6px 12px;
@@ -1315,17 +1378,17 @@ html.window-maximized {
     border-radius: 6px;
 }
 
-.tauri-network button {
+.tauri-network button:not(.card, .tauri-sort-heading) {
     cursor: pointer;
     font-weight: 600;
 }
 
-.tauri-network button:disabled {
+.tauri-network button:is(:disabled, [aria-disabled="true"]) {
     cursor: default;
     opacity: 0.55;
 }
 
-.tauri-network button:not(:disabled):hover {
+.tauri-network button:not(:disabled, [aria-disabled="true"], [role="tab"]):hover {
     background: var(--highlight-select);
 }
 
@@ -1438,7 +1501,7 @@ html.window-maximized {
     border-radius: 6px;
 }
 
-.tauri-network :is(.tauri-network-status, .tauri-network-import-status):not(:empty) {
+.tauri-network :is(.tauri-network-status, .tauri-network-browse-status):not(:empty) {
     margin-top: 12px;
     padding: 8px 10px;
     border-inline-start: 2px solid currentColor;

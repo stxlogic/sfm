@@ -949,6 +949,102 @@ test('Recent and Dashboard mutate selected entries by their real paths', async (
     await expect(renamed).toHaveCount(0);
 });
 
+test('Network Browse preserves the form and routes discovered shares', async ({ page }) => {
+    await page.addInitScript(() => {
+        window.browseCalls = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            if (command === 'list_devices') return [{
+                name: 'Public', path: '/mnt/public', kind: 'network', mounted: true,
+                unmountId: 'smb://user@test/public/'
+            }];
+            if (command === 'browse_network') {
+                window.browseCalls.push(args.server);
+                if (!args.server) return [
+                    { name: 'SERVER-PI3', address: 'smb://test/', server: true },
+                    { name: 'OtherServer', address: 'smb://other/', server: true }
+                ];
+                if (args.server === 'smb://other/') throw new Error('Server offline');
+                return new Promise(resolve => {
+                    window.finishShares = () => resolve([
+                        { name: 'Public', address: 'smb://test:445/public', server: false },
+                        { name: 'Private', address: 'smb://test/private', server: false }
+                    ]);
+                });
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const remote = page.getByRole('group', { name: 'Remote', exact: true });
+    const deviceGroup = page.getByRole('group', { name: 'Devices', exact: true });
+    await expect(remote.getByRole('button', { name: 'Network', exact: true })).toBeVisible();
+    expect((await remote.boundingBox()).y).toBeLessThan((await deviceGroup.boundingBox()).y);
+    await remote.getByRole('button', { name: 'Network', exact: true }).click();
+    const network = page.getByRole('region', { name: 'Network', exact: true });
+    const address = network.getByLabel('Server Address');
+    const password = network.getByLabel('Password (optional)', { exact: true });
+    await address.fill('draft/share');
+    await password.fill('draft password');
+    const connect = network.getByRole('tab', { name: 'Connect', exact: true });
+    const browse = network.getByRole('tab', { name: 'Browse', exact: true });
+    await connect.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(browse).toBeFocused();
+    await expect(browse).toHaveAttribute('aria-selected', 'true');
+    await expect(network.getByRole('tabpanel', { name: 'Browse' })).toBeVisible();
+    await expect(network.getByRole('button', { name: 'Refresh', exact: true })).toHaveCount(0);
+    await expect(address).toBeHidden();
+    await page.keyboard.press('Home');
+    await expect(connect).toBeFocused();
+    await expect(address).toHaveValue('draft/share');
+    await expect(password).toHaveValue('draft password');
+
+    await browse.click();
+    await expect(network.getByRole('heading', { name: 'server-pi3', exact: true })).toBeVisible();
+    await expect(network.getByRole('region', { name: 'server-pi3' })).toContainText('Looking for shares…');
+    await expect(network.getByRole('region', { name: 'otherserver' })).toContainText('Server offline');
+    expect(await page.evaluate(() => window.browseCalls)).toEqual([null, 'smb://test/', 'smb://other/']);
+
+    await connect.click();
+    await expect(address).toHaveValue('draft/share');
+    const home = page.getByRole('tab', { name: '/home/test', exact: true });
+    await home.click();
+    await page.evaluate(() => window.finishShares());
+    await expect(home).toHaveAttribute('aria-selected', 'true');
+    await page.getByRole('tab', { name: 'Network', exact: true }).click();
+    await expect(address).toHaveValue('draft/share');
+    await browse.click();
+    const privateShare = network.getByRole('button', { name: 'Private' });
+    const publicShare = network.getByRole('button', { name: 'Public', exact: true });
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await expect(privateShare).toHaveClass(/\bcard\b/);
+    expect((await privateShare.boundingBox()).y).toBe((await publicShare.boundingBox()).y);
+    await page.setViewportSize({ width: 580, height: 800 });
+    expect((await privateShare.boundingBox()).y).toBeGreaterThan((await publicShare.boundingBox()).y);
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.getByRole('button', { name: 'List View', exact: true }).click();
+    await network.getByRole('button', { name: 'Sort by Name', exact: true }).click();
+    await expect(network.getByRole('button', { name: 'Sort by Name, ascending' })).toBeVisible();
+    expect((await privateShare.boundingBox()).y).toBeLessThan((await publicShare.boundingBox()).y);
+    await network.getByRole('button', { name: 'Sort by Name, ascending' }).click();
+    expect((await privateShare.boundingBox()).y).toBeGreaterThan((await publicShare.boundingBox()).y);
+    const filter = page.getByRole('textbox', { name: 'Filter files' });
+    await filter.fill('private');
+    await expect(publicShare).toHaveCount(0);
+    await filter.fill('');
+    await expect(publicShare).toBeVisible();
+    await privateShare.click();
+    await expect(address).toHaveValue('smb://test/private');
+    await expect(address).toBeFocused();
+    await expect(password).toBeEmpty();
+    await browse.click();
+    await network.getByRole('button', { name: 'Public', exact: true }).click();
+    await expect(page.getByRole('tab', { name: /\/mnt\/public/ })).toHaveAttribute('aria-selected', 'true');
+});
+
 test('Network connects, opens, and disconnects shares from a reusable tab', async ({ page }) => {
     await page.setViewportSize({ width: 760, height: 520 });
     await page.addInitScript(() => {
@@ -959,9 +1055,8 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
             if (command === 'list_directory') return { entries: [], failures: [] };
-            if (command === 'import_electron_network') return { 'smb://test/docs': true, 'sftp://manual/folder': false };
             if (command === 'list_devices') return window.mountedShare
-                ? [{ name: 'Documents share', path, kind: 'network', mounted: true, unmountId: 'smb://test/docs' }]
+                ? [{ name: 'projects on test', path, kind: 'network', mounted: true, unmountId: 'smb://test/docs' }]
                 : [];
             if (command === 'connect_network') {
                 window.connections.push(args);
@@ -1002,13 +1097,7 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await network.getByLabel('Save connection').uncheck();
     await expect(network.getByLabel('Reconnect automatically after startup')).toBeDisabled();
     await network.getByLabel('Save connection').check();
-    await network.getByRole('button', { name: 'Import from Electron' }).click();
-    await expect(network.getByLabel('Network import status')).toHaveText('Network settings applied.');
-    await expect(page.locator('.tauri-device-list').getByRole('button', { name: 'Documents share', exact: true })).toBeVisible();
-    await expect(network.getByText('sftp://manual/folder')).toHaveCount(0);
-    await page.reload();
-    await page.getByLabel('Places').getByRole('button', { name: 'Network', exact: true }).click();
-    await expect(page.locator('.tauri-device-list').getByRole('button', { name: 'Documents share', exact: true })).toBeVisible();
+    await expect(network.getByRole('button', { name: 'Import from Electron' })).toHaveCount(0);
     await network.getByLabel('Connection Type').selectOption('sftp');
     await expect(network.getByLabel('Use SSH key authentication')).toBeChecked();
     await network.getByLabel('Username (optional)').fill('test@example.org');
@@ -1023,22 +1112,21 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await network.getByRole('button', { name: 'Connect', exact: true }).click();
     await expect(connectionStatus).toHaveText('Connected.');
     expect(await page.evaluate(() => window.connections)).toEqual([
-        { address: 'smb://test/docs', reconnect: true },
         { address: 'sftp://test%40example.org@test:2222/folder' },
         { address: 'smb://test/docs', password: 'fixture-password' }
     ]);
     await expect(network.getByLabel('Password (optional)')).toBeEmpty();
     expect(await page.evaluate(() => JSON.parse(localStorage.getItem('sfm.network.profiles')))).toEqual({
-        'smb://test/docs': false, 'sftp://manual/folder': false
+        'smb://test/docs': false
     });
     await expect(network.getByText('smb://test/docs', { exact: true })).toBeVisible();
-    const shareRow = network.getByRole('listitem').filter({ hasText: 'Documents share' });
+    const shareRow = network.getByRole('listitem').filter({ hasText: 'projects on test' });
     expect((await shareRow.boundingBox()).height).toBeLessThanOrEqual(40);
-    await network.getByRole('button', { name: 'Open Documents share', exact: true }).click();
+    await network.getByRole('button', { name: 'Open projects on test', exact: true }).click();
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/run/user/1000/gvfs/smb-share:server=test,share=docs');
-    await expect(page.locator('.breadcrumbs').getByRole('button', { name: 'Documents share', exact: true })).toBeVisible();
+    await expect(page.locator('.breadcrumbs').getByRole('button', { name: 'projects on test', exact: true })).toBeVisible();
     await page.getByRole('tab', { name: 'Network', exact: true }).click();
-    await network.getByRole('button', { name: 'Disconnect Documents share', exact: true }).click();
+    await network.getByRole('button', { name: 'Disconnect projects on test', exact: true }).click();
     await expect(network).toContainText('No connected shares');
     expect(await page.evaluate(() => window.disconnectedShare)).toBe('smb://test/docs');
 });
@@ -3197,47 +3285,37 @@ test('view preferences preserve selection, persist per-view columns/sizes and sy
     await expect(dialog).not.toBeVisible();
 });
 
-for (const accept of [false, true]) {
-    test(`Electron settings import ${accept ? 'applies on confirmation' : 'preserves current preferences when declined'}`, async ({ page }) => {
-        const origin = 'http://127.0.0.1:4173';
-        await page.route(`${origin}/**`, route => route.fulfill({
-            path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
-        }));
-        await page.addInitScript(() => {
-            const key = 'import-test-config';
-            const settings = JSON.parse(sessionStorage.getItem(key) || '{"sfm.view.theme":"light"}');
-            window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
-                if (command === 'home_directory') return '/home/test';
-                if (command === 'filesystem_root') return '/';
-                if (command === 'load_config') return settings;
-                if (command === 'electron_import_available') return true;
-                if (command === 'resolve_electron_import') {
-                    settings['sfm.import.electron'] = 'true';
-                    if (args.accept) {
-                        settings['sfm.view.theme'] = 'modern-dark';
-                        settings['sfm.network.profiles'] = '{"smb://test/docs":true}';
-                    }
-                    sessionStorage.setItem(key, JSON.stringify(settings));
-                    return settings;
-                }
-                if (command === 'list_directory') return { entries: [], failures: [] };
-                if (command === 'connect_network') (window.reconnected ??= []).push(args.address);
-                return null;
-            } } };
-        });
-        await page.goto(`${origin}/renderer/index.html`);
-        const dialog = page.getByRole('dialog', { name: 'Import Electron settings?' });
-        await expect(dialog).toBeVisible();
-        expect(await page.evaluate(() => sessionStorage.getItem('import-test-config'))).toBeNull();
-        await dialog.getByRole('button', { name: accept ? 'Import Settings' : 'Keep Current Settings' }).click();
-        await expect(page.locator('html')).toHaveAttribute('data-theme', accept ? 'modern-dark' : 'light');
-        await page.reload();
-        await expect(page.getByText('This folder is empty')).toBeVisible();
-        await expect(dialog).toBeHidden();
-        await expect(page.locator('html')).toHaveAttribute('data-theme', accept ? 'modern-dark' : 'light');
-        await expect.poll(() => page.evaluate(() => window.reconnected ?? [])).toEqual(accept ? ['smb://test/docs'] : []);
+test('Startup applies imported Electron settings and reconnects saved shares without prompting', async ({ page }) => {
+    const origin = 'http://127.0.0.1:4173';
+    await page.route(`${origin}/**`, route => route.fulfill({
+        path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
+    }));
+    await page.addInitScript(() => {
+        window.reconnected = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'load_config') return {
+                'sfm.view.theme': 'modern-dark',
+                'sfm.import.electron': 'true',
+                'sfm.network.profiles': '{"smb://test/docs":true,"smb://test/manual":false}'
+            };
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            if (command === 'connect_network') window.reconnected.push(args);
+            return null;
+        } } };
     });
-}
+    await page.goto(`${origin}/renderer/index.html`);
+    for (let launch = 0; launch < 2; launch++) {
+        await expect(page.getByText('This folder is empty')).toBeVisible();
+        await expect(page.locator('html')).toHaveAttribute('data-theme', 'modern-dark');
+        await expect(page.getByRole('dialog', { name: 'Import Electron settings?' })).toHaveCount(0);
+        await expect.poll(() => page.evaluate(() => window.reconnected)).toEqual([
+            { address: 'smb://test/docs', reconnect: true }
+        ]);
+        if (launch === 0) await page.reload();
+    }
+});
 
 test('File Settings opens one tab and persists view preferences', async ({ page }) => {
     await keyboardFixture(page);
@@ -3554,6 +3632,80 @@ test('provider URI navigation browses child folders and preserves history on fai
     await expect(page.getByText('Share unavailable', { exact: false })).toBeVisible();
     await expect(activeTab).toHaveAccessibleName(root);
     await expect(card).toBeVisible();
+});
+
+test('provider URI search and directory changes keep separate results and folder snapshots', async ({ page }) => {
+    await page.addInitScript(() => {
+        const root = 'dav://test/share';
+        const callbacks = new Map();
+        let watcher;
+        window.remoteNames = ['Before.txt'];
+        window.watches = [];
+        window.notifyProvider = () => callbacks.get(watcher)({
+            event: 'directory-changed', payload: { path: root, renames: [] }, id: watcher
+        });
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'resolve_mounted_location') return args.address;
+            if (command === 'plugin:event|listen' && args.event === 'directory-changed') {
+                watcher = args.handler;
+                return watcher;
+            }
+            if (command === 'watch_directories') window.watches.push(args.paths);
+            if (command === 'list_directory') return {
+                entries: args.path === root ? window.remoteNames.map(name => ({ name, path: `${root}/${name}` })) : [],
+                failures: window.partialProviderList && args.path === root ? [{ path: root, message: 'Timed out' }] : []
+            };
+            if (command === 'start_search') {
+                window.providerSearch = args;
+                return '1';
+            }
+            if (command === 'next_search') return {
+                entries: [{ name: 'Report.txt', path: `${root}/nested/Report.txt` }], skipped: 0, done: true
+            };
+            return null;
+        } } };
+        window.__TAURI_INTERNALS__.transformCallback = callback => {
+            const id = callbacks.size + 1;
+            callbacks.set(id, callback);
+            return id;
+        };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    await page.keyboard.press('Control+l');
+    const location = page.getByRole('combobox', { name: 'Location', exact: true });
+    await location.fill('dav://test/share');
+    await location.press('Enter');
+    const before = page.getByRole('button', { name: 'Before.txt', exact: true });
+    await expect(before).toBeVisible();
+    await expect.poll(() => page.evaluate(() => window.watches.at(-1))).toEqual(['dav://test/share']);
+
+    await page.evaluate(() => {
+        window.remoteNames = [];
+        window.partialProviderList = true;
+        window.notifyProvider();
+    });
+    await expect(page.getByText('1 item(s) could not be read', { exact: false })).toBeVisible();
+    await expect(before).toBeVisible();
+
+    await page.keyboard.press('Control+f');
+    const search = page.getByRole('searchbox', { name: 'Search filenames' });
+    await search.fill('report');
+    await search.press('Enter');
+    const report = page.getByRole('button', { name: 'Report.txt', exact: true });
+    await expect(report).toBeVisible();
+    expect(await page.evaluate(() => window.providerSearch.path)).toBe('dav://test/share');
+
+    await page.evaluate(() => {
+        window.partialProviderList = false;
+        window.remoteNames = ['After.txt'];
+        window.notifyProvider();
+    });
+    await expect(report).toBeVisible();
+    await page.getByRole('button', { name: 'Close Search' }).click();
+    await expect(page.getByRole('button', { name: 'After.txt', exact: true })).toBeVisible();
+    await expect(before).toHaveCount(0);
 });
 
 test('grid arrows follow rows; grouped ranges contract and Ctrl navigation only changes focus', async ({ page }) => {
@@ -4338,9 +4490,9 @@ test('About uses Tauri package data literally and handles unavailable version in
 
 const previewPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAABACAYAAADS1n9/AAAAuUlEQVR4nO3SMQHAIADAsDErmEQxNkAGRxMFPTrm2ucj638dwFsGiDNAnAHiDBBngDgDxBkgzgBxBogzQJwB4gwQZ4A4A8QZIM4AcQaIM0CcAeIMEGeAOAPEGSDOAHEGiDNAnAHiDBBngDgDxBkgzgBxBogzQJwB4gwQZ4A4A8QZIM4AcQaIM0CcAeIMEGeAOAPEGSDOAHEGiDNAnAHiDBBngDgDxBkgzgBxBogzQJwB4gwQZ4A4A8RdPS4DAM85UKMAAAAASUVORK5CYII=';
 
-async function previewFixture(page, { count = 0, delayed = false } = {}) {
+async function previewFixture(page, { count = 0, delayed = false, video = false } = {}) {
     const svg = 'data:image/svg+xml;base64,' + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" onload="window.svgExecuted=true"><rect width="80" height="40" fill="orange"/><script>window.svgExecuted=true</script><image href="https://preview-invalid.example/leak"/></svg>`).toString('base64');
-    await page.addInitScript(({ png, svg, count, delayed }) => {
+    await page.addInitScript(({ png, svg, count, delayed, video }) => {
         window.previewCalls = []; window.previewPending = []; window.previewBusy = 0; window.previewPeak = 0;
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
@@ -4353,13 +4505,21 @@ async function previewFixture(page, { count = 0, delayed = false } = {}) {
                     { name: 'Vector.svg', path: '/home/test/Vector.svg', contentType: 'image/svg+xml' },
                     { name: 'Broken.png', path: '/home/test/Broken.png', contentType: 'image/png' },
                     { name: 'Huge.png', path: '/home/test/Huge.png', contentType: 'image/png' },
-                    { name: 'Text.txt', path: '/home/test/Text.txt', contentType: 'text/plain' }
+                    { name: 'Text.txt', path: '/home/test/Text.txt', contentType: 'text/plain' },
+                    ...(video ? [
+                        { name: 'Clip # <one>.mp4', path: '/home/test/Clip # <one>.mp4', contentType: 'video/mp4' },
+                        { name: 'Broken.mkv', path: '/home/test/Broken.mkv', contentType: 'video/x-matroska' }
+                    ] : [])
                 ], failures: [] };
+            if (command === 'system_file_icon' && video && args.contentType === 'video/mp4') {
+                return new Promise(resolve => { window.finishVideoIcon = () => resolve(png); });
+            }
             if (command === 'image_preview') {
                 window.previewCalls.push(args.path);
                 window.previewPeak = Math.max(window.previewPeak, ++window.previewBusy);
                 if (delayed) await new Promise(resolve => window.previewPending.push(resolve));
                 window.previewBusy--;
+                if (args.path.endsWith('Broken.mkv')) return null;
                 if (args.path.endsWith('Vector.svg')) return svg;
                 if (args.path.endsWith('Broken.png')) return 'data:image/png;base64,Y29ycnVwdA==';
                 if (args.path.endsWith('Huge.png')) return 'https://preview-invalid.example/not-a-data-url.png';
@@ -4367,10 +4527,26 @@ async function previewFixture(page, { count = 0, delayed = false } = {}) {
             }
             return null;
         } } };
-    }, { png: previewPng, svg, count, delayed });
+    }, { png: previewPng, svg, count, delayed, video });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
-    await expect(page.locator('.tauri-entry')).toHaveCount(count || 6);
+    await expect(page.locator('.tauri-entry')).toHaveCount(count || (video ? 8 : 6));
 }
+
+test('video thumbnails share grid and list previews and keep the fallback for invalid videos', async ({ page }) => {
+    await previewFixture(page, { video: true });
+    const clip = page.getByRole('button', { name: 'Clip # <one>.mp4', exact: true });
+    const broken = page.getByRole('button', { name: 'Broken.mkv', exact: true });
+    await expect(clip.locator('.tauri-image-preview')).toBeVisible();
+    await expect(broken.locator('.bi-file-earmark-play')).toBeVisible();
+    await expect.poll(() => page.evaluate(() => typeof window.finishVideoIcon)).toBe('function');
+    await page.evaluate(() => window.finishVideoIcon());
+    await page.getByRole('button', { name: 'List View', exact: true }).click();
+    await expect(clip.locator('.tauri-image-preview')).toBeVisible();
+    await expect(broken.locator('.bi-file-earmark-play')).toBeVisible();
+    expect(await page.evaluate(() => window.previewCalls.filter(path => path.endsWith('.mp4')))).toEqual([
+        '/home/test/Clip # <one>.mp4'
+    ]);
+});
 
 test('image and SVG previews survive grid/list/group/filter with literal paths and safe fallbacks', async ({ page }) => {
     const external = [];

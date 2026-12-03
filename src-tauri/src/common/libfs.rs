@@ -469,9 +469,22 @@ pub fn list_directory(path: &str) -> Result<DirectoryListing, String> {
 /// Reads a directory through GIO when the provider has no local filesystem path.
 #[cfg(target_os = "linux")]
 pub fn list_provider_directory(file: &gio::File) -> Result<DirectoryListing, String> {
+    with_provider_timeout(|cancellable| enumerate_provider_directory(file, cancellable))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_provider_timeout<T>(operation: impl FnOnce(&gio::Cancellable) -> T) -> T {
+    let cancellable = gio::Cancellable::new();
+    with_provider_deadline(&cancellable, || operation(&cancellable))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn with_provider_deadline<T>(
+    cancellable: &gio::Cancellable,
+    operation: impl FnOnce() -> T,
+) -> T {
     use gio::prelude::*;
 
-    let cancellable = gio::Cancellable::new();
     let (finished, deadline) = mpsc::channel::<()>();
     thread::scope(|scope| {
         let cancel = cancellable.clone();
@@ -482,7 +495,7 @@ pub fn list_provider_directory(file: &gio::File) -> Result<DirectoryListing, Str
                 cancel.cancel();
             }
         });
-        let result = enumerate_provider_directory(file, &cancellable);
+        let result = operation();
         drop(finished);
         result
     })
@@ -496,11 +509,12 @@ fn enumerate_provider_directory(
     use gio::prelude::*;
 
     let location = file.uri().to_string();
-    let attributes = "standard::name,standard::display-name,standard::type,standard::is-hidden,\
-                      standard::is-symlink,standard::size,standard::content-type,\
-                      time::modified,time::access,time::changed,access::can-read";
     let enumerator = file
-        .enumerate_children(attributes, gio::FileQueryInfoFlags::NONE, Some(cancellable))
+        .enumerate_children(
+            PROVIDER_ATTRIBUTES,
+            gio::FileQueryInfoFlags::NONE,
+            Some(cancellable),
+        )
         .map_err(|error| format!("Could not open network folder: {error}"))?;
     let mut entries = Vec::new();
     let mut failures = Vec::new();
@@ -517,60 +531,77 @@ fn enumerate_provider_directory(
                 break;
             }
         };
-        if !info.has_attribute("standard::name") {
-            failures.push(ListingFailure {
-                path: location.clone(),
-                message: "Network provider returned an unnamed entry".to_owned(),
-            });
-            continue;
-        }
-        let path = enumerator.child(&info).uri().to_string();
-        if let Err(message) = crate::parse_network_location(&path) {
-            failures.push(ListingFailure {
+        match provider_entry(&enumerator, &info, &location) {
+            Ok(entry) => entries.push(entry),
+            Err(message) => failures.push(ListingFailure {
                 path: location.clone(),
                 message,
-            });
-            continue;
+            }),
         }
-        let name = info.name().to_string_lossy().into_owned();
-        let display_name = info
-            .attribute_string("standard::display-name")
-            .map_or_else(|| name.clone(), |value| value.to_string());
-        let is_directory =
-            info.has_attribute("standard::type") && info.file_type() == gio::FileType::Directory;
-        let timestamp = |attribute| {
-            info.attribute_uint64(attribute)
-                .try_into()
-                .unwrap_or(i64::MAX)
-        };
-        entries.push(FileEntry {
-            id: STANDARD.encode(&path),
-            name,
-            display_name,
-            href: path.clone(),
-            path,
-            location: location.clone(),
-            content_type: info
-                .content_type()
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            size: info.attribute_uint64("standard::size"),
-            mtime: timestamp("time::modified"),
-            atime: timestamp("time::access"),
-            ctime: timestamp("time::changed"),
-            created: None,
-            is_directory,
-            is_dir: is_directory,
-            is_hidden: info.boolean("standard::is-hidden"),
-            is_lossy: false,
-            is_readable: !info.has_attribute("access::can-read")
-                || info.boolean("access::can-read"),
-            is_symlink: info.boolean("standard::is-symlink"),
-            is_writable: false,
-            unix_permissions: None,
-        });
     }
     Ok(DirectoryListing { entries, failures })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) const PROVIDER_ATTRIBUTES: &str =
+    "standard::name,standard::display-name,standard::type,standard::is-hidden,\
+                      standard::is-symlink,standard::size,standard::content-type,\
+                      time::modified,time::access,time::changed,access::can-read";
+
+#[cfg(target_os = "linux")]
+pub(crate) fn provider_entry(
+    enumerator: &gio::FileEnumerator,
+    info: &gio::FileInfo,
+    location: &str,
+) -> Result<FileEntry, String> {
+    use gio::prelude::*;
+
+    if !info.has_attribute("standard::name") {
+        return Err("Network provider returned an unnamed entry".to_owned());
+    }
+    let name = info.name();
+    if name.file_name() != Some(name.as_os_str()) {
+        return Err("Network provider returned an invalid entry name".to_owned());
+    }
+    let path = enumerator.child(info).uri().to_string();
+    crate::parse_network_location(&path)?;
+    let name = name.to_string_lossy().into_owned();
+    let is_hidden = name.starts_with('.') || info.boolean("standard::is-hidden");
+    let display_name = info
+        .attribute_string("standard::display-name")
+        .map_or_else(|| name.clone(), |value| value.to_string());
+    let is_directory =
+        info.has_attribute("standard::type") && info.file_type() == gio::FileType::Directory;
+    let timestamp = |attribute| {
+        info.attribute_uint64(attribute)
+            .try_into()
+            .unwrap_or(i64::MAX)
+    };
+    Ok(FileEntry {
+        id: STANDARD.encode(&path),
+        name,
+        display_name,
+        href: path.clone(),
+        path,
+        location: location.to_owned(),
+        content_type: info
+            .content_type()
+            .map(|value| value.to_string())
+            .unwrap_or_default(),
+        size: info.attribute_uint64("standard::size"),
+        mtime: timestamp("time::modified"),
+        atime: timestamp("time::access"),
+        ctime: timestamp("time::changed"),
+        created: None,
+        is_directory,
+        is_dir: is_directory,
+        is_hidden,
+        is_lossy: false,
+        is_readable: !info.has_attribute("access::can-read") || info.boolean("access::can-read"),
+        is_symlink: info.boolean("standard::is-symlink"),
+        is_writable: false,
+        unix_permissions: None,
+    })
 }
 
 /// Completes a local path prefix with matching directories.

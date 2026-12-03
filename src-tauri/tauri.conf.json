@@ -4,6 +4,8 @@
   "version": "2.2.0",
   "identifier": "com.stringboard.sfm",
   "build": {
+    "beforeDevCommand": "node scripts/register-dev-launcher.cjs && npm run build:bridge",
+    "beforeBuildCommand": "npm run build:bridge",
     "frontendDist": "../frontend"
   },
   "app": {

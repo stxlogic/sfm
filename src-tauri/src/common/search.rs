@@ -13,6 +13,8 @@ use std::{
 const MAX_SCAN: usize = 100_000;
 const MAX_RESULTS: usize = 5_000;
 const MAX_DEPTH: usize = 64;
+const SCAN_PER_PAGE: usize = 512;
+const RESULTS_PER_PAGE: usize = 64;
 
 #[derive(Default)]
 pub struct Searches {
@@ -22,11 +24,22 @@ pub struct Searches {
 
 struct Search {
     cancelled: AtomicBool,
-    cursor: Mutex<Cursor>,
+    worker: Mutex<SearchWorker>,
+    #[cfg(target_os = "linux")]
+    cancellable: Option<gio::Cancellable>,
 }
 
-struct Cursor {
-    dirs: Vec<ReadDir>,
+enum SearchWorker {
+    Local(Cursor<ReadDir>),
+    #[cfg(target_os = "linux")]
+    Provider(std::sync::mpsc::Sender<ProviderReply>),
+}
+
+#[cfg(target_os = "linux")]
+type ProviderReply = std::sync::mpsc::SyncSender<Result<SearchPage, String>>;
+
+struct Cursor<D> {
+    dirs: Vec<D>,
     query: String,
     show_hidden: bool,
     options: SearchOptions,
@@ -94,32 +107,72 @@ impl Searches {
         show_hidden: bool,
         options: SearchOptions,
     ) -> Result<String, String> {
-        let query = query.trim();
-        if query.is_empty() || query.len() > 1024 {
-            return Err("Enter a search term of at most 1,024 bytes".into());
-        }
-        options.validate()?;
+        let query = search_query(query, &options)?;
         let directory = fs::read_dir(root).map_err(|error| error.to_string())?;
+        self.register(|| {
+            Ok(Search {
+                cancelled: AtomicBool::new(false),
+                worker: Mutex::new(SearchWorker::Local(Cursor::new(
+                    vec![directory],
+                    query,
+                    show_hidden,
+                    options,
+                ))),
+                #[cfg(target_os = "linux")]
+                cancellable: None,
+            })
+        })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn start_provider(
+        &self,
+        root: String,
+        query: &str,
+        show_hidden: bool,
+        options: SearchOptions,
+    ) -> Result<String, String> {
+        let query = search_query(query, &options)?;
+        self.register(|| {
+            let (requests, pages) = std::sync::mpsc::channel::<ProviderReply>();
+            let cancellable = gio::Cancellable::new();
+            let cancel = cancellable.clone();
+            // A GIO enumerator belongs to one thread. Pull pages without reopening directories.
+            std::thread::Builder::new()
+                .name("provider-search".into())
+                .spawn(move || {
+                    let mut cursor = Cursor::new(Vec::new(), query, show_hidden, options);
+                    let mut root = Some(root);
+                    for reply in pages {
+                        let result = super::libfs::with_provider_deadline(&cancel, || {
+                            if let Some(root) = root.take() {
+                                cursor.dirs.push(ProviderDirectory::open(&root, &cancel)?);
+                            }
+                            cursor.provider_page(&cancel)
+                        });
+                        let done = result.as_ref().map_or(true, |page| page.done);
+                        if reply.send(result).is_err() || done {
+                            break;
+                        }
+                    }
+                })
+                .map_err(|error| error.to_string())?;
+            Ok(Search {
+                cancelled: AtomicBool::new(false),
+                worker: Mutex::new(SearchWorker::Provider(requests)),
+                cancellable: Some(cancellable),
+            })
+        })
+    }
+
+    fn register(&self, start: impl FnOnce() -> Result<Search, String>) -> Result<String, String> {
         let mut active = self.active.lock().unwrap();
         if active.len() >= 8 {
             return Err("At most eight searches can run at once".into());
         }
+        let search = start()?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        active.insert(
-            id,
-            Arc::new(Search {
-                cancelled: AtomicBool::new(false),
-                cursor: Mutex::new(Cursor {
-                    dirs: vec![directory],
-                    query: query.to_lowercase(),
-                    show_hidden,
-                    options,
-                    scanned: 0,
-                    matches: 0,
-                    skipped: 0,
-                }),
-            }),
-        );
+        active.insert(id, Arc::new(search));
         Ok(id.to_string())
     }
 
@@ -131,34 +184,85 @@ impl Searches {
             .get(&id)
             .cloned()
             .ok_or("Search has ended")?;
-        let mut cursor = search
-            .cursor
+        let mut worker = search
+            .worker
             .try_lock()
             .map_err(|_| "Search batch already in progress")?;
-        let page = cursor.page(&search.cancelled);
-        if page.done {
+        let result = match &mut *worker {
+            SearchWorker::Local(cursor) => Ok(cursor.page(&search.cancelled)),
+            #[cfg(target_os = "linux")]
+            SearchWorker::Provider(requests) => {
+                let (reply, page) = std::sync::mpsc::sync_channel(1);
+                requests
+                    .send(reply)
+                    .map_err(|_| "Search has ended".to_owned())
+                    .and_then(|()| page.recv().map_err(|_| "Search has ended".to_owned())?)
+            }
+        };
+        if result.as_ref().map_or(true, |page| page.done) {
             self.cancel(id);
         }
-        Ok(page)
+        result
     }
 
     pub fn cancel(&self, id: u64) {
-        if let Some(search) = self.active.lock().unwrap().remove(&id) {
+        let search = self.active.lock().unwrap().remove(&id);
+        if let Some(search) = search {
             search.cancelled.store(true, Ordering::Release);
+            #[cfg(target_os = "linux")]
+            if let Some(cancellable) = &search.cancellable {
+                use gio::prelude::CancellableExt;
+                cancellable.cancel();
+            }
         }
     }
 }
 
-impl Cursor {
+fn search_query(query: &str, options: &SearchOptions) -> Result<String, String> {
+    let query = query.trim();
+    if query.is_empty() || query.len() > 1024 {
+        return Err("Enter a search term of at most 1,024 bytes".into());
+    }
+    options.validate()?;
+    Ok(query.to_lowercase())
+}
+
+impl<D> Cursor<D> {
+    fn new(dirs: Vec<D>, query: String, show_hidden: bool, options: SearchOptions) -> Self {
+        Self {
+            dirs,
+            query,
+            show_hidden,
+            options,
+            scanned: 0,
+            matches: 0,
+            skipped: 0,
+        }
+    }
+
+    fn limited(&self) -> bool {
+        self.scanned >= MAX_SCAN || self.matches >= MAX_RESULTS
+    }
+
+    fn page_result(&self, entries: Vec<FileEntry>, cancelled: bool) -> SearchPage {
+        let limited = self.limited();
+        SearchPage {
+            entries,
+            skipped: self.skipped,
+            limited,
+            done: limited || self.dirs.is_empty() || cancelled,
+        }
+    }
+}
+
+impl Cursor<ReadDir> {
     fn page(&mut self, cancelled: &AtomicBool) -> SearchPage {
         let mut entries = Vec::new();
-        let mut limited = false;
-        for _ in 0..512 {
-            if cancelled.load(Ordering::Acquire) || entries.len() == 64 {
-                break;
-            }
-            limited = self.scanned >= MAX_SCAN || self.matches >= MAX_RESULTS;
-            if limited {
+        for _ in 0..SCAN_PER_PAGE {
+            if cancelled.load(Ordering::Acquire)
+                || entries.len() == RESULTS_PER_PAGE
+                || self.limited()
+            {
                 break;
             }
             let Some(dir) = self.dirs.last_mut() else {
@@ -219,12 +323,93 @@ impl Cursor {
                 }
             }
         }
-        SearchPage {
-            entries,
-            skipped: self.skipped,
-            limited,
-            done: limited || self.dirs.is_empty() || cancelled.load(Ordering::Acquire),
+        self.page_result(entries, cancelled.load(Ordering::Acquire))
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct ProviderDirectory {
+    uri: String,
+    enumerator: gio::FileEnumerator,
+}
+
+#[cfg(target_os = "linux")]
+impl ProviderDirectory {
+    fn open(uri: &str, cancellable: &gio::Cancellable) -> Result<Self, String> {
+        use gio::prelude::*;
+
+        let enumerator = gio::File::for_uri(uri)
+            .enumerate_children(
+                super::libfs::PROVIDER_ATTRIBUTES,
+                gio::FileQueryInfoFlags::NOFOLLOW_SYMLINKS,
+                Some(cancellable),
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(Self {
+            uri: uri.to_owned(),
+            enumerator,
+        })
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Cursor<ProviderDirectory> {
+    fn provider_page(&mut self, cancellable: &gio::Cancellable) -> Result<SearchPage, String> {
+        use gio::prelude::*;
+
+        let mut entries = Vec::new();
+        for _ in 0..SCAN_PER_PAGE {
+            if cancellable.is_cancelled() || entries.len() == RESULTS_PER_PAGE || self.limited() {
+                break;
+            }
+            let Some(directory) = self.dirs.last() else {
+                break;
+            };
+            let info = match directory.enumerator.next_file(Some(cancellable)) {
+                Ok(Some(info)) => info,
+                result => {
+                    if result.is_err() {
+                        self.skipped += 1;
+                    }
+                    self.dirs.pop();
+                    continue;
+                }
+            };
+            self.scanned += 1;
+            let Ok(entry) =
+                super::libfs::provider_entry(&directory.enumerator, &info, &directory.uri)
+            else {
+                self.skipped += 1;
+                continue;
+            };
+            if !self.show_hidden && entry.is_hidden {
+                continue;
+            }
+            if entry.is_directory
+                && !entry.is_symlink
+                && self
+                    .options
+                    .folder_depth
+                    .is_none_or(|depth| self.dirs.len() <= depth)
+            {
+                if self.dirs.len() < MAX_DEPTH {
+                    match ProviderDirectory::open(&entry.path, cancellable) {
+                        Ok(child) => self.dirs.push(child),
+                        Err(_) => self.skipped += 1,
+                    }
+                } else {
+                    self.skipped += 1;
+                }
+            }
+            if entry.name.to_lowercase().contains(&self.query) && self.options.matches(&entry) {
+                self.matches += 1;
+                entries.push(entry);
+            }
         }
+        if cancellable.is_cancelled() {
+            return Err("Network search timed out or was cancelled".into());
+        }
+        Ok(self.page_result(entries, false))
     }
 }
 

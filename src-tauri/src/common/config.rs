@@ -16,6 +16,11 @@ pub fn network_profiles(value: &str) -> serde_json::Result<NetworkProfiles> {
     })
 }
 const MAX_BYTES: usize = 8 * 1024 * 1024;
+const FIRST_RUN_VIEW_DEFAULTS: &[(&str, &str)] = &[
+    ("sfm.view.groupBy", "Date Modified"),
+    ("sfm.view.sort", "mtime:desc"),
+    ("sfm.view.showTabToolbar", "true"),
+];
 const KEYS: &[&str] = &[
     "sfm.view.showHidden",
     "sfm.view.layout",
@@ -118,33 +123,32 @@ fn write(path: &Path, values: &Values) -> io::Result<()> {
 }
 
 impl Config {
-    pub fn merge(&self, path: &Path, additions: Values) -> io::Result<Values> {
+    pub fn load(
+        &self,
+        path: &Path,
+        legacy: Values,
+        import: impl FnOnce(&mut Values) -> io::Result<()>,
+    ) -> io::Result<Values> {
         let _lock = self.0.lock().unwrap();
-        let mut values = read(path)?;
-        if values.contains_key("sfm.import.electron") {
-            return Ok(values);
+        let (mut values, first_run) = match read(path) {
+            Ok(values) if values.contains_key("sfm.import.electron") => return Ok(values),
+            Ok(values) => (values, false),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => (legacy, true),
+            Err(error) => return Err(error),
+        };
+        values.retain(|key, value| valid(key, value));
+        import(&mut values)?;
+        values.retain(|key, value| valid(key, value));
+        if first_run {
+            for &(key, value) in FIRST_RUN_VIEW_DEFAULTS {
+                values
+                    .entry(key.to_owned())
+                    .or_insert_with(|| value.to_owned());
+            }
         }
-        values.extend(
-            additions
-                .into_iter()
-                .filter(|(key, value)| valid(key, value)),
-        );
         values.insert("sfm.import.electron".into(), "true".into());
         write(path, &values)?;
         Ok(values)
-    }
-
-    pub fn load(&self, path: &Path, mut legacy: Values) -> io::Result<Values> {
-        let _lock = self.0.lock().unwrap();
-        match read(path) {
-            Ok(values) => Ok(values),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                legacy.retain(|key, value| valid(key, value));
-                write(path, &legacy)?;
-                Ok(legacy)
-            }
-            Err(error) => Err(error),
-        }
     }
 
     pub fn save(&self, path: &Path, key: String, value: String) -> io::Result<()> {
@@ -161,29 +165,29 @@ impl Config {
     }
 }
 
-pub fn read_electron(directory: &Path) -> (Values, Option<(u32, u32)>) {
-    use serde_json::Value;
-
-    fn json(path: &Path) -> Option<Value> {
-        let mut options = fs::OpenOptions::new();
-        options.read(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
-        }
-        let file = options.open(path).ok()?;
-        if !file.metadata().ok()?.is_file() {
-            return None;
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_BYTES as u64 + 1)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        (bytes.len() <= MAX_BYTES)
-            .then(|| serde_json::from_slice(&bytes).ok())
-            .flatten()
+pub fn read_electron_json(path: &Path, max_bytes: usize) -> Option<serde_json::Value> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
     }
+    let file = options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() <= max_bytes)
+        .then(|| serde_json::from_slice(&bytes).ok())
+        .flatten()
+}
+
+pub fn read_electron(directory: &Path) -> (Values, Option<(u32, u32)>) {
+    let json = |path: &Path| read_electron_json(path, MAX_BYTES);
     let settings = json(&directory.join("settings.json")).unwrap_or_default();
     let schema = &settings["schema"]["properties"];
     let view = |key: &str| &schema["Default View"]["properties"][key]["default"];
@@ -335,7 +339,7 @@ mod tests {
         let electron = path.join("electron");
         fs::create_dir(&electron).unwrap();
         let file = electron.join("settings.json");
-        let legacy = br#"{"view":"list_view","sort_by":"size","sort_direction":"asc","icon_size":64,"show_hidden":false,"terminal":"ignored"}"#;
+        let legacy = br#"{"view":"list_view","group_by":"Type","sort_by":"size","sort_direction":"asc","icon_size":64,"show_hidden":false,"show_tab_toolbar":false,"terminal":"ignored"}"#;
         fs::write(&file, legacy).unwrap();
         let workspace_path = std::env::temp_dir().join("shortcut");
         fs::write(
@@ -362,18 +366,40 @@ mod tests {
         let settings = path.join("settings.json");
         let config = Config::default();
         let current = Values::from([("sfm.view.theme".into(), "light".into())]);
-        config.load(&settings, current.clone()).unwrap();
-        let merged = config.merge(&settings, values.clone()).unwrap();
+        let merged = config
+            .load(&settings, current.clone(), |settings| {
+                settings.extend(values.clone());
+                Ok(())
+            })
+            .unwrap();
         assert_eq!(merged["sfm.view.theme"], "light");
+        assert_eq!(merged["sfm.view.layout"], "list");
+        assert_eq!(merged["sfm.view.groupBy"], "Type");
+        assert_eq!(merged["sfm.view.sort"], "size:asc");
+        assert_eq!(merged["sfm.view.showTabToolbar"], "false");
         assert_eq!(
-            Config::default().load(&settings, Values::new()).unwrap(),
+            Config::default()
+                .load(&settings, Values::new(), |_| panic!("Import ran again"))
+                .unwrap(),
             merged
         );
-        let keep = path.join("keep.json");
-        config.load(&keep, current.clone()).unwrap();
-        let declined = config.merge(&keep, Values::new()).unwrap();
-        assert_eq!(declined.len(), current.len() + 1);
-        assert_eq!(config.merge(&keep, values).unwrap(), declined);
+        let no_source = path.join("no-source.json");
+        let initialized = config
+            .load(&no_source, current.clone(), |_| Ok(()))
+            .unwrap();
+        assert_eq!(initialized["sfm.view.groupBy"], "Date Modified");
+        assert_eq!(initialized["sfm.view.sort"], "mtime:desc");
+        assert_eq!(initialized["sfm.view.showTabToolbar"], "true");
+        assert_eq!(
+            config
+                .load(&no_source, Values::new(), |_| panic!("Import ran again"))
+                .unwrap(),
+            initialized
+        );
+        let existing = path.join("existing.json");
+        write(&existing, &current).unwrap();
+        let migrated = config.load(&existing, Values::new(), |_| Ok(())).unwrap();
+        assert!(!migrated.contains_key("sfm.view.groupBy"));
         assert_eq!(fs::read(file).unwrap(), legacy);
         fs::remove_dir_all(path).unwrap();
     }
@@ -395,7 +421,13 @@ mod tests {
             ("sfm.workspace.v1".into(), "[]".into()),
             ("unrelated".into(), "ignored".into()),
         ]);
-        assert_eq!(config.load(&path, legacy.clone()).unwrap().len(), 2);
+        assert_eq!(
+            config
+                .load(&path, legacy.clone(), |_| Ok(()))
+                .unwrap()
+                .len(),
+            6
+        );
         config
             .save(&path, "sfm.view.theme".into(), "light".into())
             .unwrap();
@@ -403,7 +435,9 @@ mod tests {
         config
             .save(&path, "sfm.deviceLabels".into(), device_labels.into())
             .unwrap();
-        let current = Config::default().load(&path, legacy).unwrap();
+        let current = Config::default()
+            .load(&path, legacy, |_| panic!("Import ran again"))
+            .unwrap();
         assert_eq!(current["sfm.view.theme"], "light");
         assert_eq!(current["sfm.workspace.v1"], "[]");
         assert_eq!(current["sfm.deviceLabels"], device_labels);
@@ -412,7 +446,11 @@ mod tests {
             .is_err());
         assert_eq!(read(&path).unwrap(), current);
         fs::write(&path, b"damaged").unwrap();
-        assert!(config.load(&path, Values::new()).is_err());
+        assert!(config
+            .load(&path, Values::new(), |_| panic!(
+                "Damaged settings were overwritten"
+            ))
+            .is_err());
         assert_eq!(fs::read(&path).unwrap(), b"damaged");
         fs::remove_dir_all(directory).unwrap();
     }
