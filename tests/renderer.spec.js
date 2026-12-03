@@ -1176,6 +1176,11 @@ test('Devices updates mounted and unmounted rows after batched device events and
     await mounted.click();
     await expect(page.locator('.tauri-entry-name')).toHaveText('USB.txt');
     await expect(mounted).toHaveAttribute('aria-current', 'page');
+    await devices.getByRole('button', { name: '<USB>', exact: true }).last().click({ modifiers: ['Control'] });
+    await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/media/usb2');
+    const original = page.getByRole('tab', { name: '/media/usb', exact: true });
+    await expect(original).toBeVisible();
+    await original.click();
     const previousCalls = await page.evaluate(() => {
         window.deviceRows = window.deviceRows.filter(device => device.name === 'Phone');
         window.notifyDevices();
@@ -1468,12 +1473,13 @@ test('mountable devices support retry and open only in the originating location'
     await page.evaluate(() => window.failMount(new Error('Unlock the phone first.')));
     await expect(page.locator('.footer .msg')).toHaveText('Could not mount Android: Unlock the phone first.');
     await expect(phone).toBeEnabled();
-    await phone.click();
+    await phone.click({ modifiers: ['Control'] });
     await page.evaluate(() => window.failMount(new Error('Unable to open MTP device “001,028”')));
     await expect(mounting).toBeDisabled();
     await expect.poll(() => page.evaluate(() => window.mountCalls.length)).toBe(3);
     await page.evaluate(() => window.finishMount());
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(phonePath);
+    await expect(page.getByRole('tab', { name: '/home/test', exact: true })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Internal storage' })).toBeVisible();
 
     await page.evaluate(() => {
@@ -1481,13 +1487,14 @@ test('mountable devices support retry and open only in the originating location'
         window.dispatchEvent(new Event('focus'));
     });
     await expect(phone).toHaveAttribute('title', 'Mount device');
-    await phone.click();
+    await phone.click({ modifiers: ['Control'] });
     await expect(mounting).toBeDisabled();
     await page.locator('.sidebar').getByRole('button', { name: 'Home', exact: true }).click();
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/home/test');
     await page.evaluate(() => window.finishMount());
     await expect(phone).toHaveAttribute('title', phonePath);
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/home/test');
+    await expect(page.getByRole('tab')).toHaveCount(2);
     expect(await page.evaluate(() => window.mountCalls)).toEqual(Array(4).fill('mtp://Android/'));
 });
 
@@ -4717,4 +4724,83 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
     await expect.poll(() => page.evaluate(() => window.archiveDestination)).toBe('/output');
     await page.evaluate(() => window.finishArchive());
     await expect(today.locator('[data-path="/output/notes.tar.gz"]')).toBeVisible();
+});
+
+test('Windows ZIP compression works independently of copy and extraction', async ({ page }) => {
+    await page.addInitScript(() => {
+        const directory = 'C:\\Users\\Test';
+        const source = directory + '\\Reports';
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return directory;
+            if (command === 'filesystem_root') return 'C:\\';
+            if (command === 'user_places') return [];
+            if (command === 'copy_supported' || command === 'delete_supported') return false;
+            if (command === 'zip_compression_supported') return true;
+            if (command === 'list_directory') return {
+                entries: [{ name: 'Reports', path: source, isDirectory: true }], failures: []
+            };
+            if (command === 'start_copy') {
+                window.zipRequest = { archive: args.archive, sources: args.sources, destination: args.destination };
+                const path = directory + '\\Reports.zip';
+                args.progress.onmessage({
+                    phase: 'finished', entryFailures: [],
+                    result: { completed: [path], conflicts: [], failures: [], cancelled: false },
+                    entries: [{ name: 'Reports.zip', path }]
+                });
+                return '90';
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const folder = page.locator('.tauri-entry').filter({ hasText: 'Reports' });
+    await folder.click();
+    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Extract', exact: true }).filter({ visible: true })).toBeDisabled();
+    await folder.click({ button: 'right' });
+    await page.getByRole('menuitem', { name: 'Compress', exact: true }).hover();
+    const formats = page.getByRole('menu', { name: 'Compress', exact: true });
+    await expect(formats.getByRole('menuitem')).toHaveText(['zip']);
+    await formats.getByRole('menuitem', { name: 'zip', exact: true }).click();
+    await expect(page.getByText('Done compressing files.')).toBeVisible();
+    await expect(page.locator('.tauri-entry').filter({ hasText: 'Reports.zip' })).toHaveCount(1);
+    expect(await page.evaluate(() => window.zipRequest)).toEqual({
+        archive: 'compress', sources: ['C:\\Users\\Test\\Reports'], destination: 'C:\\Users\\Test'
+    });
+});
+
+test('Windows Shell icons are cached by extension and used in grid and list', async ({ page }) => {
+    const png = require('node:fs').readFileSync(path.resolve(__dirname, '../frontend/renderer/icons/file.png'));
+    const icon = 'data:image/png;base64,' + png.toString('base64');
+    await page.addInitScript(icon => {
+        const directory = 'C:\\Users\\Test';
+        window.iconCalls = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return directory;
+            if (command === 'filesystem_root') return 'C:\\';
+            if (command === 'user_places') return [];
+            if (command === 'list_directory') return {
+                entries: [
+                    { name: 'Alpha.TXT' }, { name: 'Beta.txt' }, { name: 'Gamma.log' },
+                    { name: 'Folder', isDirectory: true }, { name: 'Unknown.custom' }
+                ].map(entry => ({ ...entry, path: directory + '\\' + entry.name })), failures: []
+            };
+            if (command === 'system_file_icon') {
+                window.iconCalls.push(args);
+                return args.extension === 'custom' ? null : icon;
+            }
+            throw new Error(`Unexpected command: ${command}`);
+        } } };
+    }, icon);
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const fileIcon = name => page.locator('.tauri-entry').filter({ hasText: name }).locator('.tauri-entry-icon');
+    for (const name of ['Alpha.TXT', 'Beta.txt', 'Gamma.log', 'Folder']) {
+        await expect(fileIcon(name)).toHaveAttribute('src', icon);
+    }
+    await expect(fileIcon('Unknown.custom')).toHaveAttribute('src', 'icons/file.png');
+    await expect.poll(() => page.evaluate(() => window.iconCalls.map(args => args.extension ?? 'folder').sort()))
+        .toEqual(['custom', 'folder', 'log', 'txt']);
+    await page.getByRole('button', { name: 'List View' }).click();
+    await expect(fileIcon('Alpha.TXT')).toHaveAttribute('src', icon);
+    expect(await page.evaluate(() => window.iconCalls.filter(args => args.extension === 'txt').length)).toBe(1);
 });

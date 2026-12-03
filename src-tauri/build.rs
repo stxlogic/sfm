@@ -52,6 +52,7 @@ fn main() {
         "start_copy",
         "cancel_copy",
         "copy_supported",
+        "zip_compression_supported",
     ];
     let attributes = tauri_build::Attributes::new()
         .app_manifest(tauri_build::AppManifest::new().commands(COMMANDS));

@@ -4,6 +4,26 @@ mod common;
 #[cfg(target_os = "linux")]
 mod workers;
 
+#[cfg(target_os = "linux")]
+use workers::delete_worker;
+#[cfg(windows)]
+#[path = "workers/windows_delete_worker.rs"]
+mod delete_worker;
+
+#[cfg(any(target_os = "linux", windows))]
+#[path = "workers/delete_result.rs"]
+mod delete_result;
+
+#[cfg(any(target_os = "linux", windows))]
+#[path = "workers/copy_result.rs"]
+mod copy_result;
+#[cfg(windows)]
+#[path = "workers/windows_archive.rs"]
+mod windows_archive;
+#[cfg(windows)]
+#[path = "workers/windows_paths.rs"]
+mod windows_paths;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -199,9 +219,9 @@ impl DeleteJobs {
 }
 
 /**
- * Represents the different phases of a delete operation on Linux.
+ * Represents the different phases of a delete operation.
  */
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Serialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 enum DeleteEvent {
@@ -213,7 +233,7 @@ enum DeleteEvent {
         total: usize,
     },
     Finished {
-        result: workers::delete_worker::DeleteResult,
+        result: delete_result::DeleteResult,
     },
     Failed {
         message: String,
@@ -221,7 +241,7 @@ enum DeleteEvent {
     },
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[derive(Serialize)]
 #[serde(tag = "phase", rename_all = "camelCase")]
 enum CopyEvent {
@@ -234,7 +254,7 @@ enum CopyEvent {
         total_entries: Option<usize>,
     },
     Finished {
-        result: workers::copy_worker::CopyResult,
+        result: copy_result::CopyResult,
         entries: Vec<common::libfs::FileEntry>,
         #[serde(rename = "entryFailures")]
         entry_failures: Vec<String>,
@@ -259,6 +279,12 @@ enum CopyEvent {
 fn copy_supported(window: WebviewWindow) -> Result<bool, String> {
     validate_caller(&window)?;
     Ok(cfg!(target_os = "linux"))
+}
+
+#[tauri::command]
+fn zip_compression_supported(window: WebviewWindow) -> Result<bool, String> {
+    validate_caller(&window)?;
+    Ok(cfg!(windows))
 }
 
 /**
@@ -365,21 +391,13 @@ async fn start_copy(
         .await
         .map_err(|error| error.to_string())??
     };
-    let id = jobs.next_id.fetch_add(1, Ordering::Relaxed);
-    let flag = Arc::new(AtomicBool::new(false));
-    {
-        let mut active = jobs
-            .active
-            .lock()
-            .map_err(|_| "Copy state unavailable".to_owned())?;
-        if jobs.close_requested.load(Ordering::Acquire) {
-            return Err("The window is closing".to_owned());
-        }
-        active.insert(id, Arc::clone(&flag));
-    }
-    let jobs = Arc::clone(&jobs);
-    tauri::async_runtime::spawn_blocking(move || {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    launch_copy_job(
+        window,
+        jobs.inner(),
+        permit,
+        destination.clone(),
+        progress,
+        move |flag, progress| {
             use workers::copy_worker::TransferProgress;
             let mut estimate = None;
             let (mut count, mut bytes) = (0, 0u64);
@@ -392,7 +410,7 @@ async fn start_copy(
                     target.parent().unwrap(),
                     target,
                     &overwrites,
-                    &flag,
+                    flag,
                     |[count, bytes, total_bytes, total_entries]| {
                         if progress
                             .send(CopyEvent::Copying {
@@ -408,12 +426,7 @@ async fn start_copy(
                     },
                 ) {
                     Ok(result) => result,
-                    Err(message) => {
-                        return CopyEvent::Failed {
-                            message,
-                            cancelled: flag.load(Ordering::Acquire),
-                        }
-                    }
+                    Err(message) => return Err(message),
                 }
             } else {
                 workers::copy_worker::transfer_with_progress(
@@ -422,7 +435,7 @@ async fn start_copy(
                     Some(&destinations),
                     &overwrites,
                     move_sources.unwrap_or(false),
-                    &flag,
+                    flag,
                     |update| {
                         let previous_bytes = bytes;
                         match update {
@@ -457,6 +470,46 @@ async fn start_copy(
                         }
                     },
                 )
+            };
+            Ok(result)
+        },
+    )
+}
+
+#[cfg(any(target_os = "linux", windows))]
+fn launch_copy_job(
+    window: WebviewWindow,
+    jobs: &Arc<CopyJobs>,
+    permit: common::operation_queue::OperationPermit,
+    destination: String,
+    progress: Channel<CopyEvent>,
+    work: impl FnOnce(&AtomicBool, &Channel<CopyEvent>) -> Result<copy_result::CopyResult, String>
+        + Send
+        + 'static,
+) -> Result<String, String> {
+    let id = jobs.next_id.fetch_add(1, Ordering::Relaxed);
+    let flag = Arc::new(AtomicBool::new(false));
+    {
+        let mut active = jobs
+            .active
+            .lock()
+            .map_err(|_| "Copy state unavailable".to_owned())?;
+        if jobs.close_requested.load(Ordering::Acquire) {
+            return Err("The window is closing".to_owned());
+        }
+        active.insert(id, Arc::clone(&flag));
+    }
+    let jobs = Arc::clone(jobs);
+    tauri::async_runtime::spawn_blocking(move || {
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let result = match work(&flag, &progress) {
+                Ok(result) => result,
+                Err(message) => {
+                    return CopyEvent::Failed {
+                        message,
+                        cancelled: flag.load(Ordering::Acquire),
+                    }
+                }
             };
             let mut entries = Vec::new();
             let mut entry_failures = Vec::new();
@@ -501,7 +554,70 @@ async fn start_copy(
     Ok(id.to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+#[tauri::command]
+fn start_copy(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    jobs: State<'_, Arc<CopyJobs>>,
+    sources: Vec<String>,
+    destination: String,
+    overwrites: Option<Vec<copy_result::CopyConflict>>,
+    move_sources: Option<bool>,
+    archive: Option<String>,
+    progress: Channel<CopyEvent>,
+) -> Result<String, String> {
+    validate_caller(&window)?;
+    if archive.as_deref() != Some("compress")
+        || move_sources.unwrap_or(false)
+        || overwrites.is_some_and(|choices| !choices.is_empty())
+    {
+        return Err("Windows supports creating ZIP archives to new names".to_owned());
+    }
+    validate_local_path(&destination)?;
+    if sources.is_empty() || sources.len() > 100_000 {
+        return Err("Invalid archive selection".to_owned());
+    }
+    for source in &sources {
+        validate_local_path(source)?;
+    }
+    let permit = queue.try_start()?;
+    launch_copy_job(
+        window,
+        jobs.inner(),
+        permit,
+        destination.clone(),
+        progress,
+        move |flag, progress| {
+            let target = windows_archive::compress(
+                &sources,
+                Path::new(&destination),
+                flag,
+                |count, bytes, total_bytes, total_entries| {
+                    if progress
+                        .send(CopyEvent::Copying {
+                            count,
+                            bytes,
+                            total_bytes: Some(total_bytes),
+                            total_entries: Some(total_entries),
+                        })
+                        .is_err()
+                    {
+                        flag.store(true, Ordering::Release);
+                    }
+                },
+            )
+            .map_err(|error| error.to_string())?;
+            Ok(copy_result::CopyResult {
+                completed: vec![target.to_string_lossy().into_owned()],
+                changed_destinations: vec![target],
+                ..Default::default()
+            })
+        },
+    )
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 #[tauri::command]
 fn start_copy(window: WebviewWindow) -> Result<String, String> {
     validate_caller(&window)?;
@@ -555,18 +671,18 @@ async fn delete_supported(window: WebviewWindow) -> Result<bool, String> {
     validate_caller(&window)?;
     #[cfg(target_os = "linux")]
     {
-        tauri::async_runtime::spawn_blocking(workers::delete_worker::supported)
+        tauri::async_runtime::spawn_blocking(delete_worker::supported)
             .await
             .map_err(|error| format!("Could not check delete support: {error}"))
     }
     #[cfg(not(target_os = "linux"))]
     {
-        Ok(false)
+        Ok(cfg!(windows))
     }
 }
 
 /**
- * Starts a delete operation on Linux.
+ * Starts a delete operation.
  *
  * # Arguments
  * * `window` - The webview window making the request.
@@ -580,7 +696,7 @@ async fn delete_supported(window: WebviewWindow) -> Result<bool, String> {
  * * `Ok(id)` with the ID of the delete operation if successfully started.
  * * `Err` with an error message if the operation could not be started.
  */
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tauri::command]
 async fn start_delete(
     window: WebviewWindow,
@@ -602,6 +718,7 @@ async fn start_delete(
             return Err("Duplicate delete entry".to_owned());
         }
     }
+    #[cfg(target_os = "linux")]
     let permit = {
         use common::operation_queue::PathAccess;
         let queue = queue.inner().clone();
@@ -620,6 +737,8 @@ async fn start_delete(
         .await
         .map_err(|error| error.to_string())??
     };
+    #[cfg(windows)]
+    let permit = queue.try_start()?;
     let id = jobs.next_id.fetch_add(1, Ordering::Relaxed);
     let flag = Arc::new(AtomicBool::new(false));
     {
@@ -638,7 +757,7 @@ async fn start_delete(
             if progress.send(DeleteEvent::Scanning { count: 0 }).is_err() {
                 flag.store(true, Ordering::Release);
             }
-            let plan = workers::delete_worker::scan(Path::new(&parent), &names, &flag, |count| {
+            let plan = delete_worker::scan(Path::new(&parent), &names, &flag, |count| {
                 if count % 64 == 0 && progress.send(DeleteEvent::Scanning { count }).is_err() {
                     flag.store(true, Ordering::Release);
                 }
@@ -693,7 +812,7 @@ async fn start_delete(
     Ok(id.to_string())
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", windows)))]
 #[tauri::command]
 fn start_delete(window: WebviewWindow) -> Result<String, String> {
     validate_caller(&window)?;
@@ -1066,6 +1185,7 @@ struct UserPlace {
  * * `window` - The webview window making the request.
  * * `content_type` - The MIME type of the file.
  * * `is_directory` - Whether the entry is a directory.
+ * * `extension` - Optional file extension for Windows Shell associations.
  *
  * # Returns
  * * `Ok(Some(icon))` with the icon if available.
@@ -1077,13 +1197,17 @@ async fn system_file_icon(
     window: WebviewWindow,
     content_type: String,
     is_directory: bool,
+    extension: Option<String>,
 ) -> Result<Option<String>, String> {
     validate_caller(&window)?;
+    #[cfg(not(windows))]
+    let _ = extension;
+    #[cfg(any(target_os = "linux", windows))]
+    if !common::icon_manager::valid_content_type(&content_type) {
+        return Err("Invalid content type".to_owned());
+    }
     #[cfg(target_os = "linux")]
     {
-        if !common::icon_manager::valid_content_type(&content_type) {
-            return Err("Invalid content type".to_owned());
-        }
         let Some(permit) = common::icon_manager::IconPermit::acquire() else {
             return Ok(None);
         };
@@ -1102,7 +1226,18 @@ async fn system_file_icon(
         .await
         .map_err(|error| format!("Icon lookup failed: {error}"))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let Some(permit) = common::icon_manager::IconPermit::acquire() else {
+            return Ok(None);
+        };
+        let task = tauri::async_runtime::spawn_blocking(move || {
+            let _permit = permit;
+            common::windows_icon::load(extension.as_deref().unwrap_or(""), is_directory)
+        });
+        task.await.map_err(|error| format!("Icon lookup failed: {error}"))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = (content_type, is_directory);
         Ok(None)
@@ -2853,6 +2988,7 @@ fn main() {
             start_copy,
             cancel_copy,
             copy_supported,
+            zip_compression_supported,
             parent_directory,
             open_entry,
             open_with,

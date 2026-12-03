@@ -1,11 +1,17 @@
+#[cfg(target_os = "linux")]
 use base64::engine::general_purpose::STANDARD;
+#[cfg(target_os = "linux")]
 use base64::Engine;
+#[cfg(target_os = "linux")]
 use gio::prelude::*;
+#[cfg(target_os = "linux")]
 use gtk::prelude::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(target_os = "linux")]
 use std::sync::mpsc::SyncSender;
 
 const MAX_ACTIVE: usize = 4;
+#[cfg(target_os = "linux")]
 const MAX_ICON_BYTES: usize = 1024 * 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
@@ -77,6 +83,7 @@ pub fn valid_content_type(value: &str) -> bool {
  * * `sender` - A synchronous channel sender to send the resulting icon data URL.
  * * `permit` - An acquired `IconPermit` to ensure the request is allowed.
  */
+#[cfg(target_os = "linux")]
 pub fn request_icon(
     content_type: String,
     is_directory: bool,

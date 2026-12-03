@@ -2,8 +2,10 @@ pub mod devices;
 #[cfg(target_os = "linux")]
 pub mod directory_watch;
 pub mod file_metadata;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 pub mod icon_manager;
+#[cfg(windows)]
+pub mod windows_icon;
 pub mod libfs;
 pub mod operation_queue;
 

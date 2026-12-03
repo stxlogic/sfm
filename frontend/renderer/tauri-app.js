@@ -403,6 +403,7 @@ const MAX_WAITING_TRANSFERS = 32;
 let operationReleases = 0;
 const pendingCopyConflicts = [];
 let copySupported = false;
+let zipCompressionSupported = false;
 let conflictSession = null;
 const nativeIconCache = new Map();
 const nativeIconQueue = [];
@@ -417,15 +418,16 @@ const nativeIconObserver = typeof IntersectionObserver === 'function' ? new Inte
     }
 }, { root: main, rootMargin: '100px' }) : null;
 
-function nativeIconFor(wrap, contentType, isDirectory) {
-    const key = isDirectory ? 'inode/directory' : contentType;
+function nativeIconFor(wrap, args) {
+    const key = args.isDirectory ? 'inode/directory'
+        : args.extension === undefined ? args.contentType : `extension:${args.extension}`;
     const cached = nativeIconCache.get(key);
     if (cached) {
         if (!cached.settled) cached.targets.add(wrap);
         return cached.promise;
     }
     if (nativeIconCache.size >= 128 || nativeIconQueue.length >= 128) return Promise.resolve(null);
-    const request = { contentType: key, isDirectory, targets: new Set([wrap]), settled: false };
+    const request = { key, args, targets: new Set([wrap]), settled: false };
     request.promise = new Promise(resolve => {
         request.resolve = resolve;
         nativeIconQueue.push(request);
@@ -439,20 +441,20 @@ function drainNativeIcons() {
     while (nativeIconActive < 4 && nativeIconQueue.length) {
         const request = nativeIconQueue.shift();
         if (![...request.targets].some(target => target.isConnected)) {
-            nativeIconCache.delete(request.contentType);
+            nativeIconCache.delete(request.key);
             request.targets.clear();
             request.resolve(null);
             continue;
         }
         nativeIconActive++;
-        invoke('system_file_icon', { contentType: request.contentType, isDirectory: request.isDirectory })
+        invoke('system_file_icon', request.args)
             .then(value => {
                 const valid = typeof value === 'string' && value.length <= 1_500_000
                     && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value);
-                if (!valid) nativeIconCache.delete(request.contentType);
+                if (!valid) nativeIconCache.delete(request.key);
                 request.resolve(valid ? value : null);
             }, () => {
-                nativeIconCache.delete(request.contentType);
+                nativeIconCache.delete(request.key);
                 request.resolve(null);
             })
             .finally(() => {
@@ -465,7 +467,7 @@ function drainNativeIcons() {
 }
 
 function loadNativeIcon(wrap, request) {
-    nativeIconFor(wrap, request.contentType, request.isDirectory).then(source => {
+    nativeIconFor(wrap, request).then(source => {
         if (!source || !wrap.isConnected) return;
         const fallback = wrap.querySelector('.tauri-entry-icon');
         if (!fallback || fallback.classList.contains('tauri-image-preview')) return;
@@ -860,7 +862,9 @@ function updateActionButtons() {
     for (const [mode, { button }] of Object.entries(archiveActions)) {
         const hasDestination = folderLocation || (isAggregateLocation(tab?.path)
             && selectedEntries?.every(entry => entryParent(entry)));
-        button.disabled = !hasDestination || Boolean(tab?.search) || copyButton.disabled || waitingTransfers.size >= MAX_WAITING_TRANSFERS
+        const supported = copySupported || (mode === 'compress' && zipCompressionSupported);
+        button.disabled = !hasDestination || Boolean(tab?.search) || !supported || !selectedEntries?.length
+            || waitingTransfers.size >= MAX_WAITING_TRANSFERS
             || (mode === 'extract' && !selectedEntries.every(isArchiveEntry));
     }
     const canOpenTerminal = Boolean(folderLocation && tab && canActivateEntry(tab));
@@ -873,8 +877,9 @@ function updateActionButtons() {
     findMenu.setAttribute('aria-disabled', String(!canSearch));
     terminalMenu.classList.toggle('disabled', !canOpenTerminal);
     terminalMenu.setAttribute('aria-disabled', String(!canOpenTerminal));
-    for (const { menu, mode } of archiveMenuActions) {
-        const { disabled } = archiveActions[mode].button;
+    for (const { menu, mode, format } of archiveMenuActions) {
+        const disabled = archiveActions[mode].button.disabled
+            || (mode === 'compress' && format !== zipFormat && !copySupported);
         menu.classList.toggle('disabled', disabled);
         menu.setAttribute('aria-disabled', String(disabled));
     }
@@ -916,6 +921,7 @@ async function archiveSelected(mode, archiveFormat = zipFormat) {
     const entries = tab && selectedSafeEntries(tab);
     if (archiveActions[mode].button.disabled || !entries?.length) return;
     if (mode === 'compress') {
+        if (archiveFormat !== zipFormat && !copySupported) return;
         let destination = tab.path;
         if (isAggregateLocation(tab.path)) {
             const { path, requestId } = tab;
@@ -1476,7 +1482,12 @@ function renderDevices() {
             label: mounting ? `${name} (mounting…)` : name, path,
             icon: icons[device.kind] || icons.disk,
             hint: device.mounted ? 'No filesystem path is available' : device.mountId ? 'Mount device' : 'Not mounted',
-            mount: !device.mounted && device.mountId && !deviceMount && !deviceUnmount ? () => void mountSidebarDevice(device) : null
+            activate: event => {
+                if (event.ctrlKey || event.metaKey) createTab(path);
+                else navigate(path);
+            },
+            mount: !device.mounted && device.mountId && !deviceMount && !deviceUnmount
+                ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null
         });
         attachDeviceSpace(place, path, `tauri-device-space-${section.children.length}`);
         if (canUnmount) {
@@ -1514,7 +1525,7 @@ async function mountDeviceWithRetry(device, stillCurrent) {
     }
 }
 
-async function mountSidebarDevice(device) {
+async function mountSidebarDevice(device, inNewTab) {
     const tab = activeTab();
     if (deviceMount || deviceUnmount || tab?.status !== 'ready') return;
     const { path, requestId } = tab;
@@ -1526,7 +1537,10 @@ async function mountSidebarDevice(device) {
         const mountedPath = await mountDeviceWithRetry(device, ownsView);
         if (mountedPath === null) return;
         if (!validSessionPath(mountedPath)) throw new Error('The device has no filesystem path.');
-        if (ownsView()) navigate(mountedPath);
+        if (ownsView()) {
+            if (inNewTab) createTab(mountedPath);
+            else navigate(mountedPath);
+        }
     } catch (error) {
         if (ownsView()) {
             showMessage(`Could not mount ${device.name}: ${error?.message || String(error)}`);
@@ -2139,7 +2153,7 @@ function renderFileMenu() {
         Sort: () => Array.from(sortSelect.options, option => [
             option.textContent, () => setSortMode(...option.value.split(':')), option.selected
         ]),
-        Compress: () => archiveFormats.map(format => [
+        Compress: () => archiveFormats.filter(format => copySupported || format === zipFormat).map(format => [
             format.suffix.slice(1), () => archiveSelected('compress', format)
         ]),
         'Group By': () => Array.from(groupSelect.options, option => [
@@ -2599,8 +2613,16 @@ function makeFileIcon(entry) {
         if (previewObserver) previewObserver.observe(wrap);
         else queueMicrotask(() => loadImagePreview(wrap, entry));
     }
-    if (entry.isDirectory || (type && !type.startsWith('image/'))) {
-        const request = { contentType: entry.isDirectory ? 'inode/directory' : type, isDirectory: !!entry.isDirectory };
+    const windowsPath = /^[A-Za-z]:[\\/]|^\\\\/.test(entry.path);
+    if (windowsPath || entry.isDirectory || (type && !type.startsWith('image/'))) {
+        const request = {
+            contentType: entry.isDirectory ? 'inode/directory' : type || 'application/octet-stream',
+            isDirectory: !!entry.isDirectory
+        };
+        if (windowsPath && !entry.isDirectory) {
+            const extension = (entry.name ?? '').match(/\.([\p{L}\p{N}_+-]+)$/u)?.[1]?.toLowerCase() ?? '';
+            request.extension = new TextEncoder().encode(extension).length <= 64 ? extension : '';
+        }
         nativeIconTargets.set(wrap, request);
         if (nativeIconObserver) nativeIconObserver.observe(wrap);
         else queueMicrotask(() => loadNativeIcon(wrap, request));
@@ -4277,6 +4299,10 @@ async function start() {
         }).catch(error => {
             deleteButton.title = `Delete unavailable: ${error?.message || String(error)}`;
         });
+        invoke('zip_compression_supported').then(supported => {
+            zipCompressionSupported = supported === true;
+            updateActionButtons();
+        }).catch(() => {});
         invoke('copy_supported').then(supported => {
             copySupported = supported === true;
             updateActionButtons();

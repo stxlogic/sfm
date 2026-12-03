@@ -6,7 +6,7 @@ const commands = new Set([
     'system_file_icon', 'parent_directory', 'open_entry', 'open_with', 'open_with_other', 'open_terminal', 'disk_usage_analyzer', 'start_search', 'next_search', 'cancel_search',
     'filesystem_root', 'entry_properties', 'folder_contents', 'set_entry_executable', 'folder_size', 'cancel_folder_size', 'minimize_window', 'toggle_maximize', 'toggle_fullscreen', 'close_window',
     'create_folder', 'list_document_templates', 'create_document', 'rename_entry', 'delete_supported', 'start_delete', 'cancel_delete',
-    'start_copy', 'cancel_copy', 'copy_supported', 'drag_files_out'
+    'start_copy', 'cancel_copy', 'copy_supported', 'zip_compression_supported', 'drag_files_out'
 ]);
 
 window.sfmBridge = Object.freeze({

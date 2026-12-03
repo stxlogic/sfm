@@ -58,6 +58,7 @@
     "allow-cancel-delete",
     "allow-start-copy",
     "allow-cancel-copy",
-    "allow-copy-supported"
+    "allow-copy-supported",
+    "allow-zip-compression-supported"
   ]
 }
