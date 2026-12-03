@@ -960,19 +960,82 @@ async fn entry_properties(
 }
 
 #[tauri::command]
-async fn folder_size(window: WebviewWindow, path: String) -> Result<u64, String> {
+async fn folder_contents(
+    window: WebviewWindow,
+    path: String,
+) -> Result<common::libfs::FolderContents, String> {
     validate_caller(&window)?;
     validate_local_path(&path)?;
-    static SCAN: Mutex<()> = Mutex::new(());
     tauri::async_runtime::spawn_blocking(move || {
-        let _scan = SCAN
-            .try_lock()
-            .map_err(|_| "Another folder size calculation is in progress".to_owned())?;
-        common::libfs::folder_size(Path::new(&path))
-            .map_err(|error| format!("Could not calculate folder size: {error}"))
+        common::libfs::folder_contents(Path::new(&path)).map_err(|error| error.to_string())
     })
     .await
-    .map_err(|error| format!("Folder size task failed: {error}"))?
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+async fn set_entry_executable(
+    window: WebviewWindow,
+    path: String,
+    executable: bool,
+) -> Result<common::libfs::FileEntry, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    #[cfg(unix)]
+    return tauri::async_runtime::spawn_blocking(move || {
+        common::libfs::set_entry_executable(Path::new(&path), executable)
+            .map_err(|error| error.to_string())
+    })
+    .await
+    .map_err(|error| error.to_string())?;
+
+    #[cfg(not(unix))]
+    Err("Changing executable permissions is unavailable on this platform.".into())
+}
+
+struct FolderSizeScan {
+    active: Option<(u64, Arc<AtomicBool>)>,
+    last_cancelled: Option<u64>,
+}
+
+static FOLDER_SIZE_SCAN: Mutex<FolderSizeScan> = Mutex::new(FolderSizeScan {
+    active: None,
+    last_cancelled: None,
+});
+
+#[tauri::command]
+fn cancel_folder_size(window: WebviewWindow, id: u64) -> Result<(), String> {
+    validate_caller(&window)?;
+    let mut scan = FOLDER_SIZE_SCAN.lock().unwrap();
+    scan.last_cancelled = Some(id);
+    if let Some((active, flag)) = &scan.active {
+        if *active == id {
+            flag.store(true, Ordering::Release);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn folder_size(window: WebviewWindow, path: String, id: u64) -> Result<u64, String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    let cancelled = {
+        let mut scan = FOLDER_SIZE_SCAN.lock().unwrap();
+        if scan.active.is_some() {
+            return Err("Another folder size calculation is in progress".into());
+        }
+        let cancelled = Arc::new(AtomicBool::new(scan.last_cancelled == Some(id)));
+        scan.active = Some((id, cancelled.clone()));
+        cancelled
+    };
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        common::libfs::folder_size(Path::new(&path), &cancelled)
+            .map_err(|error| format!("Could not calculate folder size: {error}"))
+    })
+    .await;
+    FOLDER_SIZE_SCAN.lock().unwrap().active = None;
+    result.map_err(|error| format!("Folder size task failed: {error}"))?
 }
 
 #[tauri::command]
@@ -1305,6 +1368,15 @@ async fn list_directory(
     path: String,
 ) -> Result<common::libfs::DirectoryListing, String> {
     validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    if !Path::new(&path).is_absolute() {
+        let uri = parse_network_location(&path)?;
+        return tauri::async_runtime::spawn_blocking(move || {
+            common::libfs::list_provider_directory(&gio::File::for_uri(uri.as_str()))
+        })
+        .await
+        .map_err(|error| format!("Directory listing task failed: {error}"))?;
+    }
     validate_local_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || common::libfs::list_directory(&path))
         .await
@@ -1382,7 +1454,9 @@ async fn connect_network(window: WebviewWindow, address: String) -> Result<Optio
                         } else {
                             Err(error)
                         }
-                    }).map(|()| target.path().and_then(|path| path.into_os_string().into_string().ok()))
+                    }).map(|()| Some(target.path()
+                        .and_then(|path| path.into_os_string().into_string().ok())
+                        .unwrap_or_else(|| target.uri().to_string())))
                         .map_err(|error| if cancellable.is_cancelled() {
                             "Connection timed out.".to_owned()
                         } else {
@@ -1413,15 +1487,17 @@ async fn resolve_mounted_location(
             let _permit = RESOLVER
                 .try_lock()
                 .map_err(|_| "Another network location is being resolved.".to_owned())?;
-            let path = gio::File::for_uri(uri.as_str())
+            let file = gio::File::for_uri(uri.as_str());
+            let path = file
                 .path()
-                .and_then(|path| path.into_os_string().into_string().ok())
-                .ok_or_else(|| {
-                    "Mount this share in the desktop file manager before opening it here."
-                        .to_owned()
-                })?;
-            validate_local_path(&path)?;
-            Ok(path)
+                .and_then(|path| path.into_os_string().into_string().ok());
+            match path {
+                Some(path) => {
+                    validate_local_path(&path)?;
+                    Ok(path)
+                }
+                None => Ok(uri.to_string()),
+            }
         })
         .await
         .map_err(|error| error.to_string())?
@@ -1809,6 +1885,15 @@ fn cancel_search(
 #[tauri::command]
 fn parent_directory(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
     validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    if !Path::new(&path).is_absolute() {
+        use gio::prelude::FileExt;
+        let uri = parse_network_location(&path)?;
+        return Ok(gio::File::for_uri(uri.as_str())
+            .parent()
+            .map(|parent| parent.uri().to_string())
+            .filter(|parent| parse_network_location(parent).is_ok()));
+    }
     validate_local_path(&path)?;
     Ok(Path::new(&path)
         .parent()
@@ -1917,6 +2002,93 @@ fn app_info(window: WebviewWindow) -> Result<AppInfo, String> {
         version: package.version.to_string(),
         description: env!("CARGO_PKG_DESCRIPTION"),
     })
+}
+
+#[cfg(target_os = "linux")]
+struct ExternalDrag {
+    uris: Vec<String>,
+    finish: tauri::async_runtime::Sender<Result<(), String>>,
+}
+
+#[cfg(target_os = "linux")]
+thread_local! {
+    static EXTERNAL_DRAG: std::cell::RefCell<Option<ExternalDrag>> = const { std::cell::RefCell::new(None) };
+}
+
+#[tauri::command]
+async fn drag_files_out(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+    validate_caller(&window)?;
+    if paths.is_empty() || paths.len() > 256 {
+        return Err("Select between 1 and 256 local items to drag out.".into());
+    }
+    for path in &paths {
+        validate_local_path(path)?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gio::prelude::*;
+        use gtk::{gdk, prelude::*};
+        let uris = paths
+            .iter()
+            .map(|path| gio::File::for_path(path).uri().to_string())
+            .collect();
+        let (finish, mut response) = tauri::async_runtime::channel(1);
+        let source_window = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let start = || {
+                    if EXTERNAL_DRAG.with(|drag| drag.borrow().is_some()) {
+                        return Err("An external drag is already in progress.".to_owned());
+                    }
+                    let source = source_window.gtk_window().map_err(|e| e.to_string())?;
+                    let surface = source.window().ok_or("The drag window is unavailable.")?;
+                    let pointer = surface
+                        .display()
+                        .default_seat()
+                        .and_then(|seat| seat.pointer())
+                        .ok_or("The pointer is unavailable.")?;
+                    let (_, x, y, buttons) = surface.device_position(&pointer);
+                    if !buttons.contains(gdk::ModifierType::BUTTON1_MASK) {
+                        return Err("The drag button was released.".into());
+                    }
+                    let mut event = gdk::Event::new(gdk::EventType::ButtonPress);
+                    event.set_device(Some(&pointer));
+                    let targets = gtk::TargetList::new(&[gtk::TargetEntry::new(
+                        "text/uri-list",
+                        gtk::TargetFlags::OTHER_APP,
+                        0,
+                    )]);
+                    let context = source
+                        .drag_begin_with_coordinates(
+                            &targets,
+                            gdk::DragAction::COPY,
+                            1,
+                            Some(&event),
+                            x,
+                            y,
+                        )
+                        .ok_or("GTK could not start the file drag.")?;
+                    context.drag_set_icon_default();
+                    EXTERNAL_DRAG.with(|drag| {
+                        *drag.borrow_mut() = Some(ExternalDrag {
+                            uris,
+                            finish: finish.clone(),
+                        })
+                    });
+                    Ok(())
+                };
+                if let Err(error) = start() {
+                    let _ = finish.try_send(Err(error));
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        response
+            .recv()
+            .await
+            .unwrap_or_else(|| Err("The file drag was interrupted.".into()))
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Dragging to other apps is currently available on Linux.".into())
 }
 
 #[tauri::command]
@@ -2040,6 +2212,59 @@ async fn list_dashboard(
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+fn electron_import_available(window: WebviewWindow) -> Result<bool, String> {
+    validate_caller(&window)?;
+    Ok(electron_import().is_some())
+}
+
+fn electron_import() -> Option<(common::config::Values, Option<WindowSize>)> {
+    let root = dirs::config_dir()?;
+    ["electron-file-manager", "Electron File Manager"]
+        .into_iter()
+        .find_map(|name| {
+            let (values, dimensions) = common::config::read_electron(&root.join(name));
+            let size =
+                dimensions.and_then(|(width, height)| WindowSize::from_dimensions(width, height));
+            (!values.is_empty() || size.is_some()).then_some((values, size))
+        })
+}
+
+#[tauri::command]
+fn resolve_electron_import(
+    window: WebviewWindow,
+    config: State<'_, common::config::Config>,
+    accept: bool,
+) -> Result<common::config::Values, String> {
+    validate_caller(&window)?;
+    let directory = window
+        .path()
+        .app_config_dir()
+        .map_err(|error| error.to_string())?;
+    let (values, size) = if accept {
+        electron_import().ok_or("Electron settings are no longer available.")?
+    } else {
+        (common::config::Values::new(), None)
+    };
+    let path = directory.join("settings.json");
+    let current = config
+        .load(&path, common::config::Values::new())
+        .map_err(|error| error.to_string())?;
+    if current.contains_key("sfm.import.electron") {
+        return Ok(current);
+    }
+    if let Some(size) = size {
+        size.save(&directory.join("window-size.json"))
+            .map_err(|error| error.to_string())?;
+        window
+            .set_size(tauri::LogicalSize::new(size.width, size.height))
+            .map_err(|error| error.to_string())?;
+    }
+    config
+        .merge(&path, values)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -2235,6 +2460,21 @@ fn main() {
 
                 // GTK theme decorations sit outside the webview's rounded clip.
                 let native_window = main_window.gtk_window()?;
+                native_window.connect_drag_data_get(|_, _, data, _, _| {
+                    EXTERNAL_DRAG.with(|drag| {
+                        if let Some(drag) = drag.borrow().as_ref() {
+                            let uris: Vec<_> = drag.uris.iter().map(String::as_str).collect();
+                            data.set_uris(&uris);
+                        }
+                    });
+                });
+                native_window.connect_drag_end(|_, _| {
+                    EXTERNAL_DRAG.with(|drag| {
+                        if let Some(drag) = drag.borrow_mut().take() {
+                            let _ = drag.finish.try_send(Ok(()));
+                        }
+                    });
+                });
                 let state = Arc::clone(app.state::<Arc<Mutex<Option<WindowSize>>>>().inner());
                 // Tauri can report the previous GTK allocation. Wait for the
                 // native window state to settle before saving a normal size.
@@ -2300,7 +2540,10 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             open_project_homepage,
+            drag_files_out,
             load_config,
+            electron_import_available,
+            resolve_electron_import,
             save_config,
             image_preview,
             home_directory,
@@ -2319,7 +2562,10 @@ fn main() {
             resolve_mounted_location,
             connect_network,
             entry_properties,
+            folder_contents,
+            set_entry_executable,
             folder_size,
+            cancel_folder_size,
             system_file_icon,
             create_folder,
             list_document_templates,

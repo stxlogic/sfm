@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -448,6 +448,26 @@ pub(super) fn create_workspace(destination: &Path) -> io::Result<PathBuf> {
     ))
 }
 
+struct DirectoryMode {
+    path: PathBuf,
+    metadata: fs::Metadata,
+    mode: u32,
+}
+
+impl DirectoryMode {
+    fn open(&self, flags: i32) -> io::Result<File> {
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags | libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(&self.path)?;
+        let metadata = directory.metadata()?;
+        if (metadata.dev(), metadata.ino()) != (self.metadata.dev(), self.metadata.ino()) {
+            return Err(io::Error::other("Staged directory changed; files retained"));
+        }
+        Ok(directory)
+    }
+}
+
 /**
  * Copies a file or directory entry from the source to the destination.
  *
@@ -467,6 +487,7 @@ fn copy_entry(
     source: &Path,
     destination: &Path,
     depth: usize,
+    directory_modes: &mut Option<Vec<DirectoryMode>>,
     count: &mut usize,
     flag: &AtomicBool,
     progress: &mut impl FnMut(TransferProgress),
@@ -493,6 +514,14 @@ fn copy_entry(
     } else if metadata.is_dir() {
         fs::create_dir(destination)?;
         *created = true;
+        let directory = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(destination)?;
+        let input = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+            .open(source)?;
         for entry in fs::read_dir(source)? {
             cancelled(flag)?;
             let entry = entry?;
@@ -500,19 +529,30 @@ fn copy_entry(
                 &entry.path(),
                 &destination.join(entry.file_name()),
                 depth + 1,
+                directory_modes,
                 count,
                 flag,
                 progress,
                 &mut false,
             )?;
         }
-        File::open(destination)?.sync_all()?;
+        if let Some(modes) = directory_modes {
+            copy_user_xattrs(&input, &directory);
+            directory.set_times(FileTimes::new().set_modified(metadata.modified()?))?;
+            modes.push(DirectoryMode {
+                path: destination.to_owned(),
+                metadata: directory.metadata()?,
+                mode: metadata.mode(),
+            });
+        }
+        directory.sync_all()?;
     } else if metadata.is_file() {
         let mut input = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(source)?;
-        if !input.metadata()?.is_file() {
+        let input_metadata = input.metadata()?;
+        if !input_metadata.is_file() {
             return Err(io::Error::other("Source changed during copy"));
         }
         let mut output = OpenOptions::new()
@@ -531,6 +571,10 @@ fn copy_entry(
             output.write_all(&buffer[..length])?;
             progress(TransferProgress::Written(length as u64));
         }
+        if directory_modes.is_some() {
+            copy_user_xattrs(&input, &output);
+            output.set_times(FileTimes::new().set_modified(input_metadata.modified()?))?;
+        }
         if let Err(error) = output.set_permissions(input.metadata()?.permissions()) {
             if error.kind() != io::ErrorKind::Unsupported || !is_mtp_path(destination) {
                 return Err(error);
@@ -546,11 +590,44 @@ fn copy_entry(
     Ok(())
 }
 
+fn copy_user_xattrs(source: &File, destination: &File) {
+    use rustix::fs::{
+        fgetxattr, fgetxattr_query, flistxattr, flistxattr_query, fsetxattr, XattrFlags,
+    };
+    use std::os::unix::ffi::OsStrExt;
+
+    // GIO treats metadata that cannot be copied as best effort.
+    let Ok(size @ 1..=65536) = flistxattr_query(source) else {
+        return;
+    };
+    let mut names = vec![0; size];
+    let Ok(length) = flistxattr(source, names.as_mut_slice()) else {
+        return;
+    };
+    for name in names[..length]
+        .split(|byte| *byte == 0)
+        .filter(|name| name.starts_with(b"user."))
+    {
+        let name = std::ffi::OsStr::from_bytes(name);
+        if let Ok(size @ 0..=65536) = fgetxattr_query(source, name) {
+            let mut value = vec![0; size.max(1)];
+            if let Ok(length) = fgetxattr(source, name, value.as_mut_slice()) {
+                let _ = fsetxattr(destination, name, &value[..length], XattrFlags::empty());
+            }
+        }
+    }
+}
+
 fn is_mtp_path(path: &Path) -> bool {
     path.strip_prefix(gio::glib::user_runtime_dir().join("gvfs"))
         .ok()
         .and_then(|path| path.components().next())
-        .is_some_and(|mount| mount.as_os_str().as_encoded_bytes().starts_with(b"mtp:host="))
+        .is_some_and(|mount| {
+            mount
+                .as_os_str()
+                .as_encoded_bytes()
+                .starts_with(b"mtp:host=")
+        })
 }
 
 fn copy_to_mtp(
@@ -571,9 +648,20 @@ fn copy_to_mtp(
     // review until the provider supports reliable staging and publication.
     let mut created = false;
     let copied = (|| {
-        copy_entry(source, destination, 0, &mut 0, flag, progress, &mut created)?;
+        copy_entry(
+            source,
+            destination,
+            0,
+            &mut None,
+            &mut 0,
+            flag,
+            progress,
+            &mut created,
+        )?;
         if !verify_entry(source, destination, flag)? {
-            return Err(io::Error::other("Source changed or copy verification failed"));
+            return Err(io::Error::other(
+                "Source changed or copy verification failed",
+            ));
         }
         cancelled(flag)
     })();
@@ -687,7 +775,7 @@ fn verify_entry(source: &Path, staged: &Path, flag: &AtomicBool) -> io::Result<b
 }
 
 /**
- * Generates a snapshot of the source directory, capturing the paths and versions of its entries.
+ * Captures the paths and versions of entries in a transfer tree.
  *
  * # Arguments
  * * `path` - The path to the source directory.
@@ -697,7 +785,7 @@ fn verify_entry(source: &Path, staged: &Path, flag: &AtomicBool) -> io::Result<b
  * * `Ok(Vec<(PathBuf, String)>)` containing the paths and versions of the entries.
  * * `Err` if there was an error during snapshot generation.
  */
-fn source_snapshot(path: &Path, flag: &AtomicBool) -> io::Result<Vec<(PathBuf, String)>> {
+fn tree_snapshot(path: &Path, flag: &AtomicBool) -> io::Result<Vec<(PathBuf, String)>> {
     fn visit(
         path: &Path,
         depth: usize,
@@ -748,6 +836,7 @@ fn copy_one(
     locked_directory: &File,
     planned: Option<&Path>,
     overwrite: Option<&CopyConflict>,
+    estimated_bytes: Option<u64>,
     move_sources: bool,
     recovery: &mut Vec<String>,
     review_sources: &mut Vec<String>,
@@ -777,7 +866,8 @@ fn copy_one(
     }
     let mtp = is_mtp_path(&destination_directory);
     if mtp
-        && destination_directory.parent() == Some(gio::glib::user_runtime_dir().join("gvfs").as_path())
+        && destination_directory.parent()
+            == Some(gio::glib::user_runtime_dir().join("gvfs").as_path())
     {
         return Err(io::Error::other(
             "Open Internal storage or an SD card on the phone before pasting.",
@@ -799,7 +889,7 @@ fn copy_one(
         None => unique_copy_destination(&source, &destination_directory)?,
     };
     let snapshot = if move_sources {
-        Some(source_snapshot(&source, flag)?)
+        Some(tree_snapshot(&source, flag)?)
     } else {
         None
     };
@@ -845,24 +935,71 @@ fn copy_one(
             destination.to_string_lossy().into_owned(),
         ));
     }
+    if let Some(bytes) = estimated_bytes {
+        crate::common::devices::check_write_space(locked_directory, bytes)?;
+    }
     if mtp {
-        copy_to_mtp(&source, &destination, &source_metadata, flag, progress, changed)?;
+        copy_to_mtp(
+            &source,
+            &destination,
+            &source_metadata,
+            flag,
+            progress,
+            changed,
+        )?;
         return Ok(destination);
     }
-    let workspace = create_workspace(&destination_directory)?;
+    let parent = anchored_directory(locked_directory);
+    let target = parent.join(destination.file_name().unwrap());
+    let workspace_path = create_workspace(&parent)?;
+    let workspace_name = workspace_path.file_name().unwrap();
+    let workspace_directory = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(&workspace_path)?;
+    let workspace = anchored_directory(&workspace_directory);
+    let parent_identity = identity(&parent)?;
     let workspace_identity = identity(&workspace)?;
+    let check_directories = || {
+        if identity(&destination_directory)? != parent_identity
+            || identity(&workspace_path)? != workspace_identity
+        {
+            return Err(io::Error::other(
+                "Copy destination or workspace changed; files retained",
+            ));
+        }
+        Ok(())
+    };
     let staged = workspace.join("replacement");
+    // GVFS providers differ in their support for local metadata.
+    let mut directory_modes = (!destination_directory
+        .starts_with(gio::glib::user_runtime_dir().join("gvfs")))
+    .then(Vec::new);
+    let mut applied_modes = 0;
+    let mut published = false;
     let result = (|| {
+        check_directories()?;
         let mut count = 0;
-        copy_entry(source.as_path(), &staged, 0, &mut count, flag, progress, &mut false)?;
+        copy_entry(
+            source.as_path(),
+            &staged,
+            0,
+            &mut directory_modes,
+            &mut count,
+            flag,
+            progress,
+            &mut false,
+        )?;
         if !verify_entry(&source, &staged, flag)? {
             return Err(io::Error::other(
                 "Source changed or copy verification failed",
             ));
         }
         cancelled(flag)?;
+        check_directories()?;
+        let replacement_identity = identity(&staged)?;
         if let Some(choice) = overwrite {
-            if version(&destination)? != choice.expected {
+            if version(&target)? != choice.expected {
                 return Err(io::Error::other(
                     "Destination changed during copy; previous destination retained",
                 ));
@@ -873,22 +1010,23 @@ fn copy_one(
                     .and_then(|name| name.to_str())
                     .ok_or_else(|| io::Error::other("Unsupported destination name"))?
                     .to_owned(),
-                parent: identity(&destination_directory)?,
+                parent: parent_identity.clone(),
                 workspace: Some(workspace_identity.clone()),
-                original: identity(&destination)?,
-                replacement: identity(&staged)?,
+                original: identity(&target)?,
+                replacement: replacement_identity.clone(),
                 committed: false,
             };
             write_record(&workspace, &record)?;
-            File::open(&destination_directory)?.sync_all()?;
+            locked_directory.sync_all()?;
             #[cfg(test)]
             crash_checkpoint("prepared_journal");
             cancelled(flag)?;
-            crate::common::libfs::rename_noreplace(&destination, &workspace.join("original"))?;
+            check_directories()?;
+            crate::common::libfs::rename_noreplace(&target, &workspace.join("original"))?;
             #[cfg(test)]
             crash_checkpoint("original_moved");
-            File::open(&workspace)?.sync_all()?;
-            File::open(&destination_directory)?.sync_all()?;
+            workspace_directory.sync_all()?;
+            locked_directory.sync_all()?;
             if identity(&workspace.join("original"))? != record.original {
                 return Err(io::Error::other(
                     "Destination changed during replacement; recovery files retained",
@@ -896,7 +1034,21 @@ fn copy_one(
             }
             cancelled(flag)?;
         }
-        crate::common::libfs::rename_noreplace(&staged, &destination).map_err(|error| {
+        check_directories()?;
+        // Apply modes after verification, children first, so a restrictive parent
+        // cannot prevent access to children while staging.
+        if let Some(modes) = &directory_modes {
+            for entry in modes {
+                cancelled(flag)?;
+                let directory = entry.open(0)?;
+                directory.set_permissions(fs::Permissions::from_mode(entry.mode & 0o7777))?;
+                applied_modes += 1;
+                directory.sync_all()?;
+            }
+        }
+        cancelled(flag)?;
+        check_directories()?;
+        crate::common::libfs::rename_noreplace(&staged, &target).map_err(|error| {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -906,14 +1058,19 @@ fn copy_one(
                 error
             }
         })?;
+        published = true;
         changed.push(destination.clone());
         #[cfg(test)]
         crash_checkpoint("destination_committed");
-        File::open(&destination_directory)?.sync_all()?;
+        locked_directory.sync_all()?;
         if let Some(cleanup) = cleanup {
             cancelled(flag)?;
-            if snapshot.as_ref() != Some(&source_snapshot(&source, flag)?)
-                || !verify_entry(&source, &destination, flag)?
+            check_directories()?;
+            let destination_versions: std::collections::HashMap<_, _> =
+                tree_snapshot(&target, flag)?.into_iter().collect();
+            if identity(&target)? != replacement_identity
+                || snapshot.as_ref() != Some(&tree_snapshot(&source, flag)?)
+                || !verify_entry(&source, &target, flag)?
             {
                 return Err(io::Error::other(
                     "Destination committed; source changed, so source retained",
@@ -928,14 +1085,19 @@ fn copy_one(
                     crash_checkpoint("cleanup_entry_removed");
                 },
                 &|path| {
+                    check_directories()?;
                     let relative = path.strip_prefix(&source).map_err(io::Error::other)?;
-                    let target = if relative.as_os_str().is_empty() {
-                        destination.clone()
+                    let item_target = if relative.as_os_str().is_empty() {
+                        target.clone()
                     } else {
-                        destination.join(relative)
+                        target.join(relative)
                     };
-                    if versions.get(path) != Some(&version(path)?)
-                        || !verify_entry(path, &target, flag)?
+                    let expected_target = destination_versions.get(&item_target);
+                    if identity(&target)? != replacement_identity
+                        || versions.get(path) != Some(&version(path)?)
+                        || expected_target != Some(&version(&item_target)?)
+                        || !verify_entry(path, &item_target, flag)?
+                        || expected_target != Some(&version(&item_target)?)
                     {
                         return Err(io::Error::other(
                             "Source or destination changed during move cleanup; source retained",
@@ -963,17 +1125,9 @@ fn copy_one(
         }
         Ok(destination)
     })();
-    let workspace_name = workspace.file_name().unwrap();
-    let anchored_workspace = anchored_directory(locked_directory).join(workspace_name);
     let cleanup = (|| {
-        if identity(&anchored_workspace)? != workspace_identity
-            || identity(&destination_directory)? != identity(&anchored_directory(locked_directory))?
-        {
-            return Err(io::Error::other(
-                "Copy recovery directory changed; files retained",
-            ));
-        }
-        if exists(&anchored_workspace.join("journal.json"))? {
+        check_directories()?;
+        if exists(&workspace.join("journal.json"))? {
             if let Some(message) = recover_workspace(
                 &destination_directory,
                 locked_directory,
@@ -984,14 +1138,23 @@ fn copy_one(
                 recovery.push(message);
             }
         } else {
-            fs::remove_dir_all(&anchored_workspace)?;
+            if let Some(modes) = directory_modes.as_ref().filter(|_| !published) {
+                // Restore access to private staging, parents first, after a
+                // failed publish. O_PATH works even when a mode denies reading.
+                for entry in modes[..applied_modes].iter().rev() {
+                    let directory = entry.open(libc::O_PATH)?;
+                    let path = format!("/proc/self/fd/{}", directory.as_raw_fd());
+                    fs::set_permissions(path, entry.metadata.permissions())?;
+                }
+            }
+            fs::remove_dir_all(&workspace_path)?;
         }
         Ok::<_, io::Error>(())
     })();
     if let Err(error) = cleanup {
         recovery.push(format!(
             "Recovery needs review at {}: {error}",
-            workspace.display()
+            destination_directory.join(workspace_name).display()
         ));
     }
     result
@@ -1049,7 +1212,7 @@ pub enum TransferProgress {
     Entry(usize),
 }
 
-fn estimate_transfer(sources: &[String], flag: &AtomicBool) -> io::Result<(u64, usize)> {
+fn estimate_transfer(sources: &[String], flag: &AtomicBool) -> (Vec<Option<u64>>, usize) {
     fn visit(
         path: &Path,
         depth: usize,
@@ -1073,11 +1236,17 @@ fn estimate_transfer(sources: &[String], flag: &AtomicBool) -> io::Result<(u64, 
         Ok(())
     }
 
-    let (mut bytes, mut entries) = (0, 0);
+    let mut sizes = Vec::with_capacity(sources.len());
+    let mut entries = 0;
     for source in sources {
-        visit(Path::new(source), 0, flag, &mut bytes, &mut entries)?;
+        let mut bytes = 0;
+        sizes.push(
+            visit(Path::new(source), 0, flag, &mut bytes, &mut entries)
+                .ok()
+                .map(|()| bytes),
+        );
     }
-    Ok((bytes, entries))
+    (sizes, entries)
 }
 
 #[cfg(test)]
@@ -1172,7 +1341,17 @@ pub fn transfer_with_progress(
             return result;
         }
     };
-    if let Ok((bytes, entries)) = estimate_transfer(sources, flag) {
+    let (sizes, entries) = estimate_transfer(sources, flag);
+    if let Some(bytes) = sizes.iter().try_fold(0u64, |total, size| {
+        size.map(|bytes| total.saturating_add(bytes))
+    }) {
+        if let Err(error) = crate::common::devices::check_write_space(&directory, bytes) {
+            result.failures.push(CopyFailure {
+                source: destination.to_string_lossy().into_owned(),
+                message: error.to_string(),
+            });
+            return result;
+        }
         progress(TransferProgress::Estimate { bytes, entries });
     }
     for (index, source) in sources.iter().enumerate() {
@@ -1187,6 +1366,7 @@ pub fn transfer_with_progress(
             &directory,
             destinations.map(|paths| paths[index].as_path()),
             overwrite,
+            sizes[index],
             move_sources,
             &mut result.recovery,
             &mut result.review_sources,
@@ -1250,12 +1430,17 @@ mod tests {
         fs::create_dir(source.join("folder")).unwrap();
         fs::write(source.join("file.txt"), b"file contents").unwrap();
         fs::write(source.join("folder/photo.txt"), b"folder contents").unwrap();
-        let sources = ["file.txt", "folder"].map(|name| source.join(name).to_str().unwrap().to_owned());
+        let sources =
+            ["file.txt", "folder"].map(|name| source.join(name).to_str().unwrap().to_owned());
         let result = copy(&sources, &destination, &AtomicBool::new(false), |_| {});
         assert!(
             result.failures.is_empty(),
             "{:?}",
-            result.failures.iter().map(|error| &error.message).collect::<Vec<_>>()
+            result
+                .failures
+                .iter()
+                .map(|error| &error.message)
+                .collect::<Vec<_>>()
         );
         assert_eq!(result.completed.len(), sources.len());
         assert_eq!(
@@ -1691,7 +1876,13 @@ mod tests {
 
     #[test]
     fn cleanup_cancellation_or_late_changes_retain_remaining_sources_and_destination() {
-        for mode in ["cancel", "source", "destination"] {
+        for mode in [
+            "cancel",
+            "source",
+            "destination",
+            "destination-replaced",
+            "destination-child-replaced",
+        ] {
             let root = fixture(mode);
             fs::create_dir_all(root.join("source/tree")).unwrap();
             fs::create_dir_all(root.join("destination")).unwrap();
@@ -1708,6 +1899,12 @@ mod tests {
                     if count == 4 {
                         if mode == "cancel" {
                             flag.store(true, Ordering::Release);
+                        } else if mode == "destination-replaced" {
+                            let target = root.join("destination/tree");
+                            fs::rename(&target, root.join("previous-tree")).unwrap();
+                            fs::create_dir(&target).unwrap();
+                            fs::write(target.join("a"), "a").unwrap();
+                            fs::write(target.join("b"), "b").unwrap();
                         } else {
                             let remaining = fs::read_dir(root.join("source/tree"))
                                 .unwrap()
@@ -1721,7 +1918,13 @@ mod tests {
                                 root.join("destination/tree")
                                     .join(remaining.file_name().unwrap())
                             };
-                            fs::write(changed, "changed").unwrap();
+                            if mode == "destination-child-replaced" {
+                                let contents = fs::read(&changed).unwrap();
+                                fs::rename(&changed, root.join("previous-child")).unwrap();
+                                fs::write(changed, contents).unwrap();
+                            } else {
+                                fs::write(changed, "changed").unwrap();
+                            }
                         }
                     }
                 },
@@ -2100,6 +2303,76 @@ mod tests {
     }
 
     #[test]
+    fn combined_selection_must_fit_before_any_item_is_staged() {
+        let root = fixture("selection-space");
+        let destination = root.join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        let directory = fs::File::open(&destination).unwrap();
+        let space = rustix::fs::fstatvfs(&directory).unwrap();
+        let available = space.f_bavail * space.f_frsize;
+        let size = available - available / 4;
+        let sources = ["first", "second"].map(|name| {
+            let path = root.join(name);
+            fs::File::create(&path).unwrap().set_len(size).unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+        crate::common::devices::check_write_space(&directory, size).unwrap();
+        for move_sources in [false, true] {
+            let result = super::transfer(
+                &sources,
+                &destination,
+                &[],
+                move_sources,
+                &AtomicBool::new(false),
+                |_| panic!("Space preflight must run before transfer progress"),
+            );
+            assert!(result.completed.is_empty());
+            assert_eq!(result.failures.len(), 1);
+            assert!(result.failures[0].message.contains("bytes short"));
+            assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+            for source in &sources {
+                assert_eq!(fs::metadata(source).unwrap().len(), size);
+            }
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn copy_and_move_reject_insufficient_space_before_staging() {
+        let root = fixture("insufficient-space");
+        let destination = root.join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        let source = root.join("sparse");
+        let directory = fs::File::open(&destination).unwrap();
+        let space = rustix::fs::fstatvfs(&directory).unwrap();
+        let required = space.f_bavail * space.f_frsize + 1024 * 1024 * 1024;
+        fs::File::create(&source)
+            .unwrap()
+            .set_len(required)
+            .unwrap();
+        let sources = [source.to_str().unwrap().to_owned()];
+
+        for move_sources in [false, true] {
+            let result = super::transfer(
+                &sources,
+                &destination,
+                &[],
+                move_sources,
+                &AtomicBool::new(false),
+                |_| {},
+            );
+            assert!(result.completed.is_empty());
+            assert_eq!(result.failures.len(), 1);
+            assert!(result.failures[0]
+                .message
+                .contains("Not enough space on the destination"));
+            assert_eq!(fs::read_dir(&destination).unwrap().count(), 0);
+            assert_eq!(fs::metadata(&source).unwrap().len(), required);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn copies_verified_tree_without_following_links() {
         let root = fixture("tree");
         fs::create_dir_all(root.join("source/nested")).unwrap();
@@ -2108,6 +2381,39 @@ mod tests {
         fs::write(root.join("source/nested/file"), "bytes").unwrap();
         fs::write(root.join("outside/keep"), "keep").unwrap();
         std::os::unix::fs::symlink(root.join("outside"), root.join("source/link")).unwrap();
+        for (path, nanos) in [
+            ("source", 123_456_789),
+            ("source/nested", 234_567_891),
+            ("source/nested/file", 345_678_912),
+        ] {
+            let modified = UNIX_EPOCH + std::time::Duration::new(1_600_000_000, nanos);
+            fs::File::open(root.join(path))
+                .unwrap()
+                .set_times(fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+        use rustix::fs::{getxattr, setxattr, XattrFlags};
+        use std::os::unix::fs::PermissionsExt;
+        let attribute = "user.efm-test";
+        let value = b"metadata\0with binary bytes";
+        let mut attributed = Vec::new();
+        for path in ["source/nested", "source/nested/file"] {
+            match setxattr(root.join(path), attribute, value, XattrFlags::empty()) {
+                Ok(()) => attributed.push(path),
+                Err(rustix::io::Errno::NOTSUP) => {}
+                Err(error) => panic!("Could not set fixture xattr: {error}"),
+            }
+        }
+        fs::set_permissions(
+            root.join("source/nested"),
+            fs::Permissions::from_mode(0o550),
+        )
+        .unwrap();
+        fs::set_permissions(
+            root.join("source/nested/file"),
+            fs::Permissions::from_mode(0o440),
+        )
+        .unwrap();
         let source = root.join("source").to_string_lossy().into_owned();
         let result = copy(
             &[source],
@@ -2126,6 +2432,64 @@ mod tests {
             root.join("outside")
         );
         assert_eq!(fs::read(root.join("outside/keep")).unwrap(), b"keep");
+        for path in ["source", "source/nested", "source/nested/file"] {
+            let modified = |path| fs::metadata(path).unwrap().modified().unwrap();
+            assert_eq!(
+                modified(root.join("destination").join(path)),
+                modified(root.join(path)),
+                "{path}"
+            );
+        }
+        let copied_tree = root.join("destination/source/nested");
+        assert_eq!(
+            fs::metadata(&copied_tree).unwrap().permissions().mode() & 0o777,
+            0o550
+        );
+        for path in attributed {
+            let mut bytes = [0; 64];
+            let length = getxattr(
+                root.join("destination").join(path),
+                attribute,
+                &mut bytes[..],
+            )
+            .unwrap();
+            assert_eq!(&bytes[..length], value);
+        }
+        for directory in [root.join("source/nested"), copied_tree] {
+            fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn publish_conflict_cleans_staged_readonly_tree() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = fixture("readonly-conflict");
+        let source = root.join("source");
+        let nested = source.join("nested");
+        let destination = root.join("destination");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir(&destination).unwrap();
+        fs::write(nested.join("file"), b"source").unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o500)).unwrap();
+        let target = destination.join("source");
+        let result = copy(
+            &[source.to_str().unwrap().to_owned()],
+            &destination,
+            &AtomicBool::new(false),
+            |count| {
+                if count == 2 {
+                    fs::write(&target, b"concurrent destination").unwrap();
+                }
+            },
+        );
+        assert_eq!(result.conflicts.len(), 1);
+        assert!(result.recovery.is_empty());
+        assert_eq!(fs::read(target).unwrap(), b"concurrent destination");
+        assert_eq!(fs::read_dir(destination).unwrap().count(), 1);
+        assert_eq!(fs::read(nested.join("file")).unwrap(), b"source");
+        fs::set_permissions(nested, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2167,6 +2531,72 @@ mod tests {
             b"original"
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn active_copy_retains_staging_if_parent_or_workspace_is_replaced() {
+        for replace_parent in [true, false] {
+            let root = fixture("copy-replaced-directory");
+            let destination = root.join("destination");
+            fs::create_dir_all(&destination).unwrap();
+            let source = root.join("source");
+            fs::write(&source, b"source bytes").unwrap();
+            let retained = root.join("retained");
+            let mut replacement = None;
+            let result = super::transfer_with_progress(
+                &[source.to_string_lossy().into_owned()],
+                &destination,
+                None,
+                &[],
+                false,
+                &AtomicBool::new(false),
+                |progress| {
+                    if matches!(progress, super::TransferProgress::Written(_))
+                        && replacement.is_none()
+                    {
+                        let workspace = fs::read_dir(&destination)
+                            .unwrap()
+                            .next()
+                            .unwrap()
+                            .unwrap()
+                            .path();
+                        let path = if replace_parent {
+                            &destination
+                        } else {
+                            &workspace
+                        };
+                        fs::rename(path, &retained).unwrap();
+                        fs::create_dir(path).unwrap();
+                        fs::write(path.join("sentinel"), b"unrelated").unwrap();
+                        replacement = Some(path.clone());
+                    }
+                },
+            );
+            assert!(result.completed.is_empty());
+            assert_eq!(result.failures.len(), 1);
+            assert_eq!(result.recovery.len(), 1);
+            assert!(!destination.join("source").exists());
+            assert_eq!(
+                fs::read(replacement.unwrap().join("sentinel")).unwrap(),
+                b"unrelated"
+            );
+            let staged = if replace_parent {
+                fs::read_dir(&retained)
+                    .unwrap()
+                    .next()
+                    .unwrap()
+                    .unwrap()
+                    .path()
+            } else {
+                retained
+            };
+            assert_eq!(
+                fs::read(staged.join("replacement")).unwrap(),
+                b"source bytes"
+            );
+            assert_eq!(fs::read(source).unwrap(), b"source bytes");
+            fs::remove_dir_all(root).unwrap();
+        }
     }
 
     #[test]

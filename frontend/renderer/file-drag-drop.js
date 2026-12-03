@@ -1,9 +1,9 @@
 /* Pointer events keep the Copy modifier available on Wayland during an internal drag. */
-function installFileDragDrop({ viewport, startDrag, resolveTarget, drop }) {
+function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOutside }) {
     const threshold = 5;
+    const canDragOutside = navigator.platform.startsWith('Linux');
     let gesture = null;
     let suppressClick = false;
-
     function updateTarget(event) {
         const mode = event.ctrlKey || event.metaKey ? 'copy' : 'move';
         const node = document.elementFromPoint(gesture.x, gesture.y);
@@ -50,11 +50,20 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop }) {
         if (!(event.buttons & 1)) { finish(); return; }
         gesture.x = event.clientX;
         gesture.y = event.clientY;
-        if (!gesture.ghost) {
+        if (!gesture.payload) {
             if (Math.hypot(gesture.x - gesture.startX, gesture.y - gesture.startY) < threshold) return;
             const payload = startDrag(gesture.card);
             if (!payload) { finish(); return; }
             gesture.payload = payload;
+        }
+        if (canDragOutside && (gesture.x < 0 || gesture.y < 0 || gesture.x >= innerWidth || gesture.y >= innerHeight)) {
+            const { entries } = gesture.payload;
+            finish();
+            suppressClick = true;
+            dragOutside(entries);
+            return;
+        }
+        if (!gesture.ghost) {
             gesture.ghost = document.createElement('div');
             gesture.ghost.className = 'tauri-file-drag-ghost';
             gesture.ghost.style.width = `${gesture.card.getBoundingClientRect().width}px`;

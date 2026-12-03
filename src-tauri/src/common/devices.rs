@@ -19,6 +19,25 @@ pub struct DiskSpace {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) fn check_write_space(directory: &std::fs::File, required: u64) -> std::io::Result<()> {
+    let Ok(space) = rustix::fs::fstatvfs(directory) else {
+        return Ok(());
+    };
+    // Some providers report no usable capacity information.
+    if space.f_blocks == 0 || space.f_frsize == 0 {
+        return Ok(());
+    }
+    let available = space.f_bavail.saturating_mul(space.f_frsize);
+    if required > available {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::StorageFull,
+            format!("Not enough space on the destination: {required} bytes needed, {available} bytes available ({} bytes short)", required - available),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub fn filesystem_uri(path: &str, is_home: bool) -> Result<String, String> {
     use gio::prelude::*;
 
@@ -137,12 +156,17 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
             Some("file") | None => "disk",
             _ => "network",
         };
+        let provider_root = || {
+            let uri = root.uri().to_string();
+            crate::parse_network_location(&uri).ok().map(|_| uri)
+        };
         devices.push(Device {
             name: mount.name().to_string(),
-            path: mounted_path(&mount),
+            path: mounted_path(&mount).or_else(provider_root),
             root_path: root
                 .path()
-                .and_then(|path| path.into_os_string().into_string().ok()),
+                .and_then(|path| path.into_os_string().into_string().ok())
+                .or_else(provider_root),
             kind,
             mounted: true,
             mount_id: None,

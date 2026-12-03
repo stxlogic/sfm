@@ -25,6 +25,7 @@ const KEYS: &[&str] = &[
     "sfm.session.v1",
     "sfm.workspace.v1",
     "sfm.deviceLabels",
+    "sfm.import.electron",
 ];
 
 #[derive(Default)]
@@ -41,7 +42,9 @@ fn valid(key: &str, value: &str) -> bool {
             serde_json::from_str::<serde_json::Value>(value).is_ok_and(|value| value.is_array())
         }
         "sfm.deviceLabels" => serde_json::from_str::<BTreeMap<String, String>>(value).is_ok(),
-        "sfm.view.showTabToolbar" | "sfm.view.showRemoteFolderSizes" | "sfm.view.ctrlWheelResizeIcons" => {
+        "sfm.view.showTabToolbar"
+        | "sfm.view.showRemoteFolderSizes"
+        | "sfm.view.ctrlWheelResizeIcons" => {
             matches!(value, "true" | "false")
         }
         _ => value.len() <= 128,
@@ -104,6 +107,22 @@ fn write(path: &Path, values: &Values) -> io::Result<()> {
 }
 
 impl Config {
+    pub fn merge(&self, path: &Path, additions: Values) -> io::Result<Values> {
+        let _lock = self.0.lock().unwrap();
+        let mut values = read(path)?;
+        if values.contains_key("sfm.import.electron") {
+            return Ok(values);
+        }
+        values.extend(
+            additions
+                .into_iter()
+                .filter(|(key, value)| valid(key, value)),
+        );
+        values.insert("sfm.import.electron".into(), "true".into());
+        write(path, &values)?;
+        Ok(values)
+    }
+
     pub fn load(&self, path: &Path, mut legacy: Values) -> io::Result<Values> {
         let _lock = self.0.lock().unwrap();
         match read(path) {
@@ -131,9 +150,222 @@ impl Config {
     }
 }
 
+pub fn read_electron(directory: &Path) -> (Values, Option<(u32, u32)>) {
+    use serde_json::Value;
+
+    fn json(path: &Path) -> Option<Value> {
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW);
+        }
+        let file = options.open(path).ok()?;
+        if !file.metadata().ok()?.is_file() {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        file.take(MAX_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .ok()?;
+        (bytes.len() <= MAX_BYTES)
+            .then(|| serde_json::from_slice(&bytes).ok())
+            .flatten()
+    }
+    let settings = json(&directory.join("settings.json")).unwrap_or_default();
+    let schema = &settings["schema"]["properties"];
+    let view = |key: &str| &schema["Default View"]["properties"][key]["default"];
+    let icons = |key: &str| &schema["Icons"]["properties"][key]["default"];
+    let mut values = Values::new();
+    let mut set = |key: &str, value: &str| {
+        values.insert(format!("sfm.view.{key}"), value.to_owned());
+    };
+    match view("View").as_str().or_else(|| settings["view"].as_str()) {
+        Some("list_view") => set("layout", "list"),
+        Some("grid_view") => set("layout", "grid"),
+        _ => {}
+    }
+    for (key, target, allowed) in [
+        (
+            "Theme",
+            "theme",
+            &["system", "light", "dark", "modern-light", "modern-dark"][..],
+        ),
+        (
+            "Group By",
+            "groupBy",
+            &["None", "Type", "Date Modified", "Size"][..],
+        ),
+    ] {
+        if let Some(value) = view(key)
+            .as_str()
+            .or_else(|| {
+                settings["group_by"]
+                    .as_str()
+                    .filter(|_| target == "groupBy")
+            })
+            .filter(|value| allowed.contains(value))
+        {
+            set(target, value);
+        }
+    }
+    for (key, fallback, target) in [
+        ("Show Hidden", "show_hidden", "showHidden"),
+        ("Show Tab Toolbar", "show_tab_toolbar", "showTabToolbar"),
+        (
+            "Show Remote Folder Sizes",
+            "show_remote_folder_sizes",
+            "showRemoteFolderSizes",
+        ),
+    ] {
+        if let Some(value) = view(key).as_bool().or_else(|| settings[fallback].as_bool()) {
+            set(target, if value { "true" } else { "false" });
+        }
+    }
+    if let Some(value) = icons("Ctrl+Wheel Resize Icons").as_bool() {
+        set("ctrlWheelResizeIcons", if value { "true" } else { "false" });
+    }
+    for (key, fallback, target) in [
+        ("Grid Icon Size", "icon_size", "gridIconSize"),
+        ("List Icon Size", "list_icon_size", "listIconSize"),
+    ] {
+        let value = icons(key)
+            .as_str()
+            .map(str::to_owned)
+            .or_else(|| settings[fallback].as_u64().map(|n| n.to_string()));
+        if let Some(value) =
+            value.filter(|v| matches!(v.as_str(), "16" | "24" | "32" | "48" | "64" | "96" | "128"))
+        {
+            set(target, &value);
+        }
+    }
+    let sort = view("Sort By")
+        .as_str()
+        .or_else(|| settings["sort_by"].as_str());
+    let direction = view("Sort Direction")
+        .as_str()
+        .or_else(|| settings["sort_direction"].as_str());
+    if let (
+        Some(
+            sort @ ("name" | "location" | "size" | "mtime" | "ctime" | "atime" | "type" | "count"),
+        ),
+        Some(direction @ ("asc" | "desc")),
+    ) = (sort, direction)
+    {
+        set("sort", &format!("{sort}:{direction}"));
+    }
+    let columns = [
+        "name", "location", "size", "mtime", "ctime", "atime", "type", "count",
+    ];
+    for (group, target) in [
+        ("List View Columns", "listColumns"),
+        ("Grid View Columns", "gridColumns"),
+    ] {
+        let column_schema = &schema[group]["properties"];
+        let legacy = &settings["columns"];
+        if column_schema.is_object() || (target == "listColumns" && legacy.is_object()) {
+            let selected: Vec<_> = columns
+                .into_iter()
+                .filter(|key| {
+                    *key == "name"
+                        || column_schema[*key]["default"].as_bool().or_else(|| {
+                            (target == "listColumns")
+                                .then(|| legacy[*key].as_bool())
+                                .flatten()
+                        }) == Some(true)
+                })
+                .collect();
+            set(target, &serde_json::to_string(&selected).unwrap());
+        }
+    }
+    if let Some(items) =
+        json(&directory.join("workspace.json")).and_then(|value| value.as_array().cloned())
+    {
+        let shortcuts: Vec<_> = items
+            .iter()
+            .filter_map(|item| {
+                let path = item["href"].as_str()?;
+                let name = item["name"].as_str()?;
+                let is_directory = item["is_dir"].as_bool()?;
+                if crate::validate_local_path(path).is_err()
+                    || name.is_empty()
+                    || name.contains('\0')
+                {
+                    return None;
+                }
+                Some(serde_json::json!({"path": path, "name": name, "isDirectory": is_directory}))
+            })
+            .collect();
+        if !shortcuts.is_empty() {
+            let value = serde_json::to_string(&shortcuts).unwrap();
+            if valid("sfm.workspace.v1", &value) {
+                values.insert("sfm.workspace.v1".into(), value);
+            }
+        }
+    }
+    let dimensions = json(&directory.join("window.json")).and_then(|value| {
+        let width = value["window"]["width"].as_u64()?.try_into().ok()?;
+        let height = value["window"]["height"].as_u64()?.try_into().ok()?;
+        ((760..=16_384).contains(&width) && (520..=16_384).contains(&height))
+            .then_some((width, height))
+    });
+    (values, dimensions)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn imports_supported_electron_settings_once_without_writing_the_source() {
+        let path = std::env::temp_dir().join(format!("efm-import-{}", std::process::id()));
+        fs::create_dir_all(&path).unwrap();
+        let electron = path.join("electron");
+        fs::create_dir(&electron).unwrap();
+        let file = electron.join("settings.json");
+        let legacy = br#"{"view":"list_view","sort_by":"size","sort_direction":"asc","icon_size":64,"show_hidden":false,"terminal":"ignored"}"#;
+        fs::write(&file, legacy).unwrap();
+        let workspace_path = std::env::temp_dir().join("shortcut");
+        fs::write(
+            electron.join("workspace.json"),
+            serde_json::to_vec(&serde_json::json!([
+                {"href": workspace_path, "name": "Shortcut", "is_dir": true},
+                {"href": "https://example.org", "name": "Invalid", "is_dir": false}
+            ]))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            electron.join("window.json"),
+            br#"{"window":{"width":1160,"height":760,"x":5,"y":5}}"#,
+        )
+        .unwrap();
+        let (values, size) = read_electron(&electron);
+        assert_eq!(size, Some((1160, 760)));
+        assert_eq!(values["sfm.view.layout"], "list");
+        assert_eq!(values["sfm.view.sort"], "size:asc");
+        assert_eq!(values["sfm.view.gridIconSize"], "64");
+        assert_eq!(values["sfm.view.showHidden"], "false");
+        assert!(!values["sfm.workspace.v1"].contains("example.org"));
+        let settings = path.join("settings.json");
+        let config = Config::default();
+        let current = Values::from([("sfm.view.theme".into(), "light".into())]);
+        config.load(&settings, current.clone()).unwrap();
+        let merged = config.merge(&settings, values.clone()).unwrap();
+        assert_eq!(merged["sfm.view.theme"], "light");
+        assert_eq!(
+            Config::default().load(&settings, Values::new()).unwrap(),
+            merged
+        );
+        let keep = path.join("keep.json");
+        config.load(&keep, current.clone()).unwrap();
+        let declined = config.merge(&keep, Values::new()).unwrap();
+        assert_eq!(declined.len(), current.len() + 1);
+        assert_eq!(config.merge(&keep, values).unwrap(), declined);
+        assert_eq!(fs::read(file).unwrap(), legacy);
+        fs::remove_dir_all(path).unwrap();
+    }
 
     #[test]
     fn migrates_once_and_keeps_unrelated_values_on_save() {

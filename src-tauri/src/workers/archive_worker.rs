@@ -190,6 +190,8 @@ pub fn run(
         });
     }
     let workspace = Workspace::new(directory).map_err(|e| e.to_string())?;
+    crate::common::devices::check_write_space(&workspace.directory, 1)
+        .map_err(|error| error.to_string())?;
     let name = target.file_name().ok_or("Invalid Archive destination")?;
     let output = workspace.path.join(name);
     let staged = output
@@ -494,6 +496,7 @@ fn unpack(
     meter.report(0, true);
     let raw = matches!(format, Format::Raw);
     fs::create_dir(target).map_err(|e| e.to_string())?;
+    let directory = File::open(target).map_err(|e| e.to_string())?;
     let mut raw_file = if raw {
         let name = target.file_name().ok_or("Missing extraction folder name")?;
         Some(output_file(&target.join(name))?)
@@ -514,6 +517,12 @@ fn unpack(
         }
         if size.is_some_and(|size| size > MAX_BYTES - bytes) {
             return Err("Archive expanded size limit exceeded".into());
+        }
+        if kind == libc::S_IFREG {
+            if let Some(size) = size {
+                crate::common::devices::check_write_space(&directory, size)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         let name = if matches!(format, Format::Tar) {
             name.trim_start_matches("./")
@@ -838,7 +847,10 @@ mod tests {
         let b = second.join("b.txt");
         fs::write(&a, b"first").unwrap();
         fs::write(&b, b"second").unwrap();
-        let sources = vec![a.to_str().unwrap().to_owned(), b.to_str().unwrap().to_owned()];
+        let sources = vec![
+            a.to_str().unwrap().to_owned(),
+            b.to_str().unwrap().to_owned(),
+        ];
         let target = destination(ArchiveMode::Compress, &sources, &output).unwrap();
         run(
             ArchiveMode::Compress,
@@ -848,7 +860,8 @@ mod tests {
             &[],
             &AtomicBool::new(false),
             |_| {},
-        ).unwrap();
+        )
+        .unwrap();
         let extracted = destination(ArchiveMode::Extract, &paths(&target), &output).unwrap();
         run(
             ArchiveMode::Extract,
@@ -858,7 +871,8 @@ mod tests {
             &[],
             &AtomicBool::new(false),
             |_| {},
-        ).unwrap();
+        )
+        .unwrap();
         assert_eq!(fs::read(extracted.join("a.txt")).unwrap(), b"first");
         assert_eq!(fs::read(extracted.join("b.txt")).unwrap(), b"second");
         assert!(destination(ArchiveMode::Compress, &paths(&first), &first).is_err());

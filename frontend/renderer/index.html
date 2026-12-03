@@ -335,6 +335,16 @@
                 </div>
             </form>
         </dialog>
+        <dialog id="electron-import-dialog" class="tauri-delete-dialog" aria-labelledby="electron-import-title" aria-describedby="electron-import-description">
+            <form method="dialog" class="tauri-delete-form">
+                <h2 id="electron-import-title">Import Electron settings?</h2>
+                <p id="electron-import-description">Import available view preferences, Workspace shortcuts, and window size from Electron File Manager. Matching settings will replace the current values.</p>
+                <div class="tauri-delete-actions">
+                    <button value="keep" autofocus>Keep Current Settings</button>
+                    <button value="import">Import Settings</button>
+                </div>
+            </form>
+        </dialog>
         <dialog class="tauri-conflict-dialog" aria-labelledby="tauri-conflict-title" aria-describedby="tauri-conflict-description">
             <h2 id="tauri-conflict-title">Copy conflicts</h2>
             <p id="tauri-conflict-description">Choose Overwrite to replace an existing item, or Keep to leave it unchanged. Previous items are retained in recovery folders.</p>
@@ -343,11 +353,6 @@
                 <button class="tauri-conflict-skip" type="button">Skip All</button>
                 <button class="tauri-conflict-overwrite" type="button">Overwrite All</button>
             </div>
-        </dialog>
-        <dialog class="tauri-properties-dialog" aria-labelledby="tauri-properties-title">
-            <h2 id="tauri-properties-title">Properties</h2>
-            <div class="tauri-properties-body"></div>
-            <form method="dialog" class="tauri-delete-actions"><button autofocus>Close</button></form>
         </dialog>
         <!-- Keyboard shortcuts use the same overlay and panel styling as About. -->
         <dialog id="shortcuts-dialog" class="tauri-help-dialog" role="dialog" aria-modal="true" aria-labelledby="shortcuts-title" aria-describedby="shortcuts-description">

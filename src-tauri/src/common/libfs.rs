@@ -27,6 +27,7 @@ pub struct FileEntry {
     pub mtime: i64,
     pub atime: i64,
     pub ctime: i64,
+    pub created: Option<i64>,
     pub is_directory: bool,
     pub is_dir: bool,
     pub is_hidden: bool,
@@ -35,7 +36,8 @@ pub struct FileEntry {
     pub is_symlink: bool,
     pub is_writable: bool,
     #[cfg(unix)]
-    pub unix_permissions: UnixPermissions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unix_permissions: Option<UnixPermissions>,
 }
 
 #[cfg(unix)]
@@ -198,15 +200,16 @@ pub fn get_file(path: &Path) -> io::Result<FileEntry> {
         is_lossy: path.to_str().is_none(),
         is_dir: is_directory,
         is_directory,
+        created: metadata.created().ok().map(timestamp),
         is_symlink,
         is_readable,
         is_writable,
         #[cfg(unix)]
-        unix_permissions: UnixPermissions {
+        unix_permissions: Some(UnixPermissions {
             mode: metadata.mode() & 0o7777,
             uid: metadata.uid(),
             gid: metadata.gid(),
-        },
+        }),
         size: metadata.len(),
         mtime,
         atime,
@@ -463,6 +466,113 @@ pub fn list_directory(path: &str) -> Result<DirectoryListing, String> {
     })
 }
 
+/// Reads a directory through GIO when the provider has no local filesystem path.
+#[cfg(target_os = "linux")]
+pub fn list_provider_directory(file: &gio::File) -> Result<DirectoryListing, String> {
+    use gio::prelude::*;
+
+    let cancellable = gio::Cancellable::new();
+    let (finished, deadline) = mpsc::channel::<()>();
+    thread::scope(|scope| {
+        let cancel = cancellable.clone();
+        scope.spawn(move || {
+            if deadline.recv_timeout(std::time::Duration::from_secs(20))
+                == Err(mpsc::RecvTimeoutError::Timeout)
+            {
+                cancel.cancel();
+            }
+        });
+        let result = enumerate_provider_directory(file, &cancellable);
+        drop(finished);
+        result
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn enumerate_provider_directory(
+    file: &gio::File,
+    cancellable: &gio::Cancellable,
+) -> Result<DirectoryListing, String> {
+    use gio::prelude::*;
+
+    let location = file.uri().to_string();
+    let attributes = "standard::name,standard::display-name,standard::type,standard::is-hidden,\
+                      standard::is-symlink,standard::size,standard::content-type,\
+                      time::modified,time::access,time::changed,access::can-read";
+    let enumerator = file
+        .enumerate_children(attributes, gio::FileQueryInfoFlags::NONE, Some(cancellable))
+        .map_err(|error| format!("Could not open network folder: {error}"))?;
+    let mut entries = Vec::new();
+    let mut failures = Vec::new();
+    loop {
+        let info = match enumerator.next_file(Some(cancellable)) {
+            Ok(Some(info)) => info,
+            Ok(None) => break,
+            Err(error) if entries.is_empty() => return Err(error.to_string()),
+            Err(error) => {
+                failures.push(ListingFailure {
+                    path: location.clone(),
+                    message: error.to_string(),
+                });
+                break;
+            }
+        };
+        if !info.has_attribute("standard::name") {
+            failures.push(ListingFailure {
+                path: location.clone(),
+                message: "Network provider returned an unnamed entry".to_owned(),
+            });
+            continue;
+        }
+        let path = enumerator.child(&info).uri().to_string();
+        if let Err(message) = crate::parse_network_location(&path) {
+            failures.push(ListingFailure {
+                path: location.clone(),
+                message,
+            });
+            continue;
+        }
+        let name = info.name().to_string_lossy().into_owned();
+        let display_name = info
+            .attribute_string("standard::display-name")
+            .map_or_else(|| name.clone(), |value| value.to_string());
+        let is_directory =
+            info.has_attribute("standard::type") && info.file_type() == gio::FileType::Directory;
+        let timestamp = |attribute| {
+            info.attribute_uint64(attribute)
+                .try_into()
+                .unwrap_or(i64::MAX)
+        };
+        entries.push(FileEntry {
+            id: STANDARD.encode(&path),
+            name,
+            display_name,
+            href: path.clone(),
+            path,
+            location: location.clone(),
+            content_type: info
+                .content_type()
+                .map(|value| value.to_string())
+                .unwrap_or_default(),
+            size: info.attribute_uint64("standard::size"),
+            mtime: timestamp("time::modified"),
+            atime: timestamp("time::access"),
+            ctime: timestamp("time::changed"),
+            created: None,
+            is_directory,
+            is_dir: is_directory,
+            is_hidden: info.boolean("standard::is-hidden"),
+            is_lossy: false,
+            is_readable: !info.has_attribute("access::can-read")
+                || info.boolean("access::can-read"),
+            is_symlink: info.boolean("standard::is-symlink"),
+            is_writable: false,
+            unix_permissions: None,
+        });
+    }
+    Ok(DirectoryListing { entries, failures })
+}
+
 /// Completes a local path prefix with matching directories.
 pub fn complete_directories(input: &str) -> io::Result<Vec<String>> {
     let path = Path::new(input);
@@ -504,13 +614,67 @@ pub fn complete_directories(input: &str) -> io::Result<Vec<String>> {
     Ok(matches)
 }
 
+#[derive(Serialize)]
+pub struct FolderContents {
+    files: usize,
+    folders: usize,
+}
+
+pub fn folder_contents(path: &Path) -> io::Result<FolderContents> {
+    let mut contents = FolderContents {
+        files: 0,
+        folders: 0,
+    };
+    for entry in fs::read_dir(path)? {
+        if contents.files + contents.folders >= 100_000 {
+            return Err(io::Error::other(
+                "Folder exceeds the 100,000-entry scan limit",
+            ));
+        }
+        if entry?.file_type()?.is_dir() {
+            contents.folders += 1;
+        } else {
+            contents.files += 1;
+        }
+    }
+    Ok(contents)
+}
+
+#[cfg(unix)]
+pub fn set_entry_executable(path: &Path, executable: bool) -> io::Result<FileEntry> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::other("Expected a regular file"));
+    }
+    let mode = metadata.permissions().mode();
+    let mode = if executable {
+        mode | 0o111
+    } else {
+        mode & !0o111
+    };
+    file.set_permissions(fs::Permissions::from_mode(mode))?;
+    get_file(path)
+}
+
 /// Sums logical file sizes without following links or opening file contents.
-pub fn folder_size(path: &Path) -> io::Result<u64> {
+pub fn folder_size(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> io::Result<u64> {
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
     const MAX_ENTRIES: usize = 100_000;
     const MAX_DEPTH: usize = 128;
 
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "Folder size calculation cancelled",
+        ));
+    }
     let root = fs::symlink_metadata(path)?;
     if !root.is_dir() || is_link_or_reparse_point(&root) {
         return Err(io::Error::other(
@@ -522,6 +686,12 @@ pub fn folder_size(path: &Path) -> io::Result<u64> {
     let mut visited = 0;
     let mut bytes = 0u64;
     while let Some(directory) = directories.last_mut() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "Folder size calculation cancelled",
+            ));
+        }
         let Some(entry) = directory.next() else {
             directories.pop();
             continue;
@@ -591,6 +761,40 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn properties_count_direct_entries_and_toggle_only_regular_files() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sfm-properties-{nonce}"));
+        let folder = root.join("folder");
+        fs::create_dir_all(&folder).unwrap();
+        let file = root.join("program");
+        fs::write(&file, b"contents").unwrap();
+        fs::write(folder.join("nested"), b"contents").unwrap();
+        let link = root.join("link");
+        symlink(&file, &link).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+        let contents = super::folder_contents(&root).unwrap();
+        assert_eq!((contents.folders, contents.files), (1, 2));
+        assert!(super::set_entry_executable(&link, true).is_err());
+        assert!(super::set_entry_executable(&folder, true).is_err());
+        let mode = |executable| {
+            super::set_entry_executable(&file, executable)
+                .unwrap()
+                .unix_permissions
+                .unwrap()
+                .mode
+        };
+        assert_eq!(mode(true), 0o751);
+        assert_eq!(mode(false), 0o640);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn folder_size_counts_nested_files_and_skips_symlinks() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -602,8 +806,14 @@ mod tests {
         fs::write(root.join("nested/.hidden"), b"12345").unwrap();
         create_symlink(&root, &root.join("nested/cycle")).unwrap();
         create_symlink(&root.join("file"), &root.join("file-link")).unwrap();
-        assert_eq!(super::folder_size(&root).unwrap(), 8);
-        assert!(super::folder_size(&root.join("nested/cycle")).is_err());
+        let cancelled = std::sync::atomic::AtomicBool::new(false);
+        assert_eq!(super::folder_size(&root, &cancelled).unwrap(), 8);
+        assert!(super::folder_size(&root.join("nested/cycle"), &cancelled).is_err());
+        cancelled.store(true, std::sync::atomic::Ordering::Release);
+        assert_eq!(
+            super::folder_size(&root, &cancelled).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1013,7 +1223,7 @@ mod tests {
         let metadata = fs::metadata(&file).expect("read temporary file metadata");
 
         let flags = perms_from_stats(&file, &metadata);
-        let permissions = get_file(&file).unwrap().unix_permissions;
+        let permissions = get_file(&file).unwrap().unix_permissions.unwrap();
         fs::remove_dir_all(root).expect("remove temporary fixture");
 
         assert_eq!(flags, (true, false));

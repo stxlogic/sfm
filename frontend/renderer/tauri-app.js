@@ -69,8 +69,6 @@ const propertiesMenu = document.querySelector('[data-action="properties"]');
 const openFolderInTabMenu = document.querySelector('[data-action="open-folder-in-tab"]');
 const refreshMenu = document.querySelector('[data-action="refresh"]');
 const closeTabMenu = document.querySelector('[data-action="close-tab"]');
-const propertiesDialog = document.querySelector('.tauri-properties-dialog');
-const propertiesBody = propertiesDialog.querySelector('.tauri-properties-body');
 const themeSelect = document.querySelector('.tauri-theme-select');
 const operationProgress = document.querySelector('.tauri-operation-progress');
 const operationProgressTemplate = document.querySelector('#tauri-operation-progress-template');
@@ -136,7 +134,21 @@ async function initializeConfig() {
             break;
         }
     }
-    const saved = await invoke('load_config', { legacy });
+    let saved = await invoke('load_config', { legacy });
+    if (saved && !saved['sfm.import.electron']
+        && await invoke('electron_import_available').catch(() => false) === true) {
+        const dialog = document.getElementById('electron-import-dialog');
+        const decision = new Promise(resolve => {
+            dialog.addEventListener('close', () => resolve(dialog.returnValue === 'import'), { once: true });
+        });
+        dialog.showModal();
+        const accept = await decision;
+        try {
+            saved = await invoke('resolve_electron_import', { accept });
+        } catch (error) {
+            showMessage(`Could not import Electron settings: ${error?.message || String(error)}`);
+        }
+    }
     configValues = new Map(Object.entries(saved));
     deviceLabels = new Map(Object.entries(JSON.parse(configValue('sfm.deviceLabels') ?? '{}')));
     themePreference = readPreference(preferenceKeys.theme, themes, 'system');
@@ -178,6 +190,7 @@ const sessionKey = 'sfm.session.v1';
 const RECENT_LOCATION = 'Recent';
 const DASHBOARD_LOCATION = 'Dashboard';
 const SETTINGS_LOCATION = 'Settings';
+const PROPERTIES_LOCATION = 'Properties';
 const NETWORK_LOCATION = 'Network';
 let recentSupported = false;
 // ponytail: one snapshot for the app's single supported main window. Separate
@@ -194,6 +207,17 @@ function validSessionPath(value) {
             || /^\\\\[^\\]+\\[^\\]+/.test(value));
 }
 
+function providerURL(value) {
+    if (typeof value !== 'string' || value.length > 65536 || value.includes('\0')
+        || !/^(?:smb|sftp|ftp|ftps|afp|davs?|mtp):\/\//i.test(value) || !URL.canParse(value)) return null;
+    const url = new URL(value);
+    return url.hostname && !url.password && !value.includes('?') && !value.includes('#') ? url : null;
+}
+
+function validBrowsePath(value) {
+    return validSessionPath(value) || Boolean(providerURL(value));
+}
+
 function isAggregateLocation(path) {
     return path === RECENT_LOCATION || path === DASHBOARD_LOCATION;
 }
@@ -208,11 +232,11 @@ function entryParent({ path, name }) {
 }
 
 function isUtilityLocation(path) {
-    return path === SETTINGS_LOCATION || path === NETWORK_LOCATION;
+    return path === SETTINGS_LOCATION || path === NETWORK_LOCATION || path === PROPERTIES_LOCATION;
 }
 
 function validTabLocation(value) {
-    return isAggregateLocation(value) || isUtilityLocation(value) || validSessionPath(value);
+    return value !== PROPERTIES_LOCATION && (isAggregateLocation(value) || isUtilityLocation(value) || validBrowsePath(value));
 }
 
 function readSession() {
@@ -585,6 +609,8 @@ const folderSizeResults = new WeakMap();
 const folderSizeTargets = new WeakMap();
 const folderSizeQueue = new Set();
 let folderSizeActive = false;
+let folderSizeRequest = null;
+let nextFolderSizeId = Date.now() * 1000;
 const folderSizeObserver = new IntersectionObserver(changes => {
     for (const { target, isIntersecting } of changes) {
         if (isIntersecting) folderSizeQueue.add(target);
@@ -594,7 +620,7 @@ const folderSizeObserver = new IntersectionObserver(changes => {
 }, { root: main });
 
 function folderSizeUnavailable(entry) {
-    if (entry.isLossy) return 'Unavailable for this path';
+    if (entry.isLossy || !validSessionPath(entry.path)) return 'Unavailable for this path';
     if (entry.isSymlink) return 'Unavailable for symbolic links';
     const path = devicePathKey(entry.path);
     if (!extraPreferences.remoteSizes && (/\/\.?(?:gvfs|sftp)(?:\/|$)/i.test(entry.path)
@@ -609,14 +635,23 @@ function folderSizeUnavailable(entry) {
 }
 
 function showFolderSize(target, result) {
-    const inProperties = target.closest('dialog');
-    if (!target.isConnected || (inProperties && !inProperties.open)) return;
+    const inProperties = target.closest('.tauri-properties-view');
+    if (!target.isConnected) return;
     target.textContent = result.error ? (inProperties ? result.error : '—') : formatSize(result.bytes);
     target.title = result.error || '';
     if (!inProperties) {
         folderSizeObserver.unobserve(target);
         folderSizeTargets.delete(target);
+    } else {
+        target.nextElementSibling.hidden = true;
     }
+}
+
+function cancelFolderSize(target = folderSizeRequest?.target) {
+    if (target) folderSizeQueue.delete(target);
+    if (!folderSizeRequest || folderSizeRequest.target !== target || folderSizeRequest.cancelled) return;
+    folderSizeRequest.cancelled = true;
+    void invoke('cancel_folder_size', { id: folderSizeRequest.id }).catch(() => {});
 }
 
 async function scanFolderSizes() {
@@ -625,18 +660,21 @@ async function scanFolderSizes() {
     try {
         for (const target of folderSizeQueue) {
             folderSizeQueue.delete(target);
-            const dialog = target.closest('dialog');
-            if (!target.isConnected || (dialog && !dialog.open)) continue;
+            if (!target.isConnected || target.dataset.cancelled) continue;
             const entry = folderSizeTargets.get(target);
             if (!entry || folderSizeUnavailable(entry)) continue;
             let result = folderSizeResults.get(entry);
             if (!result) {
-                if (dialog) target.textContent = 'Calculating…';
+                const request = { target, id: ++nextFolderSizeId, cancelled: false };
+                folderSizeRequest = request;
                 try {
-                    result = { bytes: await invoke('folder_size', { path: entry.path }) };
+                    result = { bytes: await invoke('folder_size', { path: entry.path, id: request.id }) };
                 } catch (error) {
                     result = { error: String(error?.message || error) };
+                } finally {
+                    folderSizeRequest = null;
                 }
+                if (request.cancelled) continue;
                 folderSizeResults.set(entry, result);
             }
             showFolderSize(target, result);
@@ -648,16 +686,15 @@ async function scanFolderSizes() {
 
 function disconnectFolderSizeCards() {
     folderSizeObserver.disconnect();
-    for (const target of folderSizeQueue) {
-        if (!target.closest('dialog')) folderSizeQueue.delete(target);
-    }
+    folderSizeQueue.clear();
+    cancelFolderSize();
 }
 
 function unobserveFolderSizeCard(card) {
     const size = card.querySelector('[data-column="size"]');
     if (!size) return;
     folderSizeObserver.unobserve(size);
-    folderSizeQueue.delete(size);
+    cancelFolderSize(size);
 }
 
 function listingMessage(tab) {
@@ -816,7 +853,7 @@ function updateActionButtons() {
     newFolderButton.disabled = !available || Boolean(tab?.search) || !folderLocation;
     settingsButton.disabled = !available;
 
-    propertiesButton.disabled = !available || (!folderLocation && !tab.selected.size);
+    propertiesButton.disabled = !available || Boolean(providerURL(tab?.path)) || (!folderLocation && !tab.selected.size);
     propertiesMenu.classList.toggle('disabled', propertiesButton.disabled);
     propertiesMenu.setAttribute('aria-disabled', String(propertiesButton.disabled));
     const folder = tab?.selected.size === 1 && tab.entries.find(entry => tab.selected.has(entry.path));
@@ -914,7 +951,7 @@ async function archiveSelected(mode, archiveFormat = zipFormat) {
 
 function selectedSafeEntries(tab) {
     const entries = tab.entries.filter(entry => tab.selected.has(entry.path));
-    return entries.length === tab.selected.size && entries.every(entry => !entry.isLossy) ? entries : null;
+    return entries.length === tab.selected.size && entries.every(entry => !entry.isLossy && validSessionPath(entry.path)) ? entries : null;
 }
 
 function ownsRequest(tab, path, requestId) {
@@ -1300,6 +1337,21 @@ async function runCopy(session) {
 
 function breadcrumbPaths(path) {
     if (isAggregateLocation(path) || isUtilityLocation(path)) return [{ path, label: path }];
+    const uri = providerURL(path);
+    if (uri) {
+        const authority = `${uri.protocol}//${uri.username ? `${uri.username}@` : ''}${uri.host}`;
+        const root = devices.filter(device => device.mounted && providerURL(device.rootPath || device.path))
+            .map(device => ({ path: devicePathKey(device.rootPath || device.path), label: deviceDisplayName(device) }))
+            .filter(root => path === root.path || path.startsWith(`${root.path}/`))
+            .sort((left, right) => right.path.length - left.path.length)[0] || { path: authority, label: uri.host };
+        let parent = root.path;
+        return [root, ...path.slice(parent.length).split('/').filter(Boolean).map(part => {
+            parent += `/${part}`;
+            let label = part;
+            try { label = decodeURIComponent(part); } catch {}
+            return { path: parent, label };
+        })];
+    }
     const drive = path.match(/^[A-Za-z]:[\\/]/)?.[0];
     const share = path.match(/^\\\\[^\\/]+[\\/][^\\/]+/)?.[0];
     const windows = Boolean(drive || share);
@@ -1424,7 +1476,7 @@ function renderDevices() {
     const seen = new Set([filesystemPath]);
     const icons = { phone: 'bi-phone', network: 'bi-hdd-network', disk: 'bi-hdd' };
     for (const device of devices) {
-        const path = validSessionPath(device.path) ? device.path : null;
+        const path = validBrowsePath(device.path) ? device.path : null;
         if (path && seen.has(path)) continue;
         if (path) seen.add(path);
         const name = deviceDisplayName(device) || 'Unnamed device';
@@ -1688,7 +1740,7 @@ function mountedDeviceRoots(snapshot) {
     const system = devicePathKey(filesystemPath);
     const roots = snapshot.filter(device => device.mounted)
         .map(device => device.rootPath || device.path)
-        .filter(validSessionPath)
+        .filter(validBrowsePath)
         .map(devicePathKey);
     return new Set(roots.filter(root => root && root !== system));
 }
@@ -1755,7 +1807,7 @@ function saveWorkspace(items) {
     }
 }
 
-function addToWorkspace(tab, entries = null) {
+function addToWorkspace(tab, entries = null, clearSourceSelection = true) {
     if (!tab || tab.status !== 'ready') return;
     if (!entries) {
         entries = tab.selected.size ? selectedSafeEntries(tab) : [{
@@ -1766,7 +1818,7 @@ function addToWorkspace(tab, entries = null) {
         path: item.path, name: item.name, isDirectory: Boolean(item.isDirectory)
     }));
     if (!items.length) return;
-    if (saveWorkspace([...items.reverse(), ...workspaceItems]) && activeTab() === tab) clearSelection();
+    if (saveWorkspace([...items.reverse(), ...workspaceItems]) && clearSourceSelection && activeTab() === tab) clearSelection();
 }
 
 function workspacePlace(item, container = sidebar) {
@@ -1939,7 +1991,8 @@ function renderTabs() {
         select.setAttribute('role', 'tab');
         select.setAttribute('aria-selected', String(tab.id === activeTabId));
         select.tabIndex = tab.id === activeTabId ? 0 : -1;
-        select.textContent = tab.path === '/' ? 'File System' : tab.path.split(/[\\/]+/).filter(Boolean).at(-1) || tab.path || 'Loading';
+        select.textContent = providerURL(tab.path) ? breadcrumbPaths(tab.path).at(-1).label
+            : tab.path === '/' ? 'File System' : tab.path.split(/[\\/]+/).filter(Boolean).at(-1) || tab.path || 'Loading';
         select.setAttribute('aria-label', tab.path === '/' ? 'File System' : tab.path || 'Loading');
         select.title = tab.path;
         select.dataset.tabId = tab.id;
@@ -2068,7 +2121,9 @@ function renderFileMenu() {
     const { tab, entry, card, x, y, placePath } = context;
     const shortcut = card.dataset.workspaceIndex === undefined ? null : workspaceItems[Number(card.dataset.workspaceIndex)];
     const title = shortcut ? 'Workspace actions' : placePath ? 'Location actions' : entry ? 'File actions' : 'Folder actions';
-    const canOpen = entry && !entry.isLossy && tab.selected.size === 1 && canActivateEntry(tab);
+    const localEntry = validSessionPath(entry?.path);
+    const canOpen = entry && (entry.isDirectory || localEntry) && !entry.isLossy
+        && tab.selected.size === 1 && canActivateEntry(tab);
     const flyouts = {
         'New Document': async () => {
             const { folder, names } = await invoke('list_document_templates');
@@ -2131,14 +2186,14 @@ function renderFileMenu() {
             ['Select All', Boolean(tab.visiblePaths.length) && selectAll],
             ['Open in Terminal', validSessionPath(tab.path) && canActivateEntry(tab) && (() => void openFolderTool(tab, tab.path))],
             ['Disk Usage Analyzer', validSessionPath(tab.path) && canActivateEntry(tab) && (() => void openFolderTool(tab, tab.path, 'disk_usage_analyzer'))],
-            ['Properties', !propertiesButton.disabled && !tab.selected.size && (() => showProperties(card))]
+            ['Properties', !propertiesButton.disabled && !tab.selected.size && (() => showProperties())]
         ] : [
             ['Open', canOpen && (() => void activateEntry(tab, entry))],
             ...(entry.isDirectory ? [
                 ['Open in New Tab', canOpen && (() => createTab(entry.path))],
                 ['Open in New Window']
             ] : []),
-            canOpen ? flyoutLink('Open With') : ['Open With'],
+            canOpen && localEntry ? flyoutLink('Open With') : ['Open With'],
             null,
             ...(entry.isDirectory
                 ? [flyoutLink('Sort'), null, ['Add to Workspace', canActivateEntry(tab) && (() => addToWorkspace(tab))]]
@@ -2153,11 +2208,11 @@ function renderFileMenu() {
             null,
             ['Delete Permanently', !deleteButton.disabled && requestDelete],
             ...(entry.isDirectory ? [
-                null, ['Open in Terminal', !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path))],
-                null, ['Disk Usage Analyzer', !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path, 'disk_usage_analyzer'))]
+                null, ['Open in Terminal', localEntry && !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path))],
+                null, ['Disk Usage Analyzer', localEntry && !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path, 'disk_usage_analyzer'))]
             ] : []),
             null,
-            ['Properties', !propertiesButton.disabled && (() => showProperties(card))]
+            ['Properties', !propertiesButton.disabled && (() => showProperties())]
         ];
     fileMenu.replaceChildren();
     for (const item of items) {
@@ -2316,6 +2371,10 @@ async function activateEntry(tab, entry) {
         return;
     }
     if (entry.isDirectory) { navigate(entry.path); return; }
+    if (!validSessionPath(entry.path)) {
+        showMessage('Opening files requires a mounted filesystem path.');
+        return;
+    }
     const path = tab.path;
     const requestId = tab.requestId;
     try {
@@ -2542,7 +2601,7 @@ function makeFileIcon(entry) {
         emblem.title = label;
         wrap.append(emblem);
     }
-    if (!entry.isDirectory && !entry.isLossy && type.startsWith('image/')) {
+    if (!entry.isDirectory && !entry.isLossy && validSessionPath(entry.path) && type.startsWith('image/')) {
         previewTargets.set(wrap, entry);
         if (previewObserver) previewObserver.observe(wrap);
         else queueMicrotask(() => loadImagePreview(wrap, entry));
@@ -2557,7 +2616,7 @@ function makeFileIcon(entry) {
 }
 
 function makeEntry(entry, tab) {
-    const card = makeEntryCard(entry, 'tauri-entry');
+    const card = makeEntryCard(entry, 'tauri-entry', entry.displayName || entry.name);
     card.tabIndex = entry.path === (tab.focusedPath || tab.visiblePaths[0]) ? 0 : -1;
     card.dataset.path = entry.path;
     markCutEntry(card);
@@ -2658,9 +2717,29 @@ function folderSizeStatus(entry) {
     const result = document.createElement('span');
     result.setAttribute('role', 'status');
     result.textContent = 'Calculating…';
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.className = 'tauri-folder-size-action';
+    action.textContent = 'Cancel size calculation';
+    action.addEventListener('click', () => {
+        if (result.dataset.cancelled) {
+            delete result.dataset.cancelled;
+            result.textContent = 'Calculating…';
+            action.textContent = 'Cancel size calculation';
+            folderSizeQueue.add(result);
+            void scanFolderSizes();
+        } else {
+            cancelFolderSize(result);
+            result.dataset.cancelled = 'true';
+            result.textContent = 'Calculation cancelled';
+            action.textContent = 'Recalculate size';
+        }
+    });
     folderSizeTargets.set(result, entry);
     folderSizeQueue.add(result);
-    return result;
+    const controls = document.createElement('span');
+    controls.append(result, action);
+    return controls;
 }
 
 function unixPermissionFields(permissions) {
@@ -2676,90 +2755,145 @@ function unixPermissionFields(permissions) {
     ];
 }
 
+function propertyFields(details, fields) {
+    details.replaceChildren();
+    for (const [label, value] of fields) {
+        const term = document.createElement('dt');
+        const description = document.createElement('dd');
+        term.textContent = label;
+        description.append(value ?? 'Unknown');
+        details.append(term, description);
+    }
+}
+
 async function renderProperties(content, selected, path) {
     const status = document.createElement('p');
     status.setAttribute('role', 'status');
     status.textContent = 'Loading properties…';
-    content.replaceChildren(status);
+    content.append(status);
     try {
         const entry = selected || await invoke('entry_properties', { path });
-        if (!propertiesDialog.open || !status.isConnected) return;
+        const basic = document.createElement('section');
+        basic.className = 'tauri-properties-basic';
         const details = document.createElement('dl');
+        const contents = document.createElement('span');
+        contents.textContent = entry.isDirectory ? 'Counting…' : '1 file';
         const access = value => value === true ? 'Yes' : value === false ? 'No' : 'Unknown';
-        const fields = [
-            ['Name', entry.name],
+        propertyFields(details, [
+            ['Name', entry.displayName || entry.name],
             ['Path', entry.path],
             ['Type', entry.isDirectory ? 'Folder' : entry.contentType],
+            ['Contents', contents],
             ['Size', entry.isDirectory ? folderSizeStatus(entry) : formatSize(entry.size)],
             ['Modified', formatModified(entry.mtime)],
-            ['Changed', formatModified(entry.ctime)],
             ['Accessed', formatModified(entry.atime)],
-            ['Readable', access(entry.isReadable)],
-            ['Writable', access(entry.isWritable)],
-            ['Symbolic link', access(entry.isSymlink)],
-            ...unixPermissionFields(entry.unixPermissions)
-        ];
-        for (const [label, value] of fields) {
-            const term = document.createElement('dt');
-            const description = document.createElement('dd');
-            term.textContent = label;
-            description.append(value ?? 'Unknown');
-            details.append(term, description);
+            ['Created', formatModified(entry.created)],
+            ['Changed', formatModified(entry.ctime)],
+            ['Symbolic link', access(entry.isSymlink)]
+        ]);
+        basic.append(makeFileIcon(entry), details);
+        if (navigator.platform.startsWith('Linux') && !entry.isLossy && validSessionPath(entry.path)) {
+            const openWith = document.createElement('button');
+            openWith.type = 'button';
+            openWith.textContent = 'Open With…';
+            openWith.addEventListener('click', async () => {
+                const tab = activeTab();
+                openWith.disabled = true;
+                try {
+                    await launchAssociatedApp({ tab, entry, path: tab.path, requestId: tab.requestId });
+                } finally {
+                    openWith.disabled = false;
+                }
+            });
+            basic.append(openWith);
         }
-        status.replaceWith(details);
+        const permissionFields = unixPermissionFields(entry.unixPermissions);
+        if (permissionFields.length) {
+            const permissions = document.createElement('section');
+            const heading = document.createElement('h3');
+            heading.textContent = 'Permissions';
+            const modes = document.createElement('dl');
+            propertyFields(modes, permissionFields);
+            permissions.append(heading, modes);
+            if (!entry.isDirectory && !entry.isSymlink && !entry.isLossy && validSessionPath(entry.path)) {
+                const label = document.createElement('label');
+                const toggle = document.createElement('input');
+                const message = document.createElement('p');
+                message.setAttribute('role', 'status');
+                toggle.type = 'checkbox';
+                let executable = Boolean(entry.unixPermissions.mode & 0o111);
+                toggle.checked = executable;
+                toggle.addEventListener('change', async () => {
+                    toggle.disabled = true;
+                    message.textContent = '';
+                    try {
+                        const updated = await invoke('set_entry_executable', { path: entry.path, executable: toggle.checked });
+                        entry.unixPermissions = updated.unixPermissions;
+                        executable = Boolean(updated.unixPermissions.mode & 0o111);
+                        propertyFields(modes, unixPermissionFields(updated.unixPermissions));
+                    } catch (error) {
+                        message.textContent = `Could not change permissions: ${error?.message || String(error)}`;
+                    } finally {
+                        toggle.checked = executable;
+                        toggle.disabled = false;
+                    }
+                });
+                label.append(toggle, 'Allow executing file as program');
+                permissions.append(label, message);
+            }
+            status.replaceWith(basic, permissions);
+        } else {
+            status.replaceWith(basic);
+        }
         void scanFolderSizes();
-    } catch (error) {
-        if (propertiesDialog.open && status.isConnected) {
-            status.textContent = String(error?.message || error);
+        if (entry.isDirectory) {
+            const reason = folderSizeUnavailable(entry);
+            if (reason) {
+                contents.textContent = reason;
+            } else {
+                try {
+                    const { files, folders } = await invoke('folder_contents', { path: entry.path });
+                    const total = folders + files;
+                    const count = (value, name) => `${value.toLocaleString()} ${name}${value === 1 ? '' : 's'}`;
+                    contents.textContent = `${count(folders, 'folder')}, ${count(files, 'file')} (${count(total, 'item')})`;
+                } catch {
+                    contents.textContent = 'Unknown';
+                }
+            }
         }
+    } catch (error) {
+        status.textContent = String(error?.message || error);
     }
 }
 
-function showProperties(trigger) {
-    const tab = activeTab();
+function showProperties() {
+    const source = activeTab();
     if (propertiesButton.disabled || document.querySelector('dialog[open]')) return;
-    const selectedByPath = new Map(tab.entries.filter(entry => tab.selected.has(entry.path))
-        .map(entry => [entry.path, entry]));
-    const entries = tab.visiblePaths.filter(path => selectedByPath.has(path)).map(path => selectedByPath.get(path));
-    const content = document.createElement('div');
-    propertiesBody.replaceChildren(content);
-    let showEntry = () => void renderProperties(content, entries[0], tab.path);
-    if (entries.length > 1) {
-        let index = 0;
-        const controls = document.createElement('div');
-        controls.className = 'tauri-properties-pages';
-        const previous = document.createElement('button');
-        const next = document.createElement('button');
-        previous.type = next.type = 'button';
-        previous.textContent = 'Previous';
-        next.textContent = 'Next';
-        const position = document.createElement('span');
-        position.setAttribute('role', 'status');
-        controls.append(previous, position, next);
-        propertiesBody.prepend(controls);
-        showEntry = () => {
-            previous.disabled = index === 0;
-            next.disabled = index === entries.length - 1;
-            position.textContent = `Item ${index + 1} of ${entries.length}`;
-            void renderProperties(content, entries[index], tab.path);
-        };
-        previous.addEventListener('click', () => {
-            index--;
-            showEntry();
-            if (previous.disabled) next.focus();
-        });
-        next.addEventListener('click', () => {
-            index++;
-            showEntry();
-            if (next.disabled) previous.focus();
-        });
+    if (tabs.length >= MAX_TABS) { showMessage(`At most ${MAX_TABS} tabs can be open.`); return; }
+    const selected = new Set(source.selected);
+    const byPath = new Map(source.entries.filter(entry => selected.has(entry.path)).map(entry => [entry.path, entry]));
+    const entries = source.visiblePaths.filter(path => byPath.has(path)).map(path => byPath.get(path));
+    const panel = document.createElement('section');
+    panel.className = 'tauri-properties-view';
+    panel.setAttribute('aria-label', 'Properties');
+    const heading = document.createElement('h2');
+    heading.textContent = 'Properties';
+    panel.append(heading);
+
+    rememberView();
+    const tab = newTab(PROPERTIES_LOCATION);
+    tab.status = 'ready';
+    tab.propertiesView = panel;
+    tabs.push(tab);
+    activeTabId = tab.id;
+    renderActiveTab();
+    focusActiveTab();
+    for (const entry of entries.length ? entries : [null]) {
+        const content = document.createElement('article');
+        content.className = 'tauri-properties-body';
+        panel.append(content);
+        void renderProperties(content, entry, source.path);
     }
-    propertiesDialog.showModal();
-    propertiesDialog.addEventListener('close', () => {
-        propertiesBody.replaceChildren();
-        trigger.focus({ preventScroll: true });
-    }, { once: true });
-    showEntry();
 }
 
 function updateViewControls() {
@@ -2865,6 +2999,21 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
         renderBreadcrumbs(tab.path);
     }
     updateActionButtons();
+    if (tab.path === PROPERTIES_LOCATION && tab.propertiesView) {
+        if (main.firstElementChild !== tab.propertiesView) {
+            nativeIconObserver?.disconnect();
+            previewObserver?.disconnect();
+            disconnectFolderSizeCards();
+            main.replaceChildren(tab.propertiesView);
+            main.scrollTop = tab.scrollTop;
+            for (const status of tab.propertiesView.querySelectorAll('[role="status"]')) {
+                if (folderSizeTargets.has(status)) folderSizeQueue.add(status);
+            }
+            void scanFolderSizes();
+        }
+        if (!preserveStatus) showMessage('');
+        return;
+    }
     if (tab.path === NETWORK_LOCATION && tab.status === 'ready') {
         if (main.firstElementChild !== networkView) {
             nativeIconObserver?.disconnect();
@@ -3169,6 +3318,7 @@ async function loadDirectory(tab, path, options = {}) {
         tab.entries = listing.entries.map(entry => ({ ...entry, previewGeneration: generation }));
         tab.failures = listing.failures;
         tab.status = 'ready';
+        if (path !== PROPERTIES_LOCATION) tab.propertiesView = null;
         tab.navigationFallback = null;
 
         if (addHistory && tab.history[tab.historyIndex] !== path) {
@@ -3569,7 +3719,7 @@ function navigate(path) {
 
 async function refreshDirectory() {
     const tab = activeTab();
-    if (!tab?.path) return;
+    if (!tab?.path || tab.path === PROPERTIES_LOCATION) return;
     const path = tab.path;
     const requestId = tab.requestId + 1;
     const hadFileFocus = main.contains(document.activeElement) && document.activeElement.matches('.tauri-entry');
@@ -3596,6 +3746,7 @@ function newTab(path, saved = null) {
 }
 
 function createTab(path) {
+    if (path === PROPERTIES_LOCATION) path = homePath;
     const existing = isUtilityLocation(path) && tabs.find(tab => tab.path === path);
     if (existing) {
         activateTab(existing.id);
@@ -3674,7 +3825,8 @@ async function navigateUp() {
 }
 
 function canNavigateUp(tab) {
-    if (!validSessionPath(tab?.path) || tab.status === 'loading') return false;
+    if (!validBrowsePath(tab?.path) || tab.status === 'loading') return false;
+    if (providerURL(tab.path)) return breadcrumbPaths(tab.path).length > 1;
     if (tab.path.startsWith('/')) return /[^/]/.test(tab.path);
     const path = tab.path.replace(/[\\/]+$/, '');
     return !/^[a-z]:$/i.test(path) && !/^\\\\[^\\/]+[\\/][^\\/]+$/.test(path);
@@ -4078,6 +4230,8 @@ async function submitDelete(event) {
     finishDelete(session, { phase: 'finished', result });
 }
 
+let draggingOutsideApp = false;
+
 async function start() {
     try {
         homePath = await invoke('home_directory');
@@ -4091,7 +4245,7 @@ async function start() {
             listen: window.sfmBridge.onExternalFileDrag,
             getPayload(entries) {
                 const tab = activeTab();
-                return copySupported && tab?.status === 'ready' && !tab.search && !tab.busy && !document.querySelector('dialog[open]')
+                return !draggingOutsideApp && tab?.status === 'ready' && !tab.search && !tab.busy && !document.querySelector('dialog[open]')
                     ? { tab, path: tab.path, requestId: tab.requestId, entries, external: true } : null;
             },
             resolveTarget: fileDropTarget,
@@ -4214,7 +4368,7 @@ installDragSelection({
 });
 function startFileDrag(card) {
     const tab = activeTab();
-    if (!copySupported || tab?.status !== 'ready' || tab.search || tab.busy || !card.isConnected
+    if (tab?.status !== 'ready' || tab.search || tab.busy || !card.isConnected
         || document.querySelector('dialog[open]')) return null;
     const entry = tab.entries.find(item => item.path === card.dataset.path);
     if (!entry || entry.isLossy) return null;
@@ -4227,10 +4381,10 @@ function startFileDrag(card) {
 
 function fileDropTarget(node, payload, mode) {
     const { tab, path, requestId, entries } = payload;
-    if (!node || activeTab() !== tab || !ownsRequest(tab, path, requestId) || isOnUnavailableDevice(path)
-        || (mode === 'move' && !deleteSupported)) return null;
+    if (!node || activeTab() !== tab || !ownsRequest(tab, path, requestId) || isOnUnavailableDevice(path)) return null;
     const workspace = node.closest('.tauri-workspace-shortcuts');
-    if (workspace) return payload.external ? null : { element: workspace, action: 'workspace' };
+    if (workspace) return { element: workspace, action: 'workspace' };
+    if (!copySupported || (mode === 'move' && !deleteSupported)) return null;
     const element = node.closest('.tauri-entry, .tauri-tab, .tauri-place[data-path]');
     let destination;
     if (element?.matches('.tauri-entry')) {
@@ -4255,9 +4409,33 @@ function fileDropTarget(node, payload, mode) {
     return { element: element || main, path: destination };
 }
 
+async function addExternalDropToWorkspace({ tab, path, requestId, entries }) {
+    if (entries.length > 256) {
+        showMessage('Drop up to 256 items at a time to add Workspace shortcuts.');
+        return;
+    }
+    const items = [];
+    let skipped = 0;
+    const ownsDrop = () => activeTab() === tab && ownsRequest(tab, path, requestId);
+    for (const entry of entries) {
+        if (!ownsDrop()) return;
+        try {
+            const item = await invoke('entry_properties', { path: entry.path });
+            if (item?.path !== entry.path || item.isLossy || !item.name) skipped++;
+            else items.push(item);
+        } catch {
+            skipped++;
+        }
+    }
+    if (!ownsDrop()) return;
+    addToWorkspace(tab, items, false);
+    if (skipped) showMessage(`Could not add ${skipped} dropped item${skipped === 1 ? '' : 's'} to Workspace.`);
+}
+
 function submitFileDrop(payload, destination, mode, target) {
     if (target?.action === 'workspace') {
-        addToWorkspace(payload.tab, payload.entries);
+        if (payload.external) void addExternalDropToWorkspace(payload);
+        else addToWorkspace(payload.tab, payload.entries);
         return;
     }
     if (waitingTransfers.size >= MAX_WAITING_TRANSFERS) {
@@ -4271,7 +4449,18 @@ installFileDragDrop({
     viewport: main,
     startDrag: startFileDrag,
     resolveTarget: fileDropTarget,
-    drop: submitFileDrop
+    drop: submitFileDrop,
+    async dragOutside(entries) {
+        if (draggingOutsideApp) return;
+        draggingOutsideApp = true;
+        try {
+            await invoke('drag_files_out', { paths: entries.map(entry => entry.path) });
+        } catch (error) {
+            showMessage(`Could not start file drag: ${error?.message || String(error)}`);
+        } finally {
+            draggingOutsideApp = false;
+        }
+    }
 });
 main.addEventListener('scroll', () => closeFileMenu());
 window.addEventListener('resize', () => closeFileMenu());
@@ -4435,7 +4624,7 @@ async function submitLocation(value) {
         try {
             path = await invoke('resolve_mounted_location', { address: value });
             if (request !== completionRequest) return;
-            if (!validSessionPath(path)) throw new Error('Network location is unavailable.');
+            if (!validBrowsePath(path)) throw new Error('Network location is unavailable.');
         } catch (error) {
             if (request === completionRequest) showMessage(String(error?.message || error));
             return;
@@ -4755,8 +4944,8 @@ function renderNetworkShares() {
         open.type = 'button';
         open.textContent = 'Open';
         open.setAttribute('aria-label', `Open ${name.textContent}`);
-        open.title = share.path || 'No filesystem path is available';
-        open.disabled = !validSessionPath(share.path);
+        open.title = share.path || 'No browseable location is available';
+        open.disabled = !validBrowsePath(share.path);
         open.addEventListener('click', () => {
             const tab = tabs.find(tab => tab.path === share.path);
             if (tab) activateTab(tab.id);
@@ -4806,7 +4995,7 @@ networkView.querySelector('form').addEventListener('submit', async event => {
     try {
         const path = await invoke('connect_network', { address });
         status.dataset.state = 'success';
-        status.textContent = validSessionPath(path) ? 'Connected.' : 'Connected. A filesystem path is unavailable.';
+        status.textContent = validBrowsePath(path) ? 'Connected.' : 'Connected. A browseable location is unavailable.';
         scheduleDeviceRefresh();
     } catch (error) {
         status.dataset.state = 'error';
@@ -5067,13 +5256,13 @@ document.querySelector('[data-action="forward"]').addEventListener('click', () =
 document.querySelector('[data-action="new-tab"]').addEventListener('click', () => createTab(activeTab()?.path || homePath));
 document.querySelector('[data-action="new-folder"]').addEventListener('click', createFolder);
 document.querySelector('[data-action="rename"]').addEventListener('click', renameSelected);
-propertiesButton.addEventListener('click', () => void showProperties(propertiesButton));
+propertiesButton.addEventListener('click', showProperties);
 propertiesMenu.addEventListener('click', event => {
     event.stopPropagation();
     if (propertiesButton.disabled) return;
     const menu = propertiesMenu.closest('.menu-item');
     menu.classList.remove('open');
-    void showProperties(menu);
+    showProperties();
 });
 openFolderInTabMenu.addEventListener('click', event => {
     event.stopPropagation();

@@ -1448,10 +1448,17 @@ test('sorting retains folder and hidden partitions in grouped and plain views', 
         path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
     }));
     await page.addInitScript(() => {
-        if (!localStorage.getItem('sfm.view.listColumns')) {
-            localStorage.setItem('sfm.view.listColumns', JSON.stringify(['name', 'size', 'mtime', 'ctime', 'atime']));
-        }
-        window.__TAURI__ = { core: { invoke: async command => {
+        const configKey = 'native-view-config';
+        const config = JSON.parse(sessionStorage.getItem(configKey) || 'null') || {
+            'sfm.view.listColumns': JSON.stringify(['name', 'size', 'mtime', 'ctime', 'atime'])
+        };
+        window.__TAURI__ = { core: { invoke: async (command, args) => {
+            if (command === 'load_config') return config;
+            if (command === 'save_config') {
+                config[args.key] = args.value;
+                sessionStorage.setItem(configKey, JSON.stringify(config));
+                return;
+            }
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
             if (command === 'user_places') return [];
@@ -1488,9 +1495,10 @@ test('sorting retains folder and hidden partitions in grouped and plain views', 
     await expect(names).toHaveText(['B folder', 'A folder', 'A file', 'Z file', '.hidden']);
     await page.getByRole('button', { name: 'Sort by Accessed, ascending', exact: true }).click();
     await expect(names).toHaveText(['A folder', 'B folder', 'A file', 'Z file', '.hidden']);
-    await expect.poll(() => page.evaluate(() => localStorage.getItem('sfm.view.sort'))).toBe('atime:desc');
+    await expect.poll(() => page.evaluate(() => JSON.parse(sessionStorage.getItem('native-view-config'))['sfm.view.sort'])).toBe('atime:desc');
     await page.reload();
     await expectToolbarViewOption(page, 'Sort By', 'atime:desc');
+    await expectToolbarViewOption(page, 'Group By', 'Type');
     await expect(names).toHaveText(['A folder', 'B folder', 'A file', 'Z file', '.hidden']);
     await page.getByRole('button', { name: /^Sort by Name/ }).click();
     await expectToolbarViewOption(page, 'Sort By', 'name:asc');
@@ -1764,6 +1772,8 @@ async function installFileDragFixture(page, name = 'Alpha') {
         };
         window.dragTransferCalls = [];
         window.dragTransferChannels = [];
+        window.outgoingDrags = [];
+        window.droppedProperties = [];
         const root = '/home/test';
         const rootEntries = [
             { name, path: `${root}/Alpha` },
@@ -1777,9 +1787,18 @@ async function installFileDragFixture(page, name = 'Alpha') {
             if (command === 'copy_supported' || command === 'delete_supported') return true;
             if (command === 'user_places') return [{ name: 'Drop place', path: '/place' }];
             if (command === 'list_directory') return { entries: args.path === root ? rootEntries : [], failures: [] };
+            if (command === 'entry_properties') {
+                window.droppedProperties.push(args.path);
+                if (args.path === '/native/missing') throw new Error('File no longer exists');
+                return { path: args.path, name: args.path.split('/').at(-1), isDirectory: args.path === '/native/folder' };
+            }
             if (command === 'plugin:event|listen') {
                 listeners.set(args.event, args.handler);
                 return args.handler;
+            }
+            if (command === 'drag_files_out') {
+                window.outgoingDrags.push(args.paths);
+                return null;
             }
             if (command === 'start_copy') {
                 const { progress, ...request } = args;
@@ -1978,6 +1997,53 @@ for (const [platform, scale] of [['Linux x86_64', 1], ['Win32', 2]]) {
         await expect.poll(() => page.evaluate(() => window.dragTransferCalls[1]?.destination)).toBe('/home/test/Folder');
     });
 }
+
+test('dragging outside the window hands selected files to the native drag command', async ({ page }) => {
+    await installFileDragFixture(page);
+    const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+    const beta = page.getByRole('button', { name: 'Beta', exact: true });
+    await alpha.click({ modifiers: ['Shift'] });
+    await beta.click({ modifiers: ['Control'] });
+    const box = await alpha.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(box.x + box.width / 2 + 20, box.y + box.height / 2);
+    await expect(page.locator('.tauri-file-drag-ghost')).toBeVisible();
+    expect(await page.evaluate(() => window.outgoingDrags)).toEqual([]);
+    await page.mouse.move(page.viewportSize().width + 5, box.y + box.height / 2);
+    await expect.poll(() => page.evaluate(() => window.outgoingDrags)).toEqual([
+        ['/home/test/Alpha', '/home/test/Beta']
+    ]);
+    await page.mouse.up();
+    await expect(page.locator('.tauri-file-drag-ghost')).toHaveCount(0);
+    expect(await page.evaluate(() => window.dragTransferCalls)).toEqual([]);
+});
+
+test('native Workspace drops create shortcuts using real entry types without copying', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
+    await installFileDragFixture(page);
+    await expect.poll(() => page.evaluate(() => window.nativeDragEvents.has('tauri://drag-drop'))).toBe(true);
+    const workspace = page.locator('.tauri-workspace-shortcuts');
+    const selected = page.getByRole('button', { name: 'Alpha', exact: true });
+    await selected.click({ modifiers: ['Shift'] });
+    const { x, y, width, height } = await workspace.getByRole('button', { name: 'Workspace', exact: true }).boundingBox();
+    const position = { x: x + width / 2, y: y + height / 2 };
+    const paths = ['/native/report.pdf', '/native/folder', '/native/missing', '/native/report.pdf'];
+    await page.evaluate(payload => window.fireNativeDrag('tauri://drag-enter', payload), { position, paths });
+    await expect(workspace).toHaveClass(/tauri-drop-target/);
+    await page.evaluate(payload => window.fireNativeDrag('tauri://drag-drop', payload), { position, paths });
+    await expect(workspace).not.toHaveClass(/tauri-drop-target/);
+    await expect(workspace.locator('.tauri-workspace-place')).toHaveText(['folder', 'report.pdf']);
+    await expect(selected).toHaveAttribute('aria-pressed', 'true');
+    await expect(page.getByText('Could not add 1 dropped item to Workspace.')).toBeVisible();
+    expect(await page.evaluate(() => window.droppedProperties)).toEqual(paths.slice(0, 3));
+    expect(await page.evaluate(() => window.dragTransferCalls)).toEqual([]);
+    const shortcuts = await page.evaluate(() => JSON.parse(localStorage.getItem('sfm.workspace.v1')));
+    expect(shortcuts).toEqual([
+        { path: '/native/folder', name: 'folder', isDirectory: true },
+        { path: '/native/report.pdf', name: 'report.pdf', isDirectory: false }
+    ]);
+});
 
 test('directory watches share a snapshot, preserve cards, and ignore a stale listing after navigation', async ({ page }) => {
     await page.addInitScript(() => {
@@ -3086,6 +3152,43 @@ test('view preferences preserve selection, persist per-view columns/sizes and sy
     await expect(dialog).not.toBeVisible();
 });
 
+for (const accept of [false, true]) {
+    test(`Electron settings import ${accept ? 'applies on confirmation' : 'preserves current preferences when declined'}`, async ({ page }) => {
+        const origin = 'http://127.0.0.1:4173';
+        await page.route(`${origin}/**`, route => route.fulfill({
+            path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
+        }));
+        await page.addInitScript(() => {
+            const key = 'import-test-config';
+            const settings = JSON.parse(sessionStorage.getItem(key) || '{"sfm.view.theme":"light"}');
+            window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+                if (command === 'home_directory') return '/home/test';
+                if (command === 'filesystem_root') return '/';
+                if (command === 'load_config') return settings;
+                if (command === 'electron_import_available') return true;
+                if (command === 'resolve_electron_import') {
+                    settings['sfm.import.electron'] = 'true';
+                    if (args.accept) settings['sfm.view.theme'] = 'modern-dark';
+                    sessionStorage.setItem(key, JSON.stringify(settings));
+                    return settings;
+                }
+                if (command === 'list_directory') return { entries: [], failures: [] };
+                return null;
+            } } };
+        });
+        await page.goto(`${origin}/renderer/index.html`);
+        const dialog = page.getByRole('dialog', { name: 'Import Electron settings?' });
+        await expect(dialog).toBeVisible();
+        expect(await page.evaluate(() => sessionStorage.getItem('import-test-config'))).toBeNull();
+        await dialog.getByRole('button', { name: accept ? 'Import Settings' : 'Keep Current Settings' }).click();
+        await expect(page.locator('html')).toHaveAttribute('data-theme', accept ? 'modern-dark' : 'light');
+        await page.reload();
+        await expect(page.getByText('This folder is empty')).toBeVisible();
+        await expect(dialog).toBeHidden();
+        await expect(page.locator('html')).toHaveAttribute('data-theme', accept ? 'modern-dark' : 'light');
+    });
+}
+
 test('File Settings opens one tab and persists view preferences', async ({ page }) => {
     await keyboardFixture(page);
     const item = page.locator('[data-action="settings"]');
@@ -3107,8 +3210,12 @@ test('File Settings opens one tab and persists view preferences', async ({ page 
     await settings.getByLabel('Group By').selectOption('Type');
     await settings.getByLabel('Sort By').selectOption('type');
     await settings.getByLabel('Sort Direction').selectOption('asc');
+    const activeSettingsTab = page.getByRole('tab', { name: 'Settings', selected: true });
+    const visibleTabBounds = await activeSettingsTab.boundingBox();
     await settings.getByLabel('Show Tab Toolbar').uncheck();
     await expect(page.locator('.tab-content-toolbar')).toBeHidden();
+    expect(await activeSettingsTab.boundingBox()).toEqual(visibleTabBounds);
+    await expect(page.locator('.tauri-workspace > .main')).toHaveCSS('margin-top', '8px');
     await settings.getByLabel('Show Remote Folder Sizes').check();
     await settings.getByLabel('Ctrl+Wheel Resize Icons').uncheck();
     await settings.getByLabel('Theme').selectOption('modern-dark');
@@ -3133,6 +3240,7 @@ test('File Settings opens one tab and persists view preferences', async ({ page 
     await expect(page.locator('.tab-content-toolbar')).toBeHidden();
     await settings.getByLabel('Show Tab Toolbar').check();
     await expect(page.locator('.tab-content-toolbar')).toBeVisible();
+    await expect(page.locator('.tauri-workspace > .main')).toHaveCSS('margin-top', '0px');
 });
 
 test('Show Remote Folder Sizes enables scanning for visible remote folders', async ({ page }) => {
@@ -3223,6 +3331,10 @@ async function keyboardFixture(page, delayFolderSizes = false) {
             if (command === 'delete_supported' || command === 'copy_supported') return true;
             if (command === 'list_directory') {
                 window.listCalls.push(args.path);
+                if (args.path === 'dav://server/share') return { entries: [
+                    { name: 'Nested folder', path: 'dav://server/share/Nested%20folder', isDirectory: true }
+                ], failures: [] };
+                if (args.path === 'dav://server/share/unavailable') throw new Error('Share unavailable');
                 return { entries: args.path === '/home/test' ? [
                     ...['Folder A', 'Folder B'].map(name => ({ name, path: `/home/test/${name}`, isDirectory: true, contentType: 'inode/directory' })),
                     ...Array.from({ length: 8 }, (_, i) => ({
@@ -3284,6 +3396,12 @@ async function keyboardFixture(page, delayFolderSizes = false) {
                 if (window.delayOpen) return new Promise((resolve, reject) => { window.failOpen = reject; });
                 return null;
             }
+            if (command === 'folder_contents') return { files: 8, folders: 2 };
+            if (command === 'set_entry_executable') {
+                window.executableRequest = args;
+                if (!args.executable) throw new Error('Permission denied');
+                return { unixPermissions: { mode: 0o751, uid: 1000, gid: 1001 } };
+            }
             if (command === 'entry_properties') {
                 return { name: 'test', path: args.path, isDirectory: true, isReadable: true, isWritable: false };
             }
@@ -3294,12 +3412,21 @@ async function keyboardFixture(page, delayFolderSizes = false) {
             }
             if (command === 'resolve_mounted_location') {
                 if (args.address === 'smb://server/share') return '/run/user/1000/gvfs/smb-share:server=server,share=share';
+                if (args.address.startsWith('dav://')) return args.address;
                 return new Promise(resolve => { window.finishMount = resolve; });
+            }
+            if (command === 'parent_directory' && args.path === 'dav://server/share/Nested%20folder') {
+                return 'dav://server/share';
             }
             if (command === 'folder_size') {
                 window.folderSizeCalls.push(args.path);
+                window.folderSizeRequest = args;
                 if (delayFolderSizes) return new Promise(resolve => { window.finishFolderSize = resolve; });
                 return 2048;
+            }
+            if (command === 'cancel_folder_size') {
+                window.cancelledFolderSize = args.id;
+                return null;
             }
             if (command === 'start_copy') { window.copiedSources = args.sources; return '10'; }
             return null;
@@ -3348,6 +3475,35 @@ test('location editing replaces breadcrumbs and completes paths without stale op
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(mounted);
     await page.evaluate(() => window.finishMount('/stale-mount'));
     expect(await page.evaluate(() => window.listCalls)).not.toContain('/stale-mount');
+});
+
+test('provider URI navigation browses child folders and preserves history on failure', async ({ page }) => {
+    await keyboardFixture(page);
+    const location = page.getByRole('combobox', { name: 'Location', exact: true });
+    const enterLocation = async value => {
+        await page.keyboard.press('Control+l');
+        await location.fill(value);
+        await location.press('Enter');
+    };
+    const card = page.locator('.tauri-entry').filter({ hasText: 'Nested folder' });
+    const activeTab = page.getByRole('tab', { selected: true });
+    const root = 'dav://server/share';
+    const child = root + '/Nested%20folder';
+    await enterLocation(root);
+    await expect(card).toBeVisible();
+    await card.dblclick();
+    await expect(activeTab).toHaveAccessibleName(child);
+    await expect(page.locator('.breadcrumbs').getByRole('button', { name: 'Nested folder' })).toBeVisible();
+    await page.getByRole('button', { name: 'Up One Level' }).click();
+    await expect(card).toBeVisible();
+    await page.getByRole('button', { name: 'Back', exact: true }).click();
+    await expect(activeTab).toHaveAccessibleName(child);
+    await page.getByRole('button', { name: 'Forward', exact: true }).click();
+    await expect(card).toBeVisible();
+    await enterLocation(root + '/unavailable');
+    await expect(page.getByText('Share unavailable', { exact: false })).toBeVisible();
+    await expect(activeTab).toHaveAccessibleName(root);
+    await expect(card).toBeVisible();
 });
 
 test('grid arrows follow rows; grouped ranges contract and Ctrl navigation only changes focus', async ({ page }) => {
@@ -3592,41 +3748,69 @@ test('single-click targets and keyboard open files once; stale open errors stay 
     expect(await page.evaluate(() => window.opens.length)).toBe(5);
 });
 
-test('Properties shows the current folder or selected entry and restores focus', async ({ page }) => {
+test('Properties opens a tab with folder contents, selected entries, and executable permissions', async ({ page }) => {
     await keyboardFixture(page);
     const toolbar = page.locator('.tauri-properties');
-    const dialog = page.getByRole('dialog', { name: 'Properties', exact: true });
+    const properties = page.getByRole('region', { name: 'Properties', exact: true });
     const menu = page.locator('.menu-item').filter({ has: page.locator('[data-action="properties"]') });
+    const closeProperties = () => page.getByRole('button', { name: 'Close Properties tab', exact: true }).click();
+
     await menu.click();
     await menu.getByRole('button', { name: 'Properties', exact: true }).press('Enter');
-    await expect(dialog).toBeVisible();
-    await expect(dialog.locator('dd')).toContainText(['/home/test', 'Folder']);
-    await expect(dialog.getByText('Mode', { exact: true })).toHaveCount(0);
-    await expect(dialog.getByRole('status')).toHaveText('2.0 kB');
+    await expect(page.getByRole('tab', { name: 'Properties', selected: true })).toBeFocused();
+    await expect(properties.locator('dd')).toContainText(['/home/test', 'Folder', '2 folders, 8 files (10 items)']);
+    await expect(properties.getByRole('status')).toHaveText('2.0 kB');
     expect(await page.evaluate(() => window.folderSizeCalls)).toContain('/home/test');
-    await page.keyboard.press('Escape');
-    await expect(menu).toBeFocused();
+    await properties.getByRole('button', { name: 'Open With…', exact: true }).click();
+    expect(await page.evaluate(() => window.otherAppPath)).toBe('/home/test');
+    await closeProperties();
+    await expect(page.getByRole('tab', { name: '/home/test', selected: true })).toBeFocused();
 
-    const file = page.getByRole('button', { name: 'File 0.txt', exact: true });
-    await file.click({ position: { x: 2, y: 2 } });
-    await toolbar.click();
-    await expect(dialog.locator('dd')).toContainText(['File 0.txt', '/home/test/File 0.txt', 'text/plain', '0 bytes']);
-    await expect(dialog.locator('dt').filter({ hasText: /^(Owner|Group|Others|Mode)/ }))
-        .toHaveText(['Owner (UID 1000)', 'Group (GID 1001)', 'Others', 'Mode']);
-    await expect(dialog.locator('dd').filter({ hasText: /^(Read, Write|Read|No access|0640)$/ }))
-        .toHaveText(['Read, Write', 'Read', 'No access', '0640']);
-    await expect(dialog.getByRole('status')).toHaveCount(0);
-    await dialog.getByRole('button', { name: 'Close', exact: true }).click();
-    await expect(toolbar).toBeFocused();
+    await page.getByRole('button', { name: 'File 0.txt', exact: true }).click({ modifiers: ['Shift'] });
     await page.getByRole('button', { name: 'File 1.txt', exact: true }).click({ modifiers: ['Control'] });
     await toolbar.click();
-    await expect(dialog.getByRole('status')).toHaveText('Item 1 of 2');
-    await expect(dialog.locator('dd').first()).toHaveText('File 0.txt');
-    await dialog.getByRole('button', { name: 'Next', exact: true }).click();
-    await expect(dialog.getByRole('status')).toHaveText('Item 2 of 2');
-    await expect(dialog.locator('dd').first()).toHaveText('File 1.txt');
-    await dialog.getByRole('button', { name: 'Previous', exact: true }).click();
-    await expect(dialog.locator('dd').first()).toHaveText('File 0.txt');
+    const cards = properties.getByRole('article');
+    await expect(cards).toHaveCount(2);
+    const first = cards.first();
+    await expect(first.locator('dd')).toContainText(['File 0.txt', '/home/test/File 0.txt', 'text/plain', '1 file', '0 bytes']);
+    await expect(cards.last().locator('dd').first()).toHaveText('File 1.txt');
+    await expect(first.getByRole('heading', { name: 'Permissions' })).toBeVisible();
+    await first.getByRole('button', { name: 'Open With…', exact: true }).click();
+    expect(await page.evaluate(() => window.otherAppPath)).toBe('/home/test/File 0.txt');
+    const executable = first.getByRole('checkbox', { name: 'Allow executing file as program' });
+    await expect(executable).not.toBeChecked();
+    await executable.check();
+    await expect(first.getByText('0751', { exact: true })).toBeVisible();
+    expect(await page.evaluate(() => window.executableRequest)).toEqual({
+        path: '/home/test/File 0.txt', executable: true
+    });
+    await executable.click();
+    await expect(first.getByRole('status')).toHaveText('Could not change permissions: Permission denied');
+    await expect(executable).toBeChecked();
+    await page.getByRole('tab', { name: '/home/test', exact: true }).click();
+    await expect(page.locator('.tauri-entry[aria-pressed="true"]')).toHaveCount(2);
+    await page.getByRole('tab', { name: 'Properties', exact: true }).click();
+    await expect(cards).toHaveCount(2);
+    await closeProperties();
+    await expect(page.getByRole('tab', { name: '/home/test', selected: true })).toBeFocused();
+});
+
+test('Properties can cancel and recalculate folder size without showing a late result', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('sfm.view.gridColumns', '["name"]'));
+    await keyboardFixture(page, true);
+    await page.locator('.tauri-properties').click();
+    const properties = page.getByRole('region', { name: 'Properties', exact: true });
+    await expect.poll(() => page.evaluate(() => window.folderSizeRequest?.path)).toBe('/home/test');
+    const firstId = await page.evaluate(() => window.folderSizeRequest.id);
+    await properties.getByRole('button', { name: 'Cancel size calculation' }).click();
+    await expect.poll(() => page.evaluate(() => window.cancelledFolderSize)).toBe(firstId);
+    await page.evaluate(() => window.finishFolderSize(1024));
+    await expect(properties.getByRole('status')).toHaveText('Calculation cancelled');
+    await properties.getByRole('button', { name: 'Recalculate size' }).click();
+    await expect.poll(() => page.evaluate(() => window.folderSizeRequest.id)).not.toBe(firstId);
+    await page.evaluate(() => window.finishFolderSize(2048));
+    await expect(properties.getByRole('status')).toHaveText('2.0 kB');
+    await expect(properties.getByRole('button', { name: 'Cancel size calculation' })).toBeHidden();
 });
 
 test('a selected folder opens in a new tab from the menu or keyboard', async ({ page }) => {
