@@ -209,7 +209,7 @@ function validSessionPath(value) {
 
 function providerURL(value) {
     if (typeof value !== 'string' || value.length > 65536 || value.includes('\0')
-        || !/^(?:smb|sftp|ftp|ftps|afp|davs?|mtp):\/\//i.test(value) || !URL.canParse(value)) return null;
+        || !/^(?:smb|sftp|ftp|ftps|afp|nfs|davs?|mtp):\/\//i.test(value) || !URL.canParse(value)) return null;
     const url = new URL(value);
     return url.hostname && !url.password && !value.includes('?') && !value.includes('#') ? url : null;
 }
@@ -4264,7 +4264,7 @@ async function start() {
                 }
             }
         });
-        void refreshDevices();
+        void refreshDevices().then(() => reconnectNetworkProfiles(readNetworkProfiles()));
         renderSidebar();
         restoreSession();
         invoke('recent_supported').then(supported => {
@@ -4922,7 +4922,7 @@ function openViewPreferences() {
     applyViewPreferences(); viewDialog.showModal(); updateActionButtons(); themeSelect.focus();
 }
 function renderNetworkShares() {
-    const list = networkView.querySelector('.tauri-network-shares');
+    const list = networkView.querySelector('.tauri-mounted-shares');
     const shares = devices.filter(device => device.kind === 'network' && device.mounted);
     networkView.querySelector('.tauri-network-empty').hidden = shares.length > 0;
     list.replaceChildren();
@@ -4935,10 +4935,13 @@ function renderNetworkShares() {
         name.textContent = deviceDisplayName(share);
         details.className = 'tauri-network-share-details';
         details.append(name);
-        if (endpoint?.host) {
+        const location = endpoint?.host
+            ? `${endpoint.protocol}//${endpoint.host}${endpoint.pathname}`
+            : share.rootPath || share.path;
+        if (location) {
             const address = document.createElement('span');
-            address.textContent = `${endpoint.protocol}//${endpoint.host}${endpoint.pathname}`;
-            address.title = address.textContent;
+            address.textContent = location;
+            address.title = location;
             details.append(address);
         }
         open.type = 'button';
@@ -4974,34 +4977,149 @@ function openNetwork() {
     focusActiveTab();
 }
 
-networkView.querySelector('form').addEventListener('submit', async event => {
+const networkForm = networkView.querySelector('form');
+const networkAddress = networkForm.elements.server;
+const networkProtocol = networkForm.elements.protocol;
+const networkUsername = networkForm.elements.username;
+const networkPassword = networkForm.elements.password;
+const networkSshKey = networkView.querySelector('#tauri-network-ssh-key');
+const saveNetworkConnection = networkForm.elements.saveConnection;
+const autoReconnect = networkForm.elements.autoReconnect;
+const networkProfilesKey = 'sfm.network.profiles';
+function readNetworkProfiles() {
+    try {
+        const profiles = JSON.parse(configValue(networkProfilesKey) ?? '{}');
+        return new Map(Array.isArray(profiles)
+            ? profiles.map(address => [address, false])
+            : Object.entries(profiles));
+    } catch {
+        return new Map();
+    }
+}
+
+function saveNetworkProfiles(profiles) {
+    return new Promise((resolve, reject) => {
+        setConfigValue(networkProfilesKey, JSON.stringify(Object.fromEntries(profiles)), reject, resolve);
+    });
+}
+
+let networkReconnectQueue = Promise.resolve();
+function reconnectNetworkProfiles(profiles) {
+    networkReconnectQueue = networkReconnectQueue.then(async () => {
+        let failures = 0;
+        for (const [address, reconnect] of profiles) {
+            if (reconnect !== true || !validBrowsePath(address)) continue;
+            try {
+                await invoke('connect_network', { address, reconnect: true });
+                scheduleDeviceRefresh();
+            } catch {
+                failures++;
+            }
+        }
+        await refreshDevices();
+        return failures;
+    });
+    return networkReconnectQueue;
+}
+
+function updateNetworkOptions(pending = false) {
+    networkAddress.readOnly = pending;
+    networkProtocol.disabled = pending;
+    networkUsername.disabled = pending || networkProtocol.value === 'nfs';
+    networkPassword.disabled = pending || ['nfs', 'sftp'].includes(networkProtocol.value);
+    networkPassword.closest('label').hidden = ['nfs', 'sftp'].includes(networkProtocol.value);
+    networkSshKey.hidden = networkProtocol.value !== 'sftp';
+    saveNetworkConnection.disabled = pending;
+    autoReconnect.disabled = pending || !saveNetworkConnection.checked;
+    if (!saveNetworkConnection.checked) autoReconnect.checked = false;
+}
+
+saveNetworkConnection.addEventListener('change', () => updateNetworkOptions());
+networkProtocol.addEventListener('change', () => {
+    networkAddress.placeholder = {
+        smb: 'server/share', sftp: 'server:2222/folder', afp: 'server/volume',
+        ftp: 'server/folder', nfs: 'server/export', davs: 'server/files', dav: 'server/files'
+    }[networkProtocol.value];
+    updateNetworkOptions();
+});
+
+networkView.querySelector('.tauri-import-network').addEventListener('click', async event => {
+    const button = event.currentTarget;
+    const status = networkView.querySelector('.tauri-network-import-status');
+    button.disabled = true;
+    try {
+        const imported = Object.entries(await invoke('import_electron_network'));
+        const profiles = readNetworkProfiles();
+        const updated = imported.filter(([address, reconnect]) => profiles.get(address) !== reconnect);
+        if (updated.length) {
+            await saveNetworkProfiles(new Map([...profiles, ...updated]));
+        }
+        status.textContent = imported.length ? 'Applying network settings…' : 'No saved network connections to import.';
+        const failures = await reconnectNetworkProfiles(imported);
+        if (imported.length) {
+            status.textContent = failures
+                ? `Network settings applied. Could not reconnect ${failures} connection${failures === 1 ? '' : 's'}.`
+                : 'Network settings applied.';
+        }
+    } catch (error) {
+        status.textContent = `Could not import connections: ${error?.message || String(error)}`;
+    } finally {
+        button.disabled = false;
+    }
+});
+
+networkForm.addEventListener('submit', async event => {
     event.preventDefault();
     const form = event.currentTarget;
-    const input = form.querySelector('input');
-    const button = form.querySelector('button');
+    const button = form.querySelector('button[type="submit"]');
     const status = networkView.querySelector('.tauri-network-status');
     if (button.disabled) return;
-    const address = input.value.trim();
-    if (!address) {
+    const server = networkAddress.value.trim();
+    if (!server) {
         status.dataset.state = 'error';
         status.textContent = 'Enter a server address.';
-        input.focus();
+        networkAddress.focus();
         return;
     }
-    input.readOnly = true;
+    const username = networkUsername.value.trim();
+    let address;
+    try {
+        const uri = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(server) ? server : `${networkProtocol.value}://${server}`);
+        if (uri.protocol === 'nfs:') uri.username = '';
+        else if (username && !networkUsername.disabled) uri.username = encodeURIComponent(username);
+        address = uri.href;
+    } catch {
+        status.dataset.state = 'error';
+        status.textContent = 'Enter a valid server address and username.';
+        networkAddress.focus();
+        return;
+    }
+    updateNetworkOptions(true);
     button.disabled = true;
     status.dataset.state = 'pending';
     status.textContent = 'Connecting…';
     try {
-        const path = await invoke('connect_network', { address });
+        const password = ['nfs:', 'sftp:'].includes(new URL(address).protocol) ? '' : networkPassword.value;
+        const path = await invoke('connect_network', { address, ...(password && { password }) });
+        networkPassword.value = '';
         status.dataset.state = 'success';
         status.textContent = validBrowsePath(path) ? 'Connected.' : 'Connected. A browseable location is unavailable.';
         scheduleDeviceRefresh();
+        const profiles = readNetworkProfiles();
+        if (saveNetworkConnection.checked || profiles.has(address)) {
+            if (saveNetworkConnection.checked) profiles.set(address, autoReconnect.checked);
+            else profiles.delete(address);
+            try {
+                await saveNetworkProfiles(profiles);
+            } catch {
+                status.textContent += ' Could not save the connection settings.';
+            }
+        }
     } catch (error) {
         status.dataset.state = 'error';
         status.textContent = `Could not connect: ${error?.message || String(error)}`;
     } finally {
-        input.readOnly = false;
+        updateNetworkOptions();
         button.disabled = false;
     }
 });
@@ -5011,7 +5129,7 @@ connectMenu.addEventListener('click', event => {
     event.stopPropagation();
     connectMenu.closest('.menu-item').classList.remove('open');
     openNetwork();
-    networkView.querySelector('input').focus();
+    networkAddress.focus();
 });
 connectMenu.addEventListener('keydown', event => {
     if (!['Enter', ' '].includes(event.key)) return;

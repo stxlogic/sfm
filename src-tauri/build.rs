@@ -5,6 +5,7 @@ fn main() {
         "drag_files_out",
         "load_config",
         "electron_import_available",
+        "import_electron_network",
         "resolve_electron_import",
         "save_config",
         "image_preview",

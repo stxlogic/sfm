@@ -959,12 +959,13 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
             if (command === 'list_directory') return { entries: [], failures: [] };
+            if (command === 'import_electron_network') return { 'smb://test/docs': true, 'sftp://manual/folder': false };
             if (command === 'list_devices') return window.mountedShare
                 ? [{ name: 'Documents share', path, kind: 'network', mounted: true, unmountId: 'smb://test/docs' }]
                 : [];
             if (command === 'connect_network') {
-                window.connections.push(args.address);
-                if (window.connections.length === 1) throw new Error('Server unavailable');
+                window.connections.push(args);
+                if (args.address.startsWith('sftp:')) throw new Error('Server unavailable');
                 window.mountedShare = true;
                 return path;
             }
@@ -979,16 +980,60 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await page.getByRole('button', { name: 'Network', exact: true }).click();
     const network = page.getByRole('region', { name: 'Network', exact: true });
     await expect(network).toContainText('No connected shares');
+    const type = network.getByLabel('Connection Type');
+    const server = network.getByLabel('Server Address');
+    await page.setViewportSize({ width: 1440, height: 800 });
+    expect((await network.boundingBox()).width).toBeGreaterThan(1000);
+    const wideType = await type.boundingBox();
+    const wideServer = await server.boundingBox();
+    expect(wideType.y).toBeCloseTo(wideServer.y);
+    expect(wideType.x + wideType.width).toBeLessThan(wideServer.x);
+    await page.setViewportSize({ width: 620, height: 520 });
+    const narrowType = await type.boundingBox();
+    const narrowServer = await server.boundingBox();
+    expect(narrowType.x).toBeCloseTo(narrowServer.x);
+    expect(narrowType.y + narrowType.height).toBeLessThan(narrowServer.y);
+    await page.setViewportSize({ width: 760, height: 520 });
     await page.locator('.menu-item').filter({ has: page.locator('[data-action="connect"]') }).click();
     await page.locator('[data-action="connect"]').press('Enter');
     await expect(page.getByRole('tab', { name: 'Network', exact: true })).toHaveCount(1);
     await expect(network.getByLabel('Server Address')).toBeFocused();
+    await expect(network.getByLabel('Save connection')).toBeChecked();
+    await network.getByLabel('Save connection').uncheck();
+    await expect(network.getByLabel('Reconnect automatically after startup')).toBeDisabled();
+    await network.getByLabel('Save connection').check();
+    await network.getByRole('button', { name: 'Import from Electron' }).click();
+    await expect(network.getByLabel('Network import status')).toHaveText('Network settings applied.');
+    await expect(page.locator('.tauri-device-list').getByRole('button', { name: 'Documents share', exact: true })).toBeVisible();
+    await expect(network.getByText('sftp://manual/folder')).toHaveCount(0);
+    await page.reload();
+    await page.getByLabel('Places').getByRole('button', { name: 'Network', exact: true }).click();
+    await expect(page.locator('.tauri-device-list').getByRole('button', { name: 'Documents share', exact: true })).toBeVisible();
+    await network.getByLabel('Connection Type').selectOption('sftp');
+    await expect(network.getByLabel('Use SSH key authentication')).toBeChecked();
+    await network.getByLabel('Username (optional)').fill('test@example.org');
+    await network.getByLabel('Server Address').fill('test:2222/folder');
+    const connectionStatus = network.getByRole('status', { name: 'Connection status', exact: true });
+    await network.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(connectionStatus).toHaveText('Could not connect: Server unavailable');
+    await network.getByLabel('Connection Type').selectOption('smb');
+    await network.getByLabel('Username (optional)').clear();
     await network.getByLabel('Server Address').fill('smb://test/docs');
+    await network.getByLabel('Password (optional)').fill('fixture-password');
     await network.getByRole('button', { name: 'Connect', exact: true }).click();
-    await expect(network.getByRole('status')).toHaveText('Could not connect: Server unavailable');
-    await network.getByRole('button', { name: 'Connect', exact: true }).click();
-    await expect(network.getByRole('status')).toHaveText('Connected.');
+    await expect(connectionStatus).toHaveText('Connected.');
+    expect(await page.evaluate(() => window.connections)).toEqual([
+        { address: 'smb://test/docs', reconnect: true },
+        { address: 'sftp://test%40example.org@test:2222/folder' },
+        { address: 'smb://test/docs', password: 'fixture-password' }
+    ]);
+    await expect(network.getByLabel('Password (optional)')).toBeEmpty();
+    expect(await page.evaluate(() => JSON.parse(localStorage.getItem('sfm.network.profiles')))).toEqual({
+        'smb://test/docs': false, 'sftp://manual/folder': false
+    });
     await expect(network.getByText('smb://test/docs', { exact: true })).toBeVisible();
+    const shareRow = network.getByRole('listitem').filter({ hasText: 'Documents share' });
+    expect((await shareRow.boundingBox()).height).toBeLessThanOrEqual(40);
     await network.getByRole('button', { name: 'Open Documents share', exact: true }).click();
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/run/user/1000/gvfs/smb-share:server=test,share=docs');
     await expect(page.locator('.breadcrumbs').getByRole('button', { name: 'Documents share', exact: true })).toBeVisible();
@@ -3168,11 +3213,15 @@ for (const accept of [false, true]) {
                 if (command === 'electron_import_available') return true;
                 if (command === 'resolve_electron_import') {
                     settings['sfm.import.electron'] = 'true';
-                    if (args.accept) settings['sfm.view.theme'] = 'modern-dark';
+                    if (args.accept) {
+                        settings['sfm.view.theme'] = 'modern-dark';
+                        settings['sfm.network.profiles'] = '{"smb://test/docs":true}';
+                    }
                     sessionStorage.setItem(key, JSON.stringify(settings));
                     return settings;
                 }
                 if (command === 'list_directory') return { entries: [], failures: [] };
+                if (command === 'connect_network') (window.reconnected ??= []).push(args.address);
                 return null;
             } } };
         });
@@ -3186,6 +3235,7 @@ for (const accept of [false, true]) {
         await expect(page.getByText('This folder is empty')).toBeVisible();
         await expect(dialog).toBeHidden();
         await expect(page.locator('html')).toHaveAttribute('data-theme', accept ? 'modern-dark' : 'light');
+        await expect.poll(() => page.evaluate(() => window.reconnected ?? [])).toEqual(accept ? ['smb://test/docs'] : []);
     });
 }
 

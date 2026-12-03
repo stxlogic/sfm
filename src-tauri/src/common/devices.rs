@@ -142,6 +142,12 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
 
     let mut seen = HashSet::new();
     let mut devices = Vec::new();
+    let network_mounts: HashSet<_> = gio::UnixMountEntry::mounts()
+        .0
+        .iter()
+        .filter(|entry| network_filesystem(&entry.fs_type()))
+        .map(gio::UnixMountEntry::unix_mount_get_mount_path)
+        .collect();
     for mount in monitor.mounts().into_iter().take(128) {
         if mount.is_shadowed() {
             continue;
@@ -151,8 +157,16 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
             continue;
         }
         let scheme = root.uri_scheme();
+        let root_path = root.path();
         let kind = match scheme.as_deref() {
             Some("mtp" | "afc") => "phone",
+            Some("file") | None
+                if root_path
+                    .as_ref()
+                    .is_some_and(|path| network_mounts.contains(path)) =>
+            {
+                "network"
+            }
             Some("file") | None => "disk",
             _ => "network",
         };
@@ -163,8 +177,7 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
         devices.push(Device {
             name: mount.name().to_string(),
             path: mounted_path(&mount).or_else(provider_root),
-            root_path: root
-                .path()
+            root_path: root_path
                 .and_then(|path| path.into_os_string().into_string().ok())
                 .or_else(provider_root),
             kind,
@@ -192,6 +205,14 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
     }
     devices.sort_by_key(|device| device.name.to_lowercase());
     devices
+}
+
+#[cfg(target_os = "linux")]
+fn network_filesystem(filesystem: &str) -> bool {
+    matches!(
+        filesystem,
+        "cifs" | "smb3" | "nfs" | "nfs4" | "sshfs" | "fuse.sshfs" | "davfs" | "fuse.davfs"
+    )
 }
 
 #[cfg(target_os = "linux")]

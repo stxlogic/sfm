@@ -1406,7 +1406,7 @@ fn parse_network_location(address: &str) -> Result<Url, String> {
     let uri = Url::parse(address).map_err(|_| "Invalid network location".to_owned())?;
     if !matches!(
         uri.scheme(),
-        "smb" | "sftp" | "ftp" | "ftps" | "afp" | "dav" | "davs" | "mtp"
+        "smb" | "sftp" | "ftp" | "ftps" | "afp" | "nfs" | "dav" | "davs" | "mtp"
     ) || uri.host_str().is_none()
         || uri.password().is_some()
         || uri.query().is_some()
@@ -1420,29 +1420,60 @@ fn parse_network_location(address: &str) -> Result<Url, String> {
 }
 
 #[tauri::command]
-async fn connect_network(window: WebviewWindow, address: String) -> Result<Option<String>, String> {
+async fn connect_network(
+    window: WebviewWindow,
+    address: String,
+    reconnect: Option<bool>,
+    password: Option<String>,
+) -> Result<Option<String>, String> {
     validate_caller(&window)?;
     let uri = parse_network_location(&address)?;
-    if !matches!(uri.scheme(), "smb" | "sftp") {
-        return Err("Enter an SMB or SFTP address.".into());
+    if uri.scheme() == "mtp" {
+        return Err("Enter a supported server address.".into());
+    }
+    if password.as_ref().is_some_and(|value| value.len() > 4096 || value.contains('\0')) {
+        return Err("Invalid server password.".into());
     }
     #[cfg(target_os = "linux")]
     {
         use gio::prelude::*;
+        let reconnect = reconnect.unwrap_or(false);
         run_device_operation(window, move |parent, sender, permit| {
             let file = gio::File::for_uri(uri.as_str());
-            let operation = gtk::MountOperation::new(Some(&parent));
+            let operation = if reconnect {
+                None
+            } else if let Some(password) = password.filter(|value| !value.is_empty()) {
+                let operation = gio::MountOperation::new();
+                let password = std::cell::Cell::new(Some(password));
+                operation.connect_ask_password(move |operation, _, user, domain, flags| {
+                    if let Some(password) = password.take().filter(|_| {
+                        flags.contains(gio::AskPasswordFlags::NEED_PASSWORD)
+                            && (!flags.contains(gio::AskPasswordFlags::NEED_USERNAME) || !user.is_empty())
+                    }) {
+                        operation.set_username(Some(user));
+                        operation.set_domain(Some(domain));
+                        operation.set_password(Some(&password));
+                        operation.set_password_save(gio::PasswordSave::Never);
+                        operation.reply(gio::MountOperationResult::Handled);
+                    } else {
+                        operation.reply(gio::MountOperationResult::Aborted);
+                    }
+                });
+                Some(operation)
+            } else {
+                Some(gtk::MountOperation::new(Some(&parent)).upcast())
+            };
             let cancellable = gio::Cancellable::new();
             let deadline = cancellable.clone();
             let timeout = gtk::glib::timeout_add_local_once(
-                std::time::Duration::from_secs(60),
+                std::time::Duration::from_secs(if reconnect { 8 } else { 60 }),
                 move || deadline.cancel(),
             );
             let target = file.clone();
             let cancel_mount = cancellable.clone();
             file.mount_enclosing_volume(
                 gio::MountMountFlags::NONE,
-                Some(&operation),
+                operation.as_ref(),
                 Some(&cancel_mount),
                 move |result| {
                     if !cancellable.is_cancelled() {
@@ -2217,7 +2248,8 @@ async fn list_dashboard(
 #[tauri::command]
 fn electron_import_available(window: WebviewWindow) -> Result<bool, String> {
     validate_caller(&window)?;
-    Ok(electron_import().is_some())
+    Ok(electron_import().is_some()
+        || read_electron_network().is_ok_and(|profiles| !profiles.is_empty()))
 }
 
 fn electron_import() -> Option<(common::config::Values, Option<WindowSize>)> {
@@ -2232,6 +2264,104 @@ fn electron_import() -> Option<(common::config::Values, Option<WindowSize>)> {
         })
 }
 
+#[derive(Deserialize)]
+struct ElectronNetworkProfile {
+    #[serde(rename = "type")]
+    protocol: String,
+    server: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    port: u16,
+    #[serde(default)]
+    remote_path: String,
+    #[serde(default)]
+    auto_reconnect: bool,
+}
+
+impl ElectronNetworkProfile {
+    fn address(self) -> Option<String> {
+        let protocol = match self.protocol.as_str() {
+            "ssh" | "sshfs" | "sftp" => "sftp",
+            "smb" | "ftp" | "ftps" | "afp" | "nfs" | "dav" | "davs" => &self.protocol,
+            _ => return None,
+        };
+        let server = self.server.trim();
+        let address = match server.split_once("://") {
+            Some(("ssh" | "sshfs" | "sftp", target)) if protocol == "sftp" => target,
+            Some((scheme, target)) if scheme == protocol => target,
+            Some(_) => return None,
+            None => server,
+        };
+        let mut uri = parse_network_location(&format!("{protocol}://{address}")).ok()?;
+        if !uri.username().is_empty() {
+            return None;
+        }
+        if self.port != 0 && uri.port().is_none() {
+            uri.set_port(Some(self.port)).ok()?;
+        }
+        if uri.path().is_empty() && !self.remote_path.is_empty() {
+            uri.path_segments_mut()
+                .ok()?
+                .extend(self.remote_path.trim_start_matches('/').split('/'));
+        }
+        if (protocol == "smb" && uri.path().trim_matches('/').is_empty())
+            || (protocol == "nfs" && uri.path().is_empty())
+        {
+            return None;
+        }
+        if protocol != "nfs" {
+            uri.set_username(&self.username.trim().replace('%', "%25")).ok()?;
+        }
+        Some(uri.into())
+    }
+}
+
+#[tauri::command]
+fn import_electron_network(window: WebviewWindow) -> Result<common::config::NetworkProfiles, String> {
+    validate_caller(&window)?;
+    read_electron_network()
+}
+
+fn read_electron_network() -> Result<common::config::NetworkProfiles, String> {
+    use std::io::Read;
+
+    let Some(root) = dirs::config_dir() else {
+        return Ok(Default::default());
+    };
+    let mut addresses = common::config::NetworkProfiles::new();
+    for name in [
+        "electron-file-manager",
+        "Electron File Manager",
+        "string-file-manager",
+        "sfm",
+    ] {
+        let file = match std::fs::File::open(root.join(name).join("network.json")) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err("Could not read Electron network settings.".into()),
+        };
+        let mut bytes = Vec::new();
+        file.take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|_| "Could not read Electron network settings.")?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("Electron network settings are too large.".into());
+        }
+        let profiles: Vec<serde_json::Value> = serde_json::from_slice(&bytes)
+            .map_err(|_| "Electron network settings are invalid.")?;
+        for profile in profiles.into_iter().filter_map(|profile| {
+            serde_json::from_value::<ElectronNetworkProfile>(profile).ok()
+        }) {
+            let reconnect = profile.auto_reconnect;
+            if let Some(address) = profile.address() {
+                addresses.entry(address).or_insert(reconnect);
+            }
+        }
+    }
+    Ok(addresses.into_iter().collect())
+}
+
 #[tauri::command]
 fn resolve_electron_import(
     window: WebviewWindow,
@@ -2243,17 +2373,33 @@ fn resolve_electron_import(
         .path()
         .app_config_dir()
         .map_err(|error| error.to_string())?;
-    let (values, size) = if accept {
-        electron_import().ok_or("Electron settings are no longer available.")?
-    } else {
-        (common::config::Values::new(), None)
-    };
     let path = directory.join("settings.json");
     let current = config
         .load(&path, common::config::Values::new())
         .map_err(|error| error.to_string())?;
     if current.contains_key("sfm.import.electron") {
         return Ok(current);
+    }
+    let (mut values, size) = if accept {
+        electron_import().unwrap_or_default()
+    } else {
+        (common::config::Values::new(), None)
+    };
+    if accept {
+        let profiles = read_electron_network().unwrap_or_default();
+        if !profiles.is_empty() {
+            let mut merged = current
+                .get("sfm.network.profiles")
+                .and_then(|value| common::config::network_profiles(value).ok())
+                .unwrap_or_default();
+            for (address, reconnect) in profiles {
+                merged.entry(address).or_insert(reconnect);
+            }
+            values.insert(
+                "sfm.network.profiles".into(),
+                serde_json::to_string(&merged).map_err(|error| error.to_string())?,
+            );
+        }
     }
     if let Some(size) = size {
         size.save(&directory.join("window-size.json"))
@@ -2543,6 +2689,7 @@ fn main() {
             drag_files_out,
             load_config,
             electron_import_available,
+            import_electron_network,
             resolve_electron_import,
             save_config,
             image_preview,
@@ -2598,6 +2745,25 @@ fn main() {
 
 #[cfg(test)]
 mod security_tests {
+    #[test]
+    fn electron_network_import_converts_legacy_ssh_without_credentials() {
+        let profile = serde_json::from_value::<super::ElectronNetworkProfile>(serde_json::json!({
+            "type": "ssh",
+            "server": "server",
+            "port": 2222,
+            "remote_path": "/My Files",
+            "username": "user@example.org",
+            "password": "plaintext",
+            "encrypted_password": "keyring-data",
+            "auto_reconnect": true
+        }))
+        .unwrap();
+        assert_eq!(
+            profile.address().as_deref(),
+            Some("sftp://user%40example.org@server:2222/My%20Files")
+        );
+    }
+
     use super::{
         is_trusted_navigation, is_trusted_navigation_for_mode, validate_entry_name,
         validate_local_path, Url,

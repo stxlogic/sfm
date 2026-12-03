@@ -12,6 +12,7 @@
     "allow-drag-files-out",
     "allow-load-config",
     "allow-electron-import-available",
+    "allow-import-electron-network",
     "allow-resolve-electron-import",
     "allow-save-config",
     "allow-image-preview",

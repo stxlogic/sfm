@@ -7,6 +7,14 @@ use std::{
 };
 
 pub type Values = BTreeMap<String, String>;
+pub type NetworkProfiles = BTreeMap<String, bool>;
+
+pub fn network_profiles(value: &str) -> serde_json::Result<NetworkProfiles> {
+    serde_json::from_str(value).or_else(|_| {
+        serde_json::from_str::<Vec<String>>(value)
+            .map(|addresses| addresses.into_iter().map(|address| (address, false)).collect())
+    })
+}
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const KEYS: &[&str] = &[
     "sfm.view.showHidden",
@@ -26,6 +34,7 @@ const KEYS: &[&str] = &[
     "sfm.workspace.v1",
     "sfm.deviceLabels",
     "sfm.import.electron",
+    "sfm.network.profiles",
 ];
 
 #[derive(Default)]
@@ -42,6 +51,7 @@ fn valid(key: &str, value: &str) -> bool {
             serde_json::from_str::<serde_json::Value>(value).is_ok_and(|value| value.is_array())
         }
         "sfm.deviceLabels" => serde_json::from_str::<BTreeMap<String, String>>(value).is_ok(),
+        "sfm.network.profiles" => network_profiles(value).is_ok(),
         "sfm.view.showTabToolbar"
         | "sfm.view.showRemoteFolderSizes"
         | "sfm.view.ctrlWheelResizeIcons" => {
@@ -81,6 +91,7 @@ fn write(path: &Path, values: &Values) -> io::Result<()> {
                 "sfm.session.v1"
                 | "sfm.workspace.v1"
                 | "sfm.deviceLabels"
+                | "sfm.network.profiles"
                 | "sfm.view.gridColumns"
                 | "sfm.view.listColumns" => {
                     serde_json::from_str(value).expect("Validated structured setting")
