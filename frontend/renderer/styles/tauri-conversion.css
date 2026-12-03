@@ -1325,6 +1325,26 @@ html.window-maximized {
     background: color-mix(in srgb, var(--dialog) 45%, var(--main));
 }
 
+.tauri-network-browse-server:not([hidden]) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 12px;
+    margin-bottom: 12px;
+}
+
+.tauri-network-browse-server label {
+    flex: 1 1 220px;
+}
+
+.tauri-network-browse-host-status {
+    flex-basis: 100%;
+}
+
+.tauri-network-browse-host-status:empty {
+    display: none;
+}
+
 .tauri-network :is(h2, p, ul) {
     margin: 0;
 }

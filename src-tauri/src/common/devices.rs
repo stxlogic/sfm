@@ -12,6 +12,34 @@ pub struct Device {
     unmount_id: Option<String>,
 }
 
+#[cfg(windows)]
+impl Device {
+    pub(super) fn windows_share(
+        name: String,
+        path: String,
+        address: String,
+        local: Option<String>,
+    ) -> Self {
+        let unmount_id = local.is_none().then_some(address);
+        let visible_path = local
+            .map(|drive| format!("{drive}\\"))
+            .unwrap_or_else(|| path.clone());
+        Self {
+            name,
+            path: Some(visible_path),
+            root_path: Some(path),
+            kind: "network",
+            mounted: true,
+            mount_id: None,
+            unmount_id,
+        }
+    }
+
+    pub(super) fn windows_remote_path(&self) -> Option<&str> {
+        self.root_path.as_deref()
+    }
+}
+
 #[derive(Serialize)]
 pub struct DiskSpace {
     total: u64,
@@ -394,21 +422,32 @@ pub fn discover() -> Result<Vec<Device>, String> {
     if mask == 0 {
         return Err(std::io::Error::last_os_error().to_string());
     }
-    Ok((0..26)
-        .filter(|index| mask & (1 << index) != 0)
-        .map(|index| {
-            let letter = char::from(b'A' + index);
-            Device {
-                name: format!("{letter}:"),
-                path: Some(format!("{letter}:{}", std::path::MAIN_SEPARATOR)),
-                root_path: None,
-                kind: "disk",
-                mounted: true,
-                mount_id: None,
-                unmount_id: None,
-            }
-        })
-        .collect())
+    let mut devices = super::windows_network::connected().unwrap_or_default();
+    let shares: std::collections::HashSet<_> = devices
+        .iter()
+        .filter_map(|device| device.path.clone())
+        .collect();
+    devices.extend(
+        (0..26)
+            .filter(|index| mask & (1 << index) != 0)
+            .filter_map(|index| {
+                let letter = char::from(b'A' + index);
+                let path = format!("{letter}:{}", std::path::MAIN_SEPARATOR);
+                if shares.contains(&path) {
+                    return None;
+                }
+                Some(Device {
+                    name: format!("{letter}:"),
+                    path: Some(path),
+                    root_path: None,
+                    kind: "disk",
+                    mounted: true,
+                    mount_id: None,
+                    unmount_id: None,
+                })
+            }),
+    );
+    Ok(devices)
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]

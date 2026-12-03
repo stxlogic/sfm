@@ -333,6 +333,14 @@
                     </section>
                 </div>
                 <section id="tauri-network-browse" role="tabpanel" aria-labelledby="tauri-network-browse-tab" hidden>
+                    <form class="tauri-network-form tauri-network-browse-server" hidden>
+                        <label for="tauri-network-browse-host">SMB Server
+                            <input id="tauri-network-browse-host" name="host" required spellcheck="false"
+                                autocomplete="off" placeholder="server">
+                        </label>
+                        <button type="submit">Show Shares</button>
+                        <p class="tauri-network-browse-host-status" role="status"></p>
+                    </form>
                     <p class="tauri-network-browse-status" role="status"></p>
                     <div class="tauri-network-discovered tauri-directory tauri-grouped"></div>
                 </section>

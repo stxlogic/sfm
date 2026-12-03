@@ -18,3 +18,6 @@ pub mod config;
 
 #[cfg(target_os = "linux")]
 pub mod recent;
+
+#[cfg(windows)]
+pub mod windows_network;

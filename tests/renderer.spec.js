@@ -4804,3 +4804,64 @@ test('Windows Shell icons are cached by extension and used in grid and list', as
     await expect(fileIcon('Alpha.TXT')).toHaveAttribute('src', icon);
     expect(await page.evaluate(() => window.iconCalls.filter(args => args.extension === 'txt').length)).toBe(1);
 });
+
+test('Windows Network browses an entered server and opens an SMB UNC share', async ({ page }) => {
+    await page.addInitScript(() => {
+        const share = '\\\\server-pi3\\Projects';
+        window.networkCalls = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return 'C:\\Users\\Test';
+            if (command === 'filesystem_root') return 'C:\\';
+            if (command === 'list_directory') return {
+                entries: args.path === share ? [{ name: 'Readme.txt', path: share + '\\Readme.txt' }] : [],
+                failures: []
+            };
+            if (command === 'list_devices') return window.connected ? [{
+                name: 'Projects on server-pi3', kind: 'network', path: share, rootPath: share,
+                mounted: true, unmountId: 'smb://server-pi3/Projects'
+            }] : [];
+            if (command === 'browse_network') {
+                window.networkCalls.push([command, args]);
+                return args.server ? [{ name: 'Projects', address: 'smb://server-pi3/Projects', server: false }] : [];
+            }
+            if (command === 'connect_network' || command === 'unmount_device') {
+                window.networkCalls.push([command, args]);
+                window.connected = command === 'connect_network';
+                return window.connected ? share : null;
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    await page.getByRole('button', { name: 'Network', exact: true }).click();
+    const network = page.getByRole('region', { name: 'Network', exact: true });
+    await expect(network.getByLabel('Connection Type').locator('option')).toHaveText(['Windows Share (SMB)']);
+    await network.getByRole('tab', { name: 'Browse', exact: true }).click();
+    await network.getByLabel('SMB Server', { exact: true }).fill('server-pi3');
+    await network.getByRole('button', { name: 'Show Shares' }).click();
+    await network.getByRole('region', { name: 'server-pi3' }).getByRole('button', { name: 'Projects', exact: true }).click();
+    await expect(network.getByLabel('Server Address')).toHaveValue('smb://server-pi3/Projects');
+    await network.getByLabel('Server Address').fill('\\\\server-pi3\\Projects');
+    await network.getByLabel('Username (optional)').fill('DOMAIN\\User');
+    await network.getByLabel('Password (optional)').fill('fixture-password');
+    await network.getByLabel('Reconnect automatically after startup').check();
+    await network.getByRole('button', { name: 'Connect', exact: true }).click();
+    const connectionAddress = 'smb://DOMAIN%5CUser@server-pi3/Projects';
+    await expect(network.getByRole('status', { name: 'Connection status' })).toHaveText('Connected.');
+    await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem('sfm.network.profiles'))))
+        .toEqual({ [connectionAddress]: true });
+    await network.getByRole('button', { name: 'Open Projects on server-pi3', exact: true }).click();
+    await expect(page.getByText('Readme.txt', { exact: true })).toBeVisible();
+    await page.getByRole('tab', { name: 'Network', exact: true }).click();
+    await network.getByRole('button', { name: 'Disconnect Projects on server-pi3', exact: true }).click();
+    await expect(network.getByText('No connected shares')).toBeVisible();
+    expect(await page.evaluate(() => window.networkCalls)).toEqual([
+        ['browse_network', { server: null }],
+        ['browse_network', { server: 'smb://server-pi3' }],
+        ['connect_network', { address: connectionAddress, password: 'fixture-password' }],
+        ['unmount_device', { id: 'smb://server-pi3/Projects' }]
+    ]);
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => window.networkCalls))
+        .toEqual([['connect_network', { address: connectionAddress, reconnect: true }]]);
+});

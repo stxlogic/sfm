@@ -726,6 +726,7 @@ dependencies = [
  "gio",
  "gtk",
  "libc",
+ "percent-encoding",
  "png",
  "quick-xml",
  "rustix",

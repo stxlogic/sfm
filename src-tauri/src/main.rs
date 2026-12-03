@@ -1415,7 +1415,14 @@ async fn unmount_device(window: WebviewWindow, id: String) -> Result<(), String>
         })
         .await
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let uri = parse_network_location(&id)?;
+        tauri::async_runtime::spawn_blocking(move || common::windows_network::disconnect(&uri))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         Err("Unmounting devices from Tauri is currently available on Linux.".to_owned())
     }
@@ -1697,7 +1704,14 @@ async fn browse_network(
         .await
         .map_err(|error| error.to_string())?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let server = server.as_deref().map(parse_network_location).transpose()?;
+        tauri::async_runtime::spawn_blocking(move || common::windows_network::browse(server.as_ref()))
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = server;
         Err("Network browsing is available on Linux.".into())
@@ -1784,8 +1798,21 @@ async fn connect_network(
             );
         }).await
     }
-    #[cfg(not(target_os = "linux"))]
-    Err("Connecting to network shares is currently available on Linux.".into())
+    #[cfg(windows)]
+    {
+        let owner = if reconnect.unwrap_or(false) {
+            None
+        } else {
+            Some(window.hwnd().map_err(|error| error.to_string())?.0 as isize)
+        };
+        tauri::async_runtime::spawn_blocking(move || {
+            common::windows_network::connect(&uri, owner, password.as_deref()).map(Some)
+        })
+        .await
+        .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    Err("Network connections are unavailable on this platform.".into())
 }
 
 #[tauri::command]
@@ -1818,12 +1845,14 @@ async fn resolve_mounted_location(
         .await
         .map_err(|error| error.to_string())?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
     {
-        Err(
-            "Network URLs require a Linux GVFS mount. Enter a mounted filesystem path instead."
-                .to_owned(),
-        )
+        common::windows_network::resolve(&uri)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = uri;
+        Err("Enter a mounted filesystem path.".to_owned())
     }
 }
 

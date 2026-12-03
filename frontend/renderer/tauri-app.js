@@ -4944,6 +4944,14 @@ function openViewPreferences() {
     applyViewPreferences(); viewDialog.showModal(); updateActionButtons(); themeSelect.focus();
 }
 function renderNetworkShares() {
+    if (windowsNetwork()) {
+        for (const option of networkProtocol.options) {
+            if (option.value !== 'smb') option.remove();
+        }
+        networkView.querySelector('#tauri-network-address-help').textContent =
+            'Enter server/share, a UNC path, or an SMB URL. Windows can prompt for credentials.';
+        browseServerForm.hidden = false;
+    }
     const list = networkView.querySelector('.tauri-mounted-shares');
     const shares = devices.filter(device => device.kind === 'network' && device.mounted);
     networkView.querySelector('.tauri-network-empty').hidden = shares.length > 0;
@@ -5025,12 +5033,24 @@ function saveNetworkProfiles(profiles) {
     });
 }
 
+function windowsNetwork() {
+    return navigator.platform.startsWith('Win') || /^[A-Za-z]:[\\/]/.test(filesystemPath);
+}
+
+function windowsSmbInput(value) {
+    if (!value.startsWith('\\\\')) return value;
+    const [host, ...segments] = value.slice(2).split(/[\\/]/);
+    const path = segments.map(encodeURIComponent).join('/');
+    return `smb://${host}${segments.length ? '/' + path : ''}`;
+}
+
 let networkReconnectQueue = Promise.resolve();
 function reconnectNetworkProfiles(profiles) {
     networkReconnectQueue = networkReconnectQueue.then(async () => {
         let failures = 0;
         for (const [address, reconnect] of profiles) {
-            if (reconnect !== true || !validBrowsePath(address)) continue;
+            if (reconnect !== true || !validBrowsePath(address)
+                || (windowsNetwork() && providerURL(address)?.protocol !== 'smb:')) continue;
             try {
                 await invoke('connect_network', { address, reconnect: true });
                 scheduleDeviceRefresh();
@@ -5060,6 +5080,8 @@ const networkModes = networkView.querySelectorAll('[data-network-mode]');
 const browseList = networkView.querySelector('.tauri-network-discovered');
 const browseStatus = networkView.querySelector('.tauri-network-browse-status');
 const browseGroups = [];
+const browseServers = new Map();
+const browseServerForm = networkView.querySelector('.tauri-network-browse-server');
 let browseStarted = false;
 let browseHeaderKey;
 
@@ -5127,6 +5149,62 @@ function networkShareEntry({ name, address }) {
     return { name, path: address, location: address, isDirectory: true };
 }
 
+function networkServerGroup(address, label = new URL(address).hostname.toLowerCase()) {
+    const key = new URL(address).host.toLowerCase();
+    let group = browseServers.get(key);
+    if (!group) {
+        group = addNetworkGroup(label);
+        group.status.textContent = 'Looking for shares…';
+        browseServers.set(key, group);
+    }
+    return group;
+}
+
+async function loadServerShares(address, group) {
+    if (group.pending) return group.pending;
+    group.status.textContent = 'Looking for shares…';
+    group.pending = (async () => {
+        try {
+            const shares = await invoke('browse_network', { server: address });
+            group.entries = shares.filter(entry => !entry.server).map(networkShareEntry);
+            group.status.textContent = group.entries.length ? '' : 'No shares found.';
+            renderNetworkBrowse();
+        } catch (error) {
+            group.status.textContent = `Could not load shares: ${error?.message || String(error)}`;
+        } finally {
+            group.pending = null;
+        }
+    })();
+    return group.pending;
+}
+
+browseServerForm.addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = browseServerForm.elements.host;
+    const button = browseServerForm.querySelector('button');
+    const status = browseServerForm.querySelector('.tauri-network-browse-host-status');
+    let uri;
+    try {
+        const value = windowsSmbInput(input.value.trim());
+        uri = new URL(/^smb:\/\//i.test(value) ? value : `smb://${value}`);
+        if (!uri.hostname || !['', '/'].includes(uri.pathname) || uri.username || uri.password
+            || uri.search || uri.hash || (uri.port && uri.port !== '445')) throw new Error();
+    } catch {
+        status.textContent = 'Enter an SMB server without a share or credentials.';
+        return;
+    }
+    status.textContent = '';
+    button.disabled = true;
+    const address = uri.href;
+    const group = networkServerGroup(address);
+    renderNetworkBrowse();
+    try {
+        await loadServerShares(address, group);
+    } finally {
+        button.disabled = false;
+    }
+});
+
 async function loadNetworkBrowse() {
     browseStarted = true;
     browseStatus.textContent = 'Looking for network locations…';
@@ -5137,9 +5215,7 @@ async function loadNetworkBrowse() {
         const directGroups = new Map();
         for (const entry of entries) {
             if (entry.server) {
-                const group = addNetworkGroup(entry.name.toLowerCase());
-                group.status.textContent = 'Looking for shares…';
-                servers.push({ address: entry.address, group });
+                servers.push({ address: entry.address, group: networkServerGroup(entry.address, entry.name.toLowerCase()) });
             } else {
                 const label = new URL(entry.address).hostname.toLowerCase();
                 if (!directGroups.has(label)) directGroups.set(label, addNetworkGroup(label));
@@ -5148,19 +5224,9 @@ async function loadNetworkBrowse() {
         }
         renderNetworkBrowse();
 
-        // Keep discovery responsive without starting a GVFS operation for every host at once.
         const queue = servers.values();
         const loadShares = async () => {
-            for (const { address, group } of queue) {
-                try {
-                    const shares = await invoke('browse_network', { server: address });
-                    group.entries = shares.filter(entry => !entry.server).map(networkShareEntry);
-                    group.status.textContent = group.entries.length ? '' : 'No shares found.';
-                    renderNetworkBrowse();
-                } catch (error) {
-                    group.status.textContent = `Could not load shares: ${error?.message || String(error)}`;
-                }
-            }
+            for (const { address, group } of queue) await loadServerShares(address, group);
         };
         await Promise.all(servers.slice(0, 3).map(loadShares));
     } catch (error) {
@@ -5173,6 +5239,14 @@ function openDiscoveredLocation(address) {
     const mounted = devices.filter(device => {
         if (device.kind !== 'network' || !device.mounted || !validBrowsePath(device.path)) return false;
         const location = device.unmountId || device.rootPath;
+        if (windowsNetwork() && typeof device.rootPath === 'string' && device.rootPath.startsWith('\\\\')) {
+            const [host, share] = device.rootPath.slice(2).split(/[\\/]/);
+            const root = new URL('smb://placeholder/');
+            root.hostname = host;
+            root.pathname = '/' + encodeURIComponent(share);
+            return root.hostname.toLowerCase() === endpoint.hostname.toLowerCase()
+                && root.pathname.toLowerCase() === endpoint.pathname.replace(/\/$/, '').toLowerCase();
+        }
         if (!URL.canParse(location)) return false;
         const root = new URL(location);
         const defaultPort = endpoint.protocol === 'smb:' ? '445' : '';
@@ -5181,7 +5255,7 @@ function openDiscoveredLocation(address) {
             && (root.port || defaultPort) === (endpoint.port || defaultPort)
             && root.pathname.replace(/\/$/, '') === endpoint.pathname.replace(/\/$/, '');
     });
-    if (mounted.length === 1) {
+    if (mounted.length === 1 || (windowsNetwork() && mounted.length > 0)) {
         const tab = tabs.find(tab => tab.path === mounted[0].path);
         if (tab) activateTab(tab.id);
         else createTab(mounted[0].path);
@@ -5234,7 +5308,8 @@ networkForm.addEventListener('submit', async event => {
     const button = form.querySelector('button[type="submit"]');
     const status = networkView.querySelector('.tauri-network-status');
     if (button.disabled) return;
-    const server = networkAddress.value.trim();
+    const rawAddress = networkAddress.value.trim();
+    const server = windowsNetwork() ? windowsSmbInput(rawAddress) : rawAddress;
     if (!server) {
         status.dataset.state = 'error';
         status.textContent = 'Enter a server address.';
@@ -5245,6 +5320,7 @@ networkForm.addEventListener('submit', async event => {
     let address;
     try {
         const uri = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(server) ? server : `${networkProtocol.value}://${server}`);
+        if (windowsNetwork() && uri.protocol !== 'smb:') throw new Error();
         if (uri.protocol === 'nfs:') uri.username = '';
         else if (username && !networkUsername.disabled) uri.username = encodeURIComponent(username);
         address = uri.href;
