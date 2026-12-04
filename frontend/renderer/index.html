@@ -382,9 +382,10 @@
         </dialog>
         <dialog class="tauri-conflict-dialog" aria-labelledby="tauri-conflict-title" aria-describedby="tauri-conflict-description">
             <h2 id="tauri-conflict-title">Copy conflicts</h2>
-            <p id="tauri-conflict-description">Choose Overwrite to replace an existing item, or Keep to leave it unchanged. Previous items are retained in recovery folders.</p>
+            <p id="tauri-conflict-description">Items with these names already exist. Overwritten items are kept in recovery folders.</p>
             <div class="tauri-conflict-list"></div>
             <div class="tauri-delete-actions">
+                <button class="tauri-conflict-cancel" type="button">Cancel</button>
                 <button class="tauri-conflict-skip" type="button">Skip All</button>
                 <button class="tauri-conflict-overwrite" type="button">Overwrite All</button>
             </div>

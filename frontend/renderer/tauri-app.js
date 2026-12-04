@@ -6,6 +6,8 @@ const backButton = document.querySelector('#btn_back');
 const forwardButton = document.querySelector('#btn_forward');
 const upButton = document.querySelector('#btn_up');
 const message = document.querySelector('.footer .msg');
+const STATUS_DISMISS_MS = 3000;
+let statusDismissTimer;
 const locationInput = document.querySelector('.location');
 const locationSuggestions = document.querySelector('#location-suggestions');
 const filterInput = document.querySelector('.filter');
@@ -701,7 +703,7 @@ function selectionMessage(tab) {
     return text;
 }
 
-function listingMessage(tab) {
+function listingMessage(tab, showCount = true) {
     if (!tab) return 'No folder open';
     if (tab.status === 'loading') return `Loading ${tab.path}...`;
     if (tab.status === 'error') return `Could not open ${tab.path}: ${tab.error}`;
@@ -709,23 +711,29 @@ function listingMessage(tab) {
     if (!tab.search && isMtpRoot(tab.path) && !tab.entries.length && !tab.failures.length) return 'Phone storage unavailable';
     const selection = tab.selected.size ? selectionMessage(tab) : '';
     if (tab.search) return selection;
+    if (!showCount && !tab.failures.length && !tab.restoreNotice) return selection;
     const visible = tab.entries.filter(entry => (showHidden || !entry.isHidden)
         && entry.name.toLocaleLowerCase().includes(tab.filter.toLocaleLowerCase())).length;
     return `${selection || itemCount(visible)}${tab.failures.length ? `, ${tab.failures.length} could not be read` : ''}${tab.restoreNotice ? `. ${tab.restoreNotice}` : ''}`;
 }
 
-function showListingStatus(tab) {
+function showListingStatus(tab, showCount = true) {
     const state = !tab || tab.status === 'loading' ? 'info'
         : tab.status === 'error' || tab.status === 'device-unavailable' ? 'error'
             : tab.failures.length || tab.restoreNotice ? 'warning' : 'listing';
-    showMessage(listingMessage(tab), state);
+    const text = listingMessage(tab, showCount);
+    showMessage(text, state, state === 'listing' && !tab.selected.size);
 }
 
-function showMessage(text, state = 'info') {
+function showMessage(text, state = 'info', transient = false) {
+    clearTimeout(statusDismissTimer);
     message.dataset.state = state;
     if (message.textContent !== text) {
         message.textContent = text;
         message.title = text;
+    }
+    if (transient && text) {
+        statusDismissTimer = setTimeout(() => showListingStatus(activeTab(), false), STATUS_DISMISS_MS);
     }
 }
 
@@ -791,7 +799,6 @@ function operationConflicts({ reads, writes, transferDirectory }) {
 }
 
 function mountOperationProgress(session, label, status, determinate, waiting = false) {
-    showMessage('');
     const row = operationProgressTemplate.content.firstElementChild.cloneNode(true);
     session.row = row;
     session.progress = {
@@ -1033,17 +1040,65 @@ function applyConflictChoices(overwriteRemaining) {
     });
 }
 
-function showCopyConflicts(session, conflicts) {
+function conflictItem(label, path, entry, readProperties = false) {
+    const item = document.createElement('div');
+    item.className = 'tauri-conflict-item';
+    const icon = document.createElement('i');
+    icon.className = 'bi bi-file-earmark';
+    icon.setAttribute('aria-hidden', 'true');
+    const text = document.createElement('div');
+    const heading = document.createElement('strong');
+    heading.textContent = label;
+    const name = document.createElement('div');
+    name.textContent = path.split(/[\\/]/).at(-1) || path;
+    name.title = path;
+    const details = document.createElement('small');
+    text.append(heading, name, details);
+    item.append(icon, text);
+
+    const showDetails = metadata => {
+        if (!metadata) return;
+        icon.classList.toggle('bi-folder', Boolean(metadata.isDirectory));
+        icon.classList.toggle('bi-file-earmark', !metadata.isDirectory);
+        const size = !metadata.isDirectory && Number.isFinite(metadata.size) ? formatSize(metadata.size) : '';
+        const modified = metadata.mtime ? `Modified ${formatModified(metadata.mtime)}` : '';
+        details.textContent = [size, modified].filter(Boolean).join(' · ');
+    };
+    showDetails(entry);
+    if (!entry && readProperties) {
+        void invoke('entry_properties', { path }).then(showDetails, () => {});
+    }
+    return item;
+}
+
+function showCopyConflicts(session, conflicts, warning) {
     const { mode, tab, path, ownerPath, requestId, clipboard } = session;
     const archiveEntries = Object.hasOwn(archiveActions, mode) ? session.entries : null;
     conflictDialog.querySelector('h2').textContent = archiveEntries ? `${archiveActions[mode].label} conflict` : 'Copy conflicts';
-    conflictSession = { mode, tab, path, ownerPath, requestId, clipboard, archiveEntries, archiveFormat: session.archiveFormat, remaining: [...conflicts], chosen: [] };
+    conflictSession = { mode, tab, path, ownerPath, requestId, clipboard, warning, archiveEntries, archiveFormat: session.archiveFormat, remaining: [...conflicts], chosen: [] };
     conflictList.replaceChildren();
+    const incoming = new Map(session.entries.map(entry => [entry.path, entry]));
+    const existing = new Map();
+    for (const openTab of tabs) {
+        if (openTab.path !== path) continue;
+        for (const entry of openTab.entries) existing.set(entry.path, entry);
+    }
+    const single = conflicts.length === 1;
+    conflictDialog.querySelector('.tauri-conflict-skip').hidden = single;
+    conflictDialog.querySelector('.tauri-conflict-overwrite').hidden = single;
     for (const choice of conflicts) {
         const row = document.createElement('div');
         row.className = 'tauri-conflict-row';
         const description = document.createElement('p');
         description.textContent = choice.destination;
+        const comparison = document.createElement('div');
+        comparison.className = 'tauri-conflict-comparison';
+        comparison.append(
+            conflictItem('Existing item', choice.destination, existing.get(choice.destination), single),
+            archiveEntries
+                ? conflictItem('New output', choice.destination)
+                : conflictItem('Replace with', choice.source, incoming.get(choice.source), single)
+        );
         const actions = document.createElement('div');
         actions.className = 'tauri-delete-actions';
         for (const label of ['Keep', 'Overwrite']) {
@@ -1060,11 +1115,11 @@ function showCopyConflicts(session, conflicts) {
             });
             actions.append(button);
         }
-        row.append(description, actions);
+        row.append(description, comparison, actions);
         conflictList.append(row);
     }
     conflictDialog.showModal();
-    document.querySelector('.tauri-conflict-skip').focus();
+    document.querySelector('.tauri-conflict-cancel').focus();
     updateActionButtons();
 }
 
@@ -1219,7 +1274,7 @@ function finishCopy(session, event) {
     if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
         showMessage(summary, state);
         if (result?.conflicts.length && !result.cancelled) {
-            pendingCopyConflicts.push({ session, conflicts: result.conflicts });
+            pendingCopyConflicts.push({ session, conflicts: result.conflicts, warning: state === 'warning' ? summary : null });
             showNextCopyConflicts();
         }
     } else if (session.background && (!result || result.failures.length || result.conflicts.length || review)) {
@@ -1230,9 +1285,9 @@ function finishCopy(session, event) {
 function showNextCopyConflicts() {
     if (renameSession || document.querySelector('dialog[open]')) return;
     while (pendingCopyConflicts.length) {
-        const { session, conflicts } = pendingCopyConflicts.shift();
+        const { session, conflicts, warning } = pendingCopyConflicts.shift();
         if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
-            showCopyConflicts(session, conflicts);
+            showCopyConflicts(session, conflicts, warning);
             break;
         }
     }
@@ -1326,9 +1381,6 @@ async function runCopy(session) {
     const action = archiveActions[mode]?.label.toLowerCase() || mode;
     const status = archiveActions[mode] ? 'Preparing archive…' : `Preparing ${action}...`;
     if (session.row) {
-        if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
-            showMessage('');
-        }
         session.progress.status.textContent = status;
         session.progress.bar.value = 0;
         session.progress.bar.hidden = false;
@@ -2114,7 +2166,7 @@ function updateSelection(tab) {
         card.classList.toggle('highlight_select', selected);
         card.setAttribute('aria-pressed', String(selected));
     });
-    if (message.dataset.state === 'listing') showListingStatus(tab);
+    if (message.dataset.state === 'listing' || message.dataset.state === 'success') showListingStatus(tab, false);
     updateActionButtons();
 }
 
@@ -4880,11 +4932,17 @@ for (const { mode, menu, format } of archiveMenuActions) {
 }
 document.querySelector('.tauri-conflict-skip').addEventListener('click', () => applyConflictChoices(false));
 document.querySelector('.tauri-conflict-overwrite').addEventListener('click', () => applyConflictChoices(true));
+document.querySelector('.tauri-conflict-cancel').addEventListener('click', () => conflictDialog.close());
 for (const dialog of document.querySelectorAll('dialog')) {
     if (dialog !== conflictDialog) dialog.addEventListener('close', showNextCopyConflicts);
 }
 conflictDialog.addEventListener('close', () => {
     if (conflictDialog.open) return;
+    const tab = activeTab();
+    if (conflictSession && tab === conflictSession.tab && ownsRequest(tab, conflictSession.ownerPath, conflictSession.requestId)
+        && message.dataset.state === 'warning' && message.textContent === conflictSession.warning) {
+        showListingStatus(tab, false);
+    }
     conflictSession = null;
     updateActionButtons();
     showNextCopyConflicts();

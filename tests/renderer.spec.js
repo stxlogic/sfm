@@ -40,7 +40,7 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
             if (command === 'copy_supported') return true;
             if (command === 'delete_supported') return false;
             if (command === 'list_directory') return { entries: [
-                { name: '<literal>', path: '/home/test/<literal>' },
+                { name: '<literal>', path: '/home/test/<literal>', size: 32, mtime: 1735408550 },
                 { name: 'Beta', path: '/home/test/Beta' }
             ], failures: [] };
             if (command === 'start_copy') {
@@ -65,6 +65,9 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
     const dialog = page.getByRole('dialog', { name: 'Copy conflicts' });
     await expect(dialog).toBeVisible();
     await expect(dialog.locator('.tauri-conflict-row').first()).toContainText('/home/test/<literal>');
+    await expect(dialog.locator('.tauri-conflict-row').first()).toContainText('Existing item');
+    await expect(dialog.locator('.tauri-conflict-row').first()).toContainText('32 Bytes · Modified');
+    await expect(dialog.locator('.tauri-conflict-row').first()).toContainText('Replace with');
     await expect(dialog.locator('literal')).toHaveCount(0);
     await dialog.locator('.tauri-conflict-row').first().getByRole('button', { name: 'Overwrite', exact: true }).click();
     expect(await page.evaluate(() => window.copyCalls.length)).toBe(1);
@@ -79,7 +82,7 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
     await expect(page.getByRole('button', { name: 'Paste', exact: true })).toBeEnabled();
 });
 
-test('copy conflict Skip All and Escape preserve destinations without starting overwrite', async ({ page }) => {
+test('copy conflict Skip All, Cancel, and Escape preserve destinations without starting overwrite', async ({ page }) => {
     await page.addInitScript(() => {
         window.copyCount = 0;
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
@@ -93,7 +96,10 @@ test('copy conflict Skip All and Escape preserve destinations without starting o
                 window.copyCount++;
                 if (args.overwrites.length) throw new Error('Unexpected overwrite');
                 args.progress.onmessage({ phase: 'finished', result: {
-                    completed: [], conflicts: [{ source: '/source/Alpha', destination: '/home/test/Alpha', expected: 'v1' }], failures: [], cancelled: false
+                    completed: [], conflicts: [
+                        { source: '/source/Alpha', destination: '/home/test/Alpha', expected: 'v1' },
+                        { source: '/source/Beta', destination: '/home/test/Beta', expected: 'v2' }
+                    ], failures: [], cancelled: false
                 } });
                 return '9';
             }
@@ -106,18 +112,25 @@ test('copy conflict Skip All and Escape preserve destinations without starting o
     await page.keyboard.press('Control+v');
     const dialog = page.getByRole('dialog', { name: 'Copy conflicts' });
     await expect(dialog).toBeVisible();
-    await expect(dialog.getByRole('button', { name: 'Skip All' })).toBeFocused();
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
     await dialog.getByRole('button', { name: 'Skip All' }).click();
     await expect(dialog).toBeHidden();
     await page.keyboard.press('Control+v');
     await expect(dialog).toBeVisible();
+    await dialog.getByRole('button', { name: 'Cancel' }).click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.footer .msg')).not.toContainText('copy conflicts need a choice');
+    await page.getByRole('button', { name: 'Paste', exact: true }).click();
+    await expect(dialog).toBeVisible();
     await page.keyboard.press('Escape');
     await expect(dialog).toBeHidden();
-    expect(await page.evaluate(() => window.copyCount)).toBe(2);
+    await expect(page.locator('.footer .msg')).not.toContainText('copy conflicts need a choice');
+    expect(await page.evaluate(() => window.copyCount)).toBe(3);
     await expect(page.locator('.tauri-entry-name')).toHaveText('Alpha');
 });
 
 test('copy and paste retain sources and refresh the destination', async ({ page }) => {
+    await page.clock.install();
     await page.addInitScript(() => {
         window.copyCalls = [];
         window.listCalls = 0;
@@ -149,7 +162,12 @@ test('copy and paste retain sources and refresh the destination', async ({ page 
         } } };
     });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const status = page.locator('.footer .msg');
+    await expect(status).toHaveText('1 item');
+    await page.clock.fastForward(3500);
+    await expect(status).toBeEmpty();
     await page.locator('.tauri-entry').click();
+    await expect(status).toContainText('“Alpha” selected');
     await page.evaluate(() => { window.originalCard = document.querySelector('.tauri-entry'); });
     await page.keyboard.press('Control+c');
     await expect(page.getByRole('button', { name: 'Paste' })).toBeEnabled();
@@ -160,11 +178,17 @@ test('copy and paste retain sources and refresh the destination', async ({ page 
     await expect(bar).toHaveAttribute('max', '5');
     await expect(bar).toHaveAttribute('value', '2');
     await expect(page.locator('#tauri-progress-status')).toHaveText('Copying: 2 Bytes of 5 Bytes');
+    await page.clock.fastForward(3500);
+    await expect(status).toHaveText('Copied 1 item.');
+    await expect(bar).toHaveAttribute('value', '2');
     await page.evaluate(() => window.updateCopy(5));
     await expect(page.locator('#tauri-progress-status')).toHaveText('Finishing: 5 Bytes of 5 Bytes');
     await page.evaluate(() => window.finishMockCopy());
     await expect(page.locator('.tauri-entry-name')).toHaveText(['Alpha', 'Alpha (Copy 1)']);
-    await expect(page.locator('.footer .msg')).toHaveText('Copied “Alpha” to “Home”');
+    await expect(status).toHaveText('Copied “Alpha” to “Home”');
+    await expect(bar).toHaveCount(0);
+    await page.clock.fastForward(3500);
+    await expect(status).toHaveText('Copied “Alpha” to “Home”');
     expect(await page.evaluate(() => ({
         calls: window.listCalls,
         sameCard: window.originalCard === document.querySelector('.tauri-entry')
@@ -172,6 +196,8 @@ test('copy and paste retain sources and refresh the destination', async ({ page 
     expect(await page.evaluate(() => window.copyCalls)).toEqual([{
         sources: ['/home/test/Alpha'], destination: '/home/test'
     }]);
+    await page.keyboard.press('Control+a');
+    await expect(status).toContainText('2 items selected');
 });
 
 test('move updates both open folders without relisting either one', async ({ page }) => {

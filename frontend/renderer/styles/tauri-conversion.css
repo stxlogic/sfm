@@ -867,8 +867,39 @@ html.window-maximized {
     margin: 16px 0;
 }
 
-.tauri-conflict-row { overflow-wrap: anywhere; }
-.tauri-conflict-row p { margin: 0 0 6px; }
+.tauri-conflict-dialog h2 {
+    margin: 0 0 8px;
+    font-size: 16px;
+}
+
+.tauri-conflict-dialog > p { margin: 0; }
+
+.tauri-conflict-row {
+    padding: 10px;
+    border: 1px solid var(--border);
+    border-radius: 4px;
+    overflow-wrap: anywhere;
+}
+
+.tauri-conflict-row p { margin: 0; }
+
+.tauri-conflict-comparison {
+    display: grid;
+    gap: 8px;
+    margin: 10px 0;
+}
+
+.tauri-conflict-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+}
+
+.tauri-conflict-item i { font-size: 22px; }
+.tauri-conflict-item small:empty { display: none; }
+
+.tauri-conflict-dialog .tauri-delete-actions { flex-wrap: wrap; }
+.tauri-conflict-cancel { margin-inline-end: auto; }
 
 .tauri-delete-form {
     display: grid;
@@ -1036,7 +1067,7 @@ html.window-maximized {
     flex-direction: column;
     min-width: 0;
     padding: 4px 8px;
-    background: var(--main);
+    background: var(--progress);
     border: 1px solid var(--border);
     border-radius: 8px;
     pointer-events: auto;
