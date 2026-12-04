@@ -1,14 +1,13 @@
-use crate::windows_paths::{hold_directory, open_entry};
+use crate::windows_paths::{hold_directory, open_entry, staged_file};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TEMPORARY,
-    FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
 };
 use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
 
@@ -119,16 +118,7 @@ pub fn compress(
 
     // Create the staging file after collecting input names, including when the
     // chosen destination is inside a selected folder.
-    let mut staged = tempfile::Builder::new()
-        .prefix(".sfm-zip-")
-        .make_in(destination, |path| {
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create_new(true)
-                .attributes(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY)
-                .open(path)
-        })?;
+    let mut staged = staged_file(destination, ".sfm-zip-")?;
     let mut writer = ZipWriter::new(staged.as_file_mut());
     let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
     let mut buffer = vec![0; 128 * 1024];

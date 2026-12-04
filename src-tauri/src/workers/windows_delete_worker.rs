@@ -1,5 +1,5 @@
 use crate::delete_result::{DeleteFailure, DeleteResult};
-use crate::windows_paths::{hold_directory, open_entry};
+use crate::windows_paths::{hold_directory, is_drive_path, open_entry};
 use std::fs::File;
 use std::io;
 use std::os::windows::io::AsRawHandle;
@@ -21,6 +21,9 @@ pub fn scan(
     cancelled: &AtomicBool,
     _progress: impl FnMut(usize),
 ) -> io::Result<DeletePlan> {
+    if !is_drive_path(parent) {
+        return Err(io::Error::other("Expected a Windows drive-letter path"));
+    }
     let ancestors = hold_directory(parent, cancelled)?;
     Ok(DeletePlan {
         parent: parent.to_owned(),

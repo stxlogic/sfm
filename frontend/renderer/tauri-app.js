@@ -880,16 +880,19 @@ function updateActionButtons() {
         && !operationConflicts(operationPaths(selectedEntries, 'delete'));
     renameButton.disabled = !canDelete;
     deleteButton.disabled = !deleteSupported || !canDelete;
-    copyButton.disabled = !copySupported || !selectedEntries?.length;
-    cutButton.disabled = copyButton.disabled || !deleteSupported || !canDelete;
+    const canTransferSelection = copySupported && Boolean(selectedEntries?.length);
+    copyButton.disabled = !canTransferSelection
+        || (windowsNetwork() && selectedEntries.some(entry => entry.isDirectory));
+    cutButton.disabled = !canTransferSelection || !deleteSupported || !canDelete;
     const moveAlreadySubmitted = clipboardMode === 'move'
         && [...activeOperations, ...waitingTransfers].some(session => session.clipboard === copyClipboard);
     pasteButton.disabled = !folderLocation || Boolean(tab?.search) || !copySupported || !canSelect || !copyClipboard.length || moveAlreadySubmitted
         || waitingTransfers.size >= MAX_WAITING_TRANSFERS;
+    const supportsFullArchives = copySupported && !windowsNetwork();
     for (const [mode, { button }] of Object.entries(archiveActions)) {
         const hasDestination = folderLocation || (isAggregateLocation(tab?.path)
             && selectedEntries?.every(entry => entryParent(entry)));
-        const supported = copySupported || (mode === 'compress' && zipCompressionSupported);
+        const supported = supportsFullArchives || (mode === 'compress' && zipCompressionSupported);
         button.disabled = !hasDestination || Boolean(tab?.search) || !supported || !selectedEntries?.length
             || waitingTransfers.size >= MAX_WAITING_TRANSFERS
             || (mode === 'extract' && !selectedEntries.every(isArchiveEntry));
@@ -906,7 +909,7 @@ function updateActionButtons() {
     terminalMenu.setAttribute('aria-disabled', String(!canOpenTerminal));
     for (const { menu, mode, format } of archiveMenuActions) {
         const disabled = archiveActions[mode].button.disabled
-            || (mode === 'compress' && format !== zipFormat && !copySupported);
+            || (mode === 'compress' && format !== zipFormat && !supportsFullArchives);
         menu.classList.toggle('disabled', disabled);
         menu.setAttribute('aria-disabled', String(disabled));
     }
@@ -948,7 +951,7 @@ async function archiveSelected(mode, archiveFormat = zipFormat) {
     const entries = tab && selectedSafeEntries(tab);
     if (archiveActions[mode].button.disabled || !entries?.length) return;
     if (mode === 'compress') {
-        if (archiveFormat !== zipFormat && !copySupported) return;
+        if (archiveFormat !== zipFormat && (!copySupported || windowsNetwork())) return;
         let destination = tab.path;
         if (isAggregateLocation(tab.path)) {
             const { path, requestId } = tab;
@@ -2241,7 +2244,7 @@ function renderFileMenu() {
         Sort: () => Array.from(sortSelect.options, option => [
             option.textContent, () => setSortMode(...option.value.split(':')), option.selected
         ]),
-        Compress: () => archiveFormats.filter(format => copySupported || format === zipFormat).map(format => [
+        Compress: () => archiveFormats.filter(format => format === zipFormat || (copySupported && !windowsNetwork())).map(format => [
             format.suffix.slice(1), () => archiveSelected('compress', format)
         ]),
         'Group By': () => Array.from(groupSelect.options, option => [
@@ -4495,6 +4498,7 @@ function fileDropTarget(node, payload, mode) {
     const workspace = node.closest('.tauri-workspace-shortcuts');
     if (workspace) return { element: workspace, action: 'workspace' };
     if (!copySupported || (mode === 'move' && !deleteSupported)) return null;
+    if (mode === 'copy' && !payload.external && windowsNetwork() && entries.some(entry => entry.isDirectory)) return null;
     const element = node.closest('.tauri-entry, .tauri-tab, .tauri-place[data-path]');
     let destination;
     if (element?.matches('.tauri-entry')) {

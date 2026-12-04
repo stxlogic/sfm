@@ -4774,15 +4774,15 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
     await expect(today.locator('[data-path="/output/notes.tar.gz"]')).toBeVisible();
 });
 
-test('Windows ZIP compression works independently of copy and extraction', async ({ page }) => {
+test('Windows ZIP compression uses a connected SMB share without enabling extraction', async ({ page }) => {
     await page.addInitScript(() => {
-        const directory = 'C:\\Users\\Test';
+        const directory = '\\\\server-pi3\\Projects';
         const source = directory + '\\Reports';
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return directory;
             if (command === 'filesystem_root') return 'C:\\';
             if (command === 'user_places') return [];
-            if (command === 'copy_supported' || command === 'delete_supported') return false;
+            if (command === 'copy_supported' || command === 'delete_supported') return true;
             if (command === 'zip_compression_supported') return true;
             if (command === 'list_directory') return {
                 entries: [{ name: 'Reports', path: source, isDirectory: true }], failures: []
@@ -4813,7 +4813,7 @@ test('Windows ZIP compression works independently of copy and extraction', async
     await expect(page.getByText('Compressed “Reports” into “Reports.zip”', { exact: true })).toBeVisible();
     await expect(page.locator('.tauri-entry').filter({ hasText: 'Reports.zip' })).toHaveCount(1);
     expect(await page.evaluate(() => window.zipRequest)).toEqual({
-        archive: 'compress', sources: ['C:\\Users\\Test\\Reports'], destination: 'C:\\Users\\Test'
+        archive: 'compress', sources: ['\\\\server-pi3\\Projects\\Reports'], destination: '\\\\server-pi3\\Projects'
     });
 });
 
@@ -4912,4 +4912,48 @@ test('Windows Network browses an entered server and opens an SMB UNC share', asy
     await page.reload();
     await expect.poll(() => page.evaluate(() => window.networkCalls))
         .toEqual([['connect_network', { address: connectionAddress, reconnect: true }]]);
+});
+
+test('Windows internal folder drops submit a move and update the source view', async ({ page }) => {
+    await page.addInitScript(() => {
+        const root = 'C:\\Users\\Test';
+        const source = root + '\\Report.txt';
+        const folder = root + '\\Folder';
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return root;
+            if (command === 'filesystem_root') return 'C:\\';
+            if (command === 'copy_supported' || command === 'delete_supported') return true;
+            if (command === 'list_directory') return {
+                entries: args.path === root ? [
+                    { name: 'Report.txt', path: source },
+                    { name: 'Folder', path: folder, isDirectory: true, isWritable: true }
+                ] : [],
+                failures: []
+            };
+            if (command === 'start_copy') {
+                const { progress, ...request } = args;
+                window.dropRequest = request;
+                const target = folder + '\\Report.txt';
+                progress.onmessage({
+                    phase: 'finished', result: {
+                        completed: [target], movedSources: [source], failures: [], conflicts: [], cancelled: false
+                    }, entries: [{ name: 'Report.txt', path: target }]
+                });
+                return '99';
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const source = page.getByRole('button', { name: 'Report.txt', exact: true });
+    const folder = page.getByRole('button', { name: 'Folder', exact: true });
+    await dragFileTo(page, source, folder);
+    await expect(folder).toHaveClass(/tauri-drop-target/);
+    await page.mouse.up();
+    await expect(source).toHaveCount(0);
+    await expect(page.locator('.footer .msg')).toHaveText('Moved “Report.txt” to “Folder”');
+    expect(await page.evaluate(() => window.dropRequest)).toEqual({
+        sources: ['C:\\Users\\Test\\Report.txt'], destination: 'C:\\Users\\Test\\Folder',
+        moveSources: true, overwrites: []
+    });
 });

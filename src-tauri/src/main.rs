@@ -23,6 +23,9 @@ mod windows_archive;
 #[cfg(windows)]
 #[path = "workers/windows_paths.rs"]
 mod windows_paths;
+#[cfg(windows)]
+#[path = "workers/windows_transfer.rs"]
+mod windows_transfer;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -278,7 +281,7 @@ enum CopyEvent {
 #[tauri::command]
 fn copy_supported(window: WebviewWindow) -> Result<bool, String> {
     validate_caller(&window)?;
-    Ok(cfg!(target_os = "linux"))
+    Ok(cfg!(any(target_os = "linux", windows)))
 }
 
 #[tauri::command]
@@ -568,15 +571,18 @@ fn start_copy(
     progress: Channel<CopyEvent>,
 ) -> Result<String, String> {
     validate_caller(&window)?;
-    if archive.as_deref() != Some("compress")
-        || move_sources.unwrap_or(false)
+    let moving = move_sources.unwrap_or(false);
+    if !matches!(archive.as_deref(), None | Some("compress"))
+        || (archive.is_some() && moving)
         || overwrites.is_some_and(|choices| !choices.is_empty())
     {
-        return Err("Windows supports creating ZIP archives to new names".to_owned());
+        return Err(
+            "This Windows operation does not support the selected format or overwrite".to_owned(),
+        );
     }
     validate_local_path(&destination)?;
     if sources.is_empty() || sources.len() > 100_000 {
-        return Err("Invalid archive selection".to_owned());
+        return Err("Invalid file selection".to_owned());
     }
     for source in &sources {
         validate_local_path(source)?;
@@ -589,22 +595,32 @@ fn start_copy(
         destination.clone(),
         progress,
         move |flag, progress| {
+            let report = |count, bytes, total_bytes, total_entries| {
+                if progress
+                    .send(CopyEvent::Copying {
+                        count,
+                        bytes,
+                        total_bytes,
+                        total_entries: Some(total_entries),
+                    })
+                    .is_err()
+                {
+                    flag.store(true, Ordering::Release);
+                }
+            };
+            let directory = Path::new(&destination);
+            if archive.is_none() {
+                return windows_transfer::run(&sources, directory, moving, flag, |count, bytes| {
+                    report(count, bytes, None, sources.len());
+                })
+                .map_err(|error| error.to_string());
+            }
             let target = windows_archive::compress(
                 &sources,
-                Path::new(&destination),
+                directory,
                 flag,
                 |count, bytes, total_bytes, total_entries| {
-                    if progress
-                        .send(CopyEvent::Copying {
-                            count,
-                            bytes,
-                            total_bytes: Some(total_bytes),
-                            total_entries: Some(total_entries),
-                        })
-                        .is_err()
-                    {
-                        flag.store(true, Ordering::Release);
-                    }
+                    report(count, bytes, Some(total_bytes), total_entries)
                 },
             )
             .map_err(|error| error.to_string())?;
