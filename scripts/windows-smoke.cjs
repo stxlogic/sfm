@@ -1,0 +1,227 @@
+const assert = require('node:assert/strict');
+const { spawn } = require('node:child_process');
+const { once } = require('node:events');
+const fs = require('node:fs/promises');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const { chromium } = require('playwright');
+
+async function availablePort() {
+    const server = net.createServer().listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const { port } = server.address();
+    await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    return port;
+}
+
+async function connectToWebView(port, signal) {
+    const url = `http://127.0.0.1:${port}`;
+    const deadline = Date.now() + 30000;
+    while (Date.now() < deadline) {
+        const response = await fetch(`${url}/json/version`, {
+            signal: AbortSignal.any([signal, AbortSignal.timeout(1000)])
+        }).catch(() => null);
+        if (response?.ok) return chromium.connectOverCDP(url, { timeout: 10000 });
+        await delay(200, undefined, { signal });
+    }
+    throw new Error('WebView2 did not expose its debugging endpoint');
+}
+
+async function smoke() {
+    assert.equal(process.platform, 'win32', 'Windows is required');
+    const [executable, openFile] = process.argv.slice(2);
+    assert(executable, 'Pass the executable from the isolated Windows smoke build');
+    await fs.access(executable);
+    const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'sfm-smoke-'));
+    const sample = path.join(fixture, 'Hello Windows.txt');
+    const shareRoot = process.env.SFM_SMOKE_SMB_ROOT;
+    let shareFixture;
+    let app;
+    let browser;
+    const startup = new AbortController();
+    async function launch(profile) {
+        const port = await availablePort();
+        app = spawn(path.resolve(executable), [], {
+            env: {
+                ...process.env,
+                HOME: fixture,
+                WEBVIEW2_USER_DATA_FOLDER: path.join(fixture, profile),
+                WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`
+            },
+            stdio: 'inherit'
+        });
+        const exited = once(app, 'exit').then(([code]) => {
+            throw new Error(`Tauri exited early (${code})`);
+        });
+        browser = await Promise.race([exited, connectToWebView(port, startup.signal)]);
+        const context = browser.contexts()[0];
+        const page = context.pages()[0] || await context.waitForEvent('page', { timeout: 10000 });
+        await page.getByRole('tab', { selected: true }).waitFor({ timeout: 15000 });
+        return page;
+    }
+    async function navigate(page, folder) {
+        await page.keyboard.press('Control+l');
+        await page.locator('.location').fill(folder);
+        await page.locator('.location').press('Enter');
+    }
+    try {
+        await fs.writeFile(sample, 'SFM Windows smoke test\n');
+        await fs.mkdir(path.join(fixture, 'Templates'));
+        await fs.writeFile(path.join(fixture, 'Templates', 'Note.txt'), 'Sample template');
+        const timeout = delay(120000, undefined, { signal: startup.signal }).then(() => {
+            throw new Error('Windows smoke test timed out');
+        });
+        await Promise.race([timeout, (async () => {
+            const page = await launch('webview');
+            const invoke = (command, args) => page.evaluate(({ command, args }) => {
+                return window.sfmBridge.invoke(command, args);
+            }, { command, args });
+            const runJob = (command, args) => page.evaluate(({ command, args }) => new Promise((resolve, reject) => {
+                const progress = window.sfmBridge.channel(event => {
+                    if (event.phase === 'finished') resolve(event.result);
+                    if (event.phase === 'failed') reject(new Error(event.message));
+                });
+                window.sfmBridge.invoke(command, { ...args, progress }).catch(reject);
+            }), { command, args });
+            const transfer = args => runJob('start_copy', args);
+
+            const listing = await invoke('list_directory', { path: fixture });
+            assert(listing.entries.some(entry => entry.name === 'Hello Windows.txt'));
+            assert.equal(await invoke('recent_supported'), true);
+            const created = await invoke('create_folder', { parent: fixture });
+            assert((await fs.stat(created.path)).isDirectory());
+            const renamed = await invoke('rename_entry', {
+                parent: fixture,
+                sourceName: path.basename(created.path),
+                newName: 'Renamed folder'
+            });
+            assert.equal(renamed.path, path.join(fixture, 'Renamed folder'));
+            assert((await fs.stat(renamed.path)).isDirectory());
+            const templates = await invoke('list_document_templates');
+            assert.deepEqual(templates.names, ['Note.txt']);
+            for (const expectedName of ['Note.txt', 'Note (Copy 1).txt', 'Note (Copy 2).txt']) {
+                const document = await invoke('create_document', { parent: renamed.path, name: 'Note.txt' });
+                assert.equal(path.basename(document.path), expectedName);
+                assert.equal(await fs.readFile(document.path, 'utf8'), 'Sample template');
+            }
+            async function exerciseTransfers(destination) {
+                const listing = await invoke('list_directory', { path: destination });
+                assert.deepEqual(listing.entries, []);
+                const conflictPath = path.join(destination, path.basename(sample));
+                await fs.writeFile(conflictPath, 'Original destination');
+                const conflicts = await transfer({ sources: [sample], destination });
+                assert.equal(conflicts.conflicts.length, 1);
+                const overwrite = await transfer({ sources: [sample], destination, overwrites: conflicts.conflicts });
+                assert.deepEqual(overwrite.failures, []);
+                assert.equal(await fs.readFile(conflictPath, 'utf8'), 'SFM Windows smoke test\n');
+                const backup = (await fs.readdir(destination)).find(name => name.startsWith('.sfm-overwrite-'));
+                assert.equal(await fs.readFile(path.join(destination, backup, 'original'), 'utf8'), 'Original destination');
+                const copy = await transfer({ sources: [renamed.path], destination });
+                assert.deepEqual(copy.failures, []);
+                assert.equal(await fs.readFile(path.join(destination, 'Renamed folder', 'Note.txt'), 'utf8'), 'Sample template');
+                const zip = await transfer({ sources: [sample], destination, archive: 'compress' });
+                assert.deepEqual(zip.failures, []);
+                const extraction = await transfer({ sources: zip.completed, destination, archive: 'extract' });
+                assert.deepEqual(extraction.failures, []);
+                assert.equal(await fs.readFile(path.join(extraction.completed[0], 'Hello Windows.txt'), 'utf8'), 'SFM Windows smoke test\n');
+                const zipConflict = await transfer({ sources: [sample], destination, archive: 'compress' });
+                assert.equal(zipConflict.conflicts.length, 1);
+                const zipOverwrite = await transfer({ sources: [sample], destination, archive: 'compress', overwrites: zipConflict.conflicts });
+                assert.deepEqual(zipOverwrite.failures, []);
+                const tarDestination = path.join(destination, 'Tar');
+                await fs.mkdir(tarDestination);
+                const tar = await transfer({ sources: [sample], destination: tarDestination, archive: 'compress-tar-xz' });
+                const untar = await transfer({ sources: tar.completed, destination: tarDestination, archive: 'extract' });
+                assert.deepEqual(untar.failures, []);
+                assert.equal(await fs.readFile(path.join(untar.completed[0], path.basename(sample)), 'utf8'), 'SFM Windows smoke test\n');
+                const removed = await runJob('start_delete', { parent: destination, names: ['Renamed folder'] });
+                assert.deepEqual(removed.failures, []);
+                assert.deepEqual(removed.completed, ['Renamed folder']);
+                assert.equal(removed.removed, 4);
+                await assert.rejects(fs.stat(path.join(destination, 'Renamed folder')), { code: 'ENOENT' });
+                assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
+            }
+            const destination = path.join(fixture, 'Destination');
+            await fs.mkdir(destination);
+            await exerciseTransfers(destination);
+            const linkedFolder = path.join(destination, 'Contains junction');
+            await fs.mkdir(linkedFolder);
+            await fs.symlink(renamed.path, path.join(linkedFolder, 'junction'), 'junction');
+            const guarded = await runJob('start_delete', { parent: destination, names: ['Contains junction'] });
+            assert.equal(guarded.removed, 0);
+            assert.match(guarded.failures[0].message, /reparse points/);
+            assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
+            if (shareRoot) {
+                assert(/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(shareRoot), 'Use an absolute UNC or mapped-drive path');
+                shareFixture = await fs.mkdtemp(path.join(shareRoot, 'sfm-smoke-'));
+                await exerciseTransfers(shareFixture);
+                const moveSource = path.join(fixture, 'Move to share.txt');
+                await fs.writeFile(moveSource, 'Move fixture');
+                const moved = await transfer({ sources: [moveSource], destination: shareFixture, moveSources: true });
+                assert.deepEqual(moved.failures, []);
+                assert.deepEqual(moved.movedSources, [moveSource]);
+                assert.equal(await fs.readFile(path.join(shareFixture, path.basename(moveSource)), 'utf8'), 'Move fixture');
+                await assert.rejects(fs.stat(moveSource), { code: 'ENOENT' });
+            }
+            const properties = await invoke('entry_properties', { path: sample });
+            assert.equal(properties.windowsAccess.read, true);
+            assert.equal(properties.windowsAccess.write, true);
+            const associated = await invoke('open_with', { path: sample });
+            assert(Array.isArray(associated) && associated.every(app => app.id && app.name));
+            await assert.rejects(invoke('open_entry', { path: renamed.path }), /Only regular files/);
+            await navigate(page, fixture);
+            const sampleCard = page.getByRole('button', { name: 'Hello Windows.txt', exact: true });
+            await sampleCard.click({ modifiers: ['Control'], timeout: 5000 });
+            await page.locator('.tauri-properties').click();
+            const props = page.getByRole('region', { name: 'Properties', exact: true });
+            await props.getByText(sample, { exact: true }).waitFor({ timeout: 5000 });
+            await props.getByText('Write for current user', { exact: true }).waitFor({ timeout: 5000 });
+            await page.getByRole('button', { name: 'Close Properties tab', exact: true }).click();
+            const external = path.join(fixture, 'External update.txt');
+            await fs.writeFile(external, 'refresh');
+            const originalCard = page.getByRole('button', { name: 'External update.txt', exact: true });
+            await originalCard.click({ modifiers: ['Control'], timeout: 5000 });
+            assert.equal(await originalCard.getAttribute('aria-pressed'), 'true');
+            await fs.rename(external, path.join(fixture, 'External rename.txt'));
+            const renamedCard = page.getByRole('button', { name: 'External rename.txt', exact: true });
+            await renamedCard.waitFor({ timeout: 5000 });
+            assert.equal(await renamedCard.getAttribute('aria-pressed'), 'true');
+            if (openFile === '--open-file') await invoke('open_entry', { path: sample });
+
+            await page.locator('.tauri-new-tab').click();
+            await navigate(page, renamed.path);
+            await page.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor();
+            const templatesPath = path.join(fixture, 'Templates');
+            await navigate(page, templatesPath);
+            await page.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor();
+            const closed = once(app, 'exit');
+            await page.locator('.titlebar-close').click();
+            assert.equal((await closed)[0], 0);
+            await browser.close().catch(() => {});
+
+            const restored = await launch('webview-restart');
+            await restored.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor({ timeout: 10000 });
+            await restored.getByRole('tab', { name: fixture, exact: true }).waitFor({ timeout: 5000 });
+            await restored.getByRole('button', { name: 'Back', exact: true }).click();
+            await restored.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor({ timeout: 5000 });
+        })()]);
+        console.log('Windows WebView2 smoke passed');
+    } finally {
+        startup.abort();
+        if (browser) await browser.close().catch(() => {});
+        if (app?.pid && app.exitCode === null && app.signalCode === null) {
+            const closed = once(app, 'exit');
+            app.kill();
+            await closed;
+        }
+        await fs.rm(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+        if (shareFixture) await fs.rm(shareFixture, { recursive: true, force: true });
+    }
+}
+
+smoke().catch(error => {
+    console.error(error);
+    process.exitCode = 1;
+});

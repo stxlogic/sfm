@@ -6,9 +6,10 @@ use std::os::windows::io::AsRawHandle;
 use std::path::{Component, Path, Prefix};
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileType, MoveFileExW, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_TYPE_DISK, FILE_TYPE_REMOTE,
+    FileRenameInfo, GetFileType, MoveFileExW, SetFileInformationByHandle, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TEMPORARY, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_SHARE_READ,
+    FILE_TYPE_DISK, FILE_TYPE_REMOTE,
 };
 
 pub fn open_entry(path: &Path, access: u32) -> io::Result<File> {
@@ -94,6 +95,32 @@ pub fn move_without_replace(source: &Path, target: &Path) -> io::Result<()> {
     let source: Vec<u16> = source.as_os_str().encode_wide().chain([0]).collect();
     let target: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
     if unsafe { MoveFileExW(source.as_ptr(), target.as_ptr(), 0) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn rename_open_without_replace(file: &File, target: &Path) -> io::Result<()> {
+    let name: Vec<u16> = target.as_os_str().encode_wide().chain([0]).collect();
+    let header = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
+    let length = (header + size_of_val(name.as_slice())).max(size_of::<FILE_RENAME_INFO>());
+    let mut storage = vec![0usize; length.div_ceil(size_of::<usize>())];
+    let buffer = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let ok = unsafe {
+        (*buffer).FileNameLength = (size_of_val(name.as_slice()) - size_of::<u16>()) as u32;
+        std::ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            storage.as_mut_ptr().cast::<u8>().add(header).cast(),
+            name.len(),
+        );
+        SetFileInformationByHandle(
+            file.as_raw_handle(),
+            FileRenameInfo,
+            buffer.cast(),
+            length as u32,
+        )
+    };
+    if ok == 0 {
         return Err(io::Error::last_os_error());
     }
     Ok(())

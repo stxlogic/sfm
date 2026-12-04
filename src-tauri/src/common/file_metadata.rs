@@ -127,3 +127,39 @@ pub(super) fn perms_from_stats(path: &Path, metadata: &Metadata) -> (bool, bool)
     };
     (readable, !metadata.permissions().readonly())
 }
+
+#[cfg(windows)]
+#[derive(serde::Serialize)]
+pub struct WindowsAccess {
+    pub read: Option<bool>,
+    pub write: Option<bool>,
+    pub delete: Option<bool>,
+}
+
+#[cfg(windows)]
+pub fn windows_access(path: &Path) -> WindowsAccess {
+    use std::io::ErrorKind;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_DATA, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+    };
+
+    // These access masks are read/list and write/create on files and directories respectively.
+    // Opening an existing entry with those rights asks Windows and the share server to authorize it.
+    let check = |rights| match fs::OpenOptions::new()
+        .access_mode(rights)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)
+    {
+        Ok(_) => Some(true),
+        Err(error) if error.kind() == ErrorKind::PermissionDenied => Some(false),
+        Err(_) => None,
+    };
+    WindowsAccess {
+        read: check(FILE_READ_DATA),
+        write: check(FILE_WRITE_DATA | FILE_APPEND_DATA),
+        delete: check(DELETE),
+    }
+}

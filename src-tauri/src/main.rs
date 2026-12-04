@@ -26,6 +26,9 @@ mod windows_paths;
 #[cfg(windows)]
 #[path = "workers/windows_transfer.rs"]
 mod windows_transfer;
+#[cfg(windows)]
+#[path = "workers/windows_replace.rs"]
+mod windows_replace;
 
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -572,9 +575,10 @@ fn start_copy(
 ) -> Result<String, String> {
     validate_caller(&window)?;
     let moving = move_sources.unwrap_or(false);
-    if !matches!(archive.as_deref(), None | Some("compress"))
+    if !matches!(archive.as_deref(), None | Some("compress" | "compress-tar-gz" | "compress-tar-xz" | "extract"))
         || (archive.is_some() && moving)
-        || overwrites.is_some_and(|choices| !choices.is_empty())
+        || (archive.as_deref() == Some("extract") && sources.len() != 1)
+        || (archive.as_deref() == Some("extract") && overwrites.as_ref().is_some_and(|choices| !choices.is_empty()))
     {
         return Err(
             "This Windows operation does not support the selected format or overwrite".to_owned(),
@@ -610,20 +614,28 @@ fn start_copy(
             };
             let directory = Path::new(&destination);
             if archive.is_none() {
-                return windows_transfer::run(&sources, directory, moving, flag, |count, bytes| {
+                return windows_transfer::run(&sources, directory, overwrites.as_deref().unwrap_or(&[]), moving, flag, |count, bytes| {
                     report(count, bytes, None, sources.len());
                 })
                 .map_err(|error| error.to_string());
             }
-            let target = windows_archive::compress(
-                &sources,
-                directory,
-                flag,
-                |count, bytes, total_bytes, total_entries| {
-                    report(count, bytes, Some(total_bytes), total_entries)
-                },
-            )
-            .map_err(|error| error.to_string())?;
+            let archive_progress = |count, bytes, total_bytes, total_entries| {
+                report(count, bytes, Some(total_bytes), total_entries)
+            };
+            let target = match archive.as_deref() {
+                Some("extract") => {
+                    let source = Path::new(&sources[0]);
+                    if source.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip")) {
+                        windows_archive::extract(source, directory, flag, archive_progress)
+                    } else {
+                        windows_archive::extract_other(source, directory, flag, archive_progress)
+                    }
+                }
+                Some(kind) => return windows_archive::compress_with_recovery(
+                    &sources, directory, kind, overwrites.as_deref().unwrap_or(&[]), flag, archive_progress
+                ).map_err(|error| error.to_string()),
+                None => unreachable!("regular transfers are handled above"),
+            }.map_err(|error| error.to_string())?;
             Ok(copy_result::CopyResult {
                 completed: vec![target.to_string_lossy().into_owned()],
                 changed_destinations: vec![target],
@@ -916,12 +928,10 @@ struct DocumentTemplates {
 #[tauri::command]
 async fn list_document_templates(window: WebviewWindow) -> Result<DocumentTemplates, String> {
     validate_caller(&window)?;
-    let folder = dirs::home_dir()
-        .ok_or("Home folder unavailable")?
-        .join("Templates");
+    let folder = document_templates_folder()?;
     tauri::async_runtime::spawn_blocking(move || {
         let mut names = Vec::new();
-        if cfg!(target_os = "linux") {
+        if cfg!(any(target_os = "linux", windows)) {
             match std::fs::read_dir(&folder) {
                 Ok(entries) => {
                     for entry in entries.take(500).flatten() {
@@ -948,6 +958,15 @@ async fn list_document_templates(window: WebviewWindow) -> Result<DocumentTempla
     .map_err(|error| error.to_string())?
 }
 
+fn document_templates_folder() -> Result<PathBuf, String> {
+    #[cfg(windows)]
+    let home = configured_home_directory().map(PathBuf::from);
+    #[cfg(not(windows))]
+    let home = dirs::home_dir();
+    home.map(|path| path.join("Templates"))
+        .ok_or_else(|| "Home folder unavailable".to_owned())
+}
+
 #[tauri::command]
 async fn create_document(
     window: WebviewWindow,
@@ -958,15 +977,14 @@ async fn create_document(
     validate_caller(&window)?;
     validate_local_path(&parent)?;
     validate_entry_name(&name)?;
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", windows))]
     {
         let queue = queue.inner().clone();
         tauri::async_runtime::spawn_blocking(move || {
+            #[cfg(target_os = "linux")]
             use common::operation_queue::PathAccess;
-            let source = dirs::home_dir()
-                .ok_or("Home folder unavailable")?
-                .join("Templates")
-                .join(&name);
+            let templates = document_templates_folder()?;
+            let source = templates.join(&name);
             if !std::fs::symlink_metadata(&source).is_ok_and(|metadata| metadata.is_file()) {
                 return Err("Template is no longer a regular file".to_owned());
             }
@@ -980,10 +998,11 @@ async fn create_document(
                     Err(error) => return Err(error.to_string()),
                     Ok(_) if index == 100 => return Err("No available document name".into()),
                     Ok(_) => {
-                        let stem = target.file_stem().unwrap_or_default();
+                        let original = Path::new(&name);
+                        let stem = original.file_stem().unwrap_or_default();
                         let mut duplicate = stem.to_os_string();
                         duplicate.push(format!(" (Copy {index})"));
-                        if let Some(extension) = target.extension() {
+                        if let Some(extension) = original.extension() {
                             duplicate.push(".");
                             duplicate.push(extension);
                         }
@@ -991,33 +1010,44 @@ async fn create_document(
                     }
                 }
             }
-            let access = [
-                PathAccess::entry(&source, false),
-                PathAccess::entry(&target, true),
-                PathAccess::transfer_directory(&directory),
-            ]
-            .into_iter()
-            .collect::<std::io::Result<Vec<_>>>()
-            .map_err(|error| error.to_string())?;
-            let _permit = queue.try_start_paths(access)?;
-            let source = source
-                .to_str()
-                .ok_or("Unsupported template path")?
-                .to_owned();
-            let result = workers::copy_worker::transfer_with_progress(
-                &[source],
-                &directory,
-                Some(&[target.clone()]),
-                &[],
-                false,
-                &AtomicBool::new(false),
-                |_| {},
-            );
-            if let Some(failure) = result.failures.first() {
-                return Err(failure.message.clone());
+            #[cfg(windows)]
+            {
+                let _permit = queue.try_start()?;
+                let cancelled = AtomicBool::new(false);
+                let _source = windows_paths::hold_directory(&templates, &cancelled)
+                    .map_err(|error| error.to_string())?;
+                let _destination = windows_paths::hold_directory(&directory, &cancelled)
+                    .map_err(|error| error.to_string())?;
+                windows_transfer::copy_file(&source, &target, &cancelled, |_| {})
+                    .map_err(|error| error.to_string())?;
             }
-            if !result.conflicts.is_empty() || result.completed.is_empty() {
-                return Err("The document name is no longer available. Try again.".into());
+            #[cfg(target_os = "linux")]
+            {
+                let access = [
+                    PathAccess::entry(&source, false),
+                    PathAccess::entry(&target, true),
+                    PathAccess::transfer_directory(&directory),
+                ]
+                .into_iter()
+                .collect::<std::io::Result<Vec<_>>>()
+                .map_err(|error| error.to_string())?;
+                let _permit = queue.try_start_paths(access)?;
+                let source = source.to_str().ok_or("Unsupported template path")?.to_owned();
+                let result = workers::copy_worker::transfer_with_progress(
+                    &[source],
+                    &directory,
+                    Some(&[target.clone()]),
+                    &[],
+                    false,
+                    &AtomicBool::new(false),
+                    |_| {},
+                );
+                if let Some(failure) = result.failures.first() {
+                    return Err(failure.message.clone());
+                }
+                if !result.conflicts.is_empty() || result.completed.is_empty() {
+                    return Err("The document name is no longer available. Try again.".into());
+                }
             }
             let path = Path::new(&parent).join(target.file_name().unwrap());
             Ok(EntryChange {
@@ -1028,7 +1058,7 @@ async fn create_document(
         .await
         .map_err(|error| error.to_string())?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = queue;
         Err("Document templates are currently available on Linux".into())
@@ -1086,15 +1116,30 @@ async fn rename_entry(
 async fn entry_properties(
     window: WebviewWindow,
     path: String,
-) -> Result<common::libfs::FileEntry, String> {
+) -> Result<EntryProperties, String> {
     validate_caller(&window)?;
     validate_local_path(&path)?;
     tauri::async_runtime::spawn_blocking(move || {
-        common::libfs::get_file(Path::new(&path))
-            .map_err(|error| format!("Could not read properties: {error}"))
+        let path = Path::new(&path);
+        let entry = common::libfs::get_file(path)
+            .map_err(|error| format!("Could not read properties: {error}"))?;
+        Ok(EntryProperties {
+            entry,
+            #[cfg(windows)]
+            windows_access: common::file_metadata::windows_access(path),
+        })
     })
     .await
     .map_err(|error| format!("Properties task failed: {error}"))?
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryProperties {
+    #[serde(flatten)]
+    entry: common::libfs::FileEntry,
+    #[cfg(windows)]
+    windows_access: common::file_metadata::WindowsAccess,
 }
 
 #[tauri::command]
@@ -1523,6 +1568,8 @@ fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), St
     }
     #[cfg(target_os = "linux")]
     common::directory_watch::sync(window, paths);
+    #[cfg(windows)]
+    common::directory_watch::sync(window, paths)?;
     Ok(())
 }
 
@@ -1893,8 +1940,43 @@ async fn open_entry(window: WebviewWindow, path: String) -> Result<(), String> {
         .await
         .map_err(|error| format!("Open task failed: {error}"))?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+            if !metadata.is_file() {
+                return Err("Only regular files can be opened with an application".to_owned());
+            }
+            shell_open(&path).map_err(|code| format!("Default application launch failed ({code})"))
+        })
+        .await
+        .map_err(|error| format!("Open task failed: {error}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     Err("Opening files is not available on this platform yet".to_owned())
+}
+
+#[cfg(windows)]
+fn shell_open(target: &str) -> Result<(), isize> {
+    use std::ptr::{null, null_mut};
+    use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+
+    let target: Vec<u16> = target.encode_utf16().chain(std::iter::once(0)).collect();
+    let result = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            null(),
+            target.as_ptr(),
+            null(),
+            null(),
+            SW_SHOWNORMAL,
+        )
+    } as isize;
+    if result > 32 {
+        Ok(())
+    } else {
+        Err(result)
+    }
 }
 
 #[derive(Serialize)]
@@ -1969,7 +2051,13 @@ async fn open_with(
         .await
         .map_err(|error| format!("Open With task failed: {error}"))?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || common::windows_shell::open_with(&path, app_id.as_deref()))
+        .await
+        .map_err(|error| format!("Open With task failed: {error}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = app_id;
         Ok(None)
@@ -2067,7 +2155,40 @@ async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), Stri
             .await
             .ok_or("The application chooser closed unexpectedly")?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::ERROR_CANCELLED;
+        use windows_sys::Win32::UI::Shell::{SHOpenWithDialog, OAIF_EXEC, OPENASINFO};
+
+        let target = tauri::async_runtime::spawn_blocking(move || {
+            let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
+            if !metadata.is_file() {
+                return Err("Only regular files can be opened with an application".to_owned());
+            }
+            Ok(path.encode_utf16().chain([0]).collect::<Vec<_>>())
+        })
+        .await
+        .map_err(|error| format!("Open With task failed: {error}"))??;
+        let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+        let (sender, mut receiver) = tauri::async_runtime::channel(1);
+        window.run_on_main_thread(move || {
+            let options = OPENASINFO {
+                pcszFile: target.as_ptr(),
+                pcszClass: std::ptr::null(),
+                oaifInFlags: OAIF_EXEC,
+            };
+            let result = unsafe { SHOpenWithDialog(owner as _, &options) };
+            let cancelled = (0x8007_0000 | ERROR_CANCELLED) as i32;
+            let outcome = if result >= 0 || result == cancelled {
+                Ok(())
+            } else {
+                Err(format!("The Windows app picker failed (0x{:08X})", result as u32))
+            };
+            let _ = sender.try_send(outcome);
+        }).map_err(|error| error.to_string())?;
+        receiver.recv().await.ok_or("The Windows app picker closed unexpectedly")?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     Err("The system application chooser is unavailable on this platform".into())
 }
 
@@ -2185,7 +2306,33 @@ async fn launch_folder_tool(
         .await
         .map_err(|error| format!("Launcher task failed: {error}"))?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        if analyze {
+            return Err("Disk Usage Analyzer is unavailable on Windows".into());
+        }
+        tauri::async_runtime::spawn_blocking(move || {
+            use std::os::windows::process::CommandExt;
+
+            let system = std::env::var_os("SystemRoot")
+                .map(PathBuf::from)
+                .filter(|path| path.is_absolute())
+                .ok_or("Windows system folder unavailable")?;
+            let mut terminal = std::process::Command::new(
+                system.join("System32/WindowsPowerShell/v1.0/powershell.exe"),
+            );
+            terminal
+                .args(["-NoLogo", "-NoProfile"])
+                .current_dir(&path)
+                .creation_flags(0x10) // CREATE_NEW_CONSOLE
+                .spawn()
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        })
+        .await
+        .map_err(|error| format!("Launcher task failed: {error}"))?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = analyze;
         Err("This action is currently available on Linux".to_owned())
@@ -2459,7 +2606,17 @@ async fn drag_files_out(window: WebviewWindow, paths: Vec<String>) -> Result<(),
             .await
             .unwrap_or_else(|| Err("The file drag was interrupted.".into()))
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+        let (finish, mut response) = tauri::async_runtime::channel(1);
+        window.run_on_main_thread(move || {
+            let outcome = common::windows_shell::drag_files(owner, &paths);
+            let _ = finish.try_send(outcome);
+        }).map_err(|error| error.to_string())?;
+        response.recv().await.unwrap_or_else(|| Err("The file drag was interrupted.".into()))
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     Err("Dragging to other apps is currently available on Linux.".into())
 }
 
@@ -2482,19 +2639,7 @@ async fn open_project_homepage(window: WebviewWindow) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        use std::ptr::{null, null_mut};
-        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
-        let url: Vec<u16> = HOMEPAGE.encode_utf16().chain(std::iter::once(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(
-                null_mut(), null(), url.as_ptr(), null(), null(), SW_SHOWNORMAL,
-            )
-        };
-        if result as isize > 32 {
-            Ok(())
-        } else {
-            Err(format!("Default browser launch failed ({})", result as isize))
-        }
+        shell_open(HOMEPAGE).map_err(|code| format!("Default browser launch failed ({code})"))
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     Err("Opening the project homepage is unavailable on this platform".into())
@@ -2503,7 +2648,7 @@ async fn open_project_homepage(window: WebviewWindow) -> Result<(), String> {
 #[tauri::command]
 fn recent_supported(window: WebviewWindow) -> Result<bool, String> {
     validate_caller(&window)?;
-    Ok(cfg!(target_os = "linux"))
+    Ok(cfg!(any(target_os = "linux", windows)))
 }
 
 #[tauri::command]
@@ -2521,7 +2666,13 @@ async fn list_recent(window: WebviewWindow) -> Result<common::libfs::Progressive
         .await
         .map_err(|error| error.to_string())?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(common::windows_shell::recent)
+            .await
+            .map_err(|error| error.to_string())?
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
     Err("Recent is currently available on Linux".into())
 }
 
@@ -2569,7 +2720,17 @@ async fn list_dashboard(
         }
         #[cfg(not(target_os = "linux"))]
         {
-            for path in workspace_paths.into_iter().collect::<std::collections::HashSet<_>>() {
+            #[cfg(windows)]
+            match common::windows_shell::recent() {
+                Ok(recent) => listing = recent,
+                Err(message) => listing.failures.push(ListingFailure { path: "Recent".into(), message }),
+            }
+            let mut seen = std::collections::HashSet::new();
+            seen.extend(listing.entries.iter().map(|entry| entry.path.to_owned()));
+            for path in workspace_paths {
+                if !seen.insert(path.clone()) {
+                    continue;
+                }
                 match common::libfs::get_file(Path::new(&path)) {
                     Ok(entry) => listing.entries.push(entry),
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -2917,6 +3078,10 @@ fn main() {
                 .on_navigation(move |url| is_trusted_navigation(url, dev_url.as_ref()))
                 .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
                 .build()?;
+            #[cfg(windows)]
+            if let Err(error) = common::devices::watch_windows_devices(&main_window) {
+                eprintln!("{error}");
+            }
             #[cfg(target_os = "linux")]
             {
                 use gtk::prelude::*;

@@ -13,6 +13,54 @@ pub struct Device {
 }
 
 #[cfg(windows)]
+pub fn watch_windows_devices(window: &tauri::WebviewWindow) -> Result<(), String> {
+    use tauri::Emitter;
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows_sys::Win32::UI::{
+        Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+        WindowsAndMessaging::{
+            DBT_DEVICEARRIVAL, DBT_DEVICEREMOVECOMPLETE, DBT_DEVNODES_CHANGED, WM_DEVICECHANGE,
+            WM_NCDESTROY,
+        },
+    };
+
+    unsafe extern "system" fn device_message(
+        hwnd: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        id: usize,
+        data: usize,
+    ) -> LRESULT {
+        let window = data as *mut tauri::WebviewWindow;
+        if message == WM_DEVICECHANGE
+            && matches!(
+                wparam as u32,
+                DBT_DEVICEARRIVAL | DBT_DEVICEREMOVECOMPLETE | DBT_DEVNODES_CHANGED
+            )
+        {
+            let target = unsafe { (*window).clone() };
+            let _ = target.emit("devices-changed", ());
+        }
+        if message == WM_NCDESTROY {
+            unsafe {
+                RemoveWindowSubclass(hwnd, Some(device_message), id);
+                drop(Box::from_raw(window));
+            }
+        }
+        unsafe { DefSubclassProc(hwnd, message, wparam, lparam) }
+    }
+
+    let handle = window.hwnd().map_err(|error| error.to_string())?.0;
+    let data = Box::into_raw(Box::new(window.clone()));
+    if unsafe { SetWindowSubclass(handle as _, Some(device_message), 1, data as usize) } == 0 {
+        unsafe { drop(Box::from_raw(data)) };
+        return Err("Windows device-change notifications are unavailable".into());
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 impl Device {
     pub(super) fn windows_share(
         name: String,
@@ -461,7 +509,11 @@ mod tests {
 
     #[test]
     fn gio_reports_capacity_for_the_local_filesystem() {
-        let space = disk_space(&filesystem_uri("/", false).unwrap(), &gio::Cancellable::new()).unwrap();
+        let space = disk_space(
+            &filesystem_uri("/", false).unwrap(),
+            &gio::Cancellable::new(),
+        )
+        .unwrap();
         assert!(space.total > 0);
         assert!(space.available <= space.total);
     }

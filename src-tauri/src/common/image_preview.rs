@@ -31,6 +31,10 @@ impl Drop for PreviewPermit {
 /// SVG is returned for an isolated <img> context.
 pub fn read_preview(path: &Path) -> Option<String> {
     let extension = path.extension()?.to_str()?.to_ascii_lowercase();
+    #[cfg(windows)]
+    if matches!(extension.as_str(), "mp4" | "mov" | "webm" | "mkv" | "avi") {
+        return super::windows_shell::thumbnail(path, 512 * 1024 * 1024);
+    }
     #[cfg(target_os = "linux")]
     if matches!(extension.as_str(), "mp4" | "mov" | "webm" | "mkv" | "avi") {
         let file = open_preview_source(path)?;
@@ -82,6 +86,10 @@ pub fn read_preview(path: &Path) -> Option<String> {
     }
     if !raster_signature(&bytes, decoder) {
         return None;
+    }
+    #[cfg(windows)]
+    if decoder != "png" {
+        return super::windows_shell::thumbnail(path, MAX_SOURCE_BYTES);
     }
     raster_preview(&bytes, decoder)
 }
@@ -163,7 +171,47 @@ fn raster_preview(bytes: &[u8], decoder: &str) -> Option<String> {
     (png.len() <= 512 * 1024).then(|| format!("data:image/png;base64,{}", STANDARD.encode(png)))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(windows)]
+fn raster_preview(bytes: &[u8], decoder: &str) -> Option<String> {
+    if decoder != "png" {
+        return None;
+    }
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+    decoder.set_limits(png::Limits {
+        bytes: 32 * 1024 * 1024,
+    });
+    decoder.set_transformations(png::Transformations::normalize_to_color8());
+    let mut reader = decoder.read_info().ok()?;
+    let capacity = reader
+        .output_buffer_size()
+        .filter(|size| *size <= 32 * 1024 * 1024)?;
+    let mut pixels = vec![0; capacity];
+    let info = reader.next_frame(&mut pixels).ok()?;
+    let (width, height) = (info.width as usize, info.height as usize);
+    let scale = width.max(height).div_ceil(256).max(1);
+    let (preview_width, preview_height) = (width.div_ceil(scale), height.div_ceil(scale));
+    let channels = info.color_type.samples();
+    let mut preview = Vec::with_capacity(preview_width * preview_height * channels);
+    for y in (0..height).step_by(scale) {
+        let row = y * info.line_size;
+        for x in (0..width).step_by(scale) {
+            let start = row + x * channels;
+            preview.extend_from_slice(pixels.get(start..start + channels)?);
+        }
+    }
+    let mut encoded = Vec::new();
+    let mut encoder = png::Encoder::new(&mut encoded, preview_width as u32, preview_height as u32);
+    encoder.set_color(info.color_type);
+    encoder
+        .write_header()
+        .ok()?
+        .write_image_data(&preview)
+        .ok()?;
+    (encoded.len() <= 512 * 1024)
+        .then(|| format!("data:image/png;base64,{}", STANDARD.encode(encoded)))
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
 fn raster_preview(_bytes: &[u8], _decoder: &str) -> Option<String> {
     None
 }
@@ -171,6 +219,28 @@ fn raster_preview(_bytes: &[u8], _decoder: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_png_preview_is_bounded_and_rejects_corrupt_data() {
+        let mut source = Vec::new();
+        let mut encoder = png::Encoder::new(&mut source, 512, 128);
+        encoder.set_color(png::ColorType::Rgb);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![255; 512 * 128 * 3])
+            .unwrap();
+        let preview = raster_preview(&source, "png").unwrap();
+        let bytes = STANDARD
+            .decode(preview.strip_prefix("data:image/png;base64,").unwrap())
+            .unwrap();
+        let reader = png::Decoder::new(std::io::Cursor::new(bytes))
+            .read_info()
+            .unwrap();
+        assert_eq!((reader.info().width, reader.info().height), (256, 64));
+        assert!(raster_preview(&source[..20], "png").is_none());
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
@@ -238,7 +308,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        let svg = root.join("literal # <name>.SVG");
+        let svg = root.join("literal # (name).SVG");
         let markup = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>";
         std::fs::write(&svg, markup).unwrap();
         assert_eq!(

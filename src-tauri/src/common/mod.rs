@@ -1,6 +1,9 @@
 pub mod devices;
 #[cfg(target_os = "linux")]
 pub mod directory_watch;
+#[cfg(windows)]
+#[path = "windows_directory_watch.rs"]
+pub mod directory_watch;
 pub mod file_metadata;
 #[cfg(any(target_os = "linux", windows))]
 pub mod icon_manager;
@@ -21,3 +24,5 @@ pub mod recent;
 
 #[cfg(windows)]
 pub mod windows_network;
+#[cfg(windows)]
+pub mod windows_shell;

@@ -32,7 +32,9 @@ Linux grid/list/grouped views now render bounded PNG, JPEG, GIF, BMP, WebP and
 PNG-backed ICO thumbnails, plus SVG previews in isolated image elements. Previews
 load near the viewport, use a bounded memory cache and retain generic icons on
 failure. Raster inputs over 16 MiB and SVG inputs over 1 MiB use fallback icons;
-Windows raster previews remain unimplemented.
+Windows supports bounded PNG previews and requests local JPEG, GIF, BMP, WebP,
+ICO and video thumbnails from the Windows Shell. Files without a supported
+thumbnail provider use their fallback icons.
 See `CONVERSION_PLAN.md` for feature status and verification limits. See [SPEC.md](SPEC.md) for product and UX decisions.
 
 ## Code organization
@@ -92,6 +94,35 @@ configured with the [Tauri Windows prerequisites](https://v2.tauri.app/start/pre
 The MSI is written under `src-tauri/target/release/bundle/msi/` and the
 NSIS setup EXE under `src-tauri/target/release/bundle/nsis/`. These are
 conversion test builds. See the plan for Windows features and acceptance still open.
+
+### Windows smoke test
+
+Run from the repository root in PowerShell with a desktop session and WebView2.
+The smoke build uses a separate Tauri application identifier. The runner starts
+the real app with a temporary Home and WebView2 profile. It checks directory
+listing and external rename tracking, folder creation and rename, template
+collisions, folder copy, overwrite backup retention, recursive Delete and junction
+protection, ZIP and TAR.XZ round-trips, file access in Properties, and tab and
+Back history restore after a native restart.
+
+```powershell
+npm.cmd run build:bridge
+$env:TAURI_CONFIG = '{"identifier":"com.stringboard.sfm.windows-smoke"}'
+try {
+    cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol
+    if ($LASTEXITCODE -ne 0) { throw 'Windows smoke build failed' }
+} finally {
+    Remove-Item Env:TAURI_CONFIG
+}
+npm.cmd run test:windows:smoke -- .\src-tauri\target\debug\electron-file-manager-tauri.exe
+```
+
+Append `--open-file` to have Windows open the fixture text file in its associated app.
+Set `SFM_SMOKE_SMB_ROOT` to an already authenticated, writable share used for
+testing to repeat listing, copy, overwrite, archive round-trips, recursive Delete,
+and a move from the local fixture to that share. Run once with its UNC path and
+once with its mapped drive. The runner creates and cleans up a uniquely named
+test directory under the supplied path.
 
 Local filesystem commands require absolute paths. The location editor also accepts
 local `file://` URLs and completes directory names. On Linux, supported network

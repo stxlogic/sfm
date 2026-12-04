@@ -1,7 +1,7 @@
 /* Pointer events keep the Copy modifier available on Wayland during an internal drag. */
 function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOutside }) {
     const threshold = 5;
-    const canDragOutside = navigator.platform.startsWith('Linux');
+    const canDragOutside = /^(Linux|Win)/.test(navigator.platform);
     let gesture = null;
     let suppressClick = false;
     function updateTarget(event) {

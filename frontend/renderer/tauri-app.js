@@ -380,6 +380,7 @@ const deviceSpaceRetryMs = 30_000;
 let fileMenuContext = null;
 let deviceRefreshQueued = false;
 let deviceRefreshTimer;
+let devicePollTimer;
 let stopWatchingDevices;
 let directoryWatch;
 let stopWatchingFileDrops;
@@ -881,18 +882,17 @@ function updateActionButtons() {
     renameButton.disabled = !canDelete;
     deleteButton.disabled = !deleteSupported || !canDelete;
     const canTransferSelection = copySupported && Boolean(selectedEntries?.length);
-    copyButton.disabled = !canTransferSelection
-        || (windowsNetwork() && selectedEntries.some(entry => entry.isDirectory));
+    copyButton.disabled = !canTransferSelection;
     cutButton.disabled = !canTransferSelection || !deleteSupported || !canDelete;
     const moveAlreadySubmitted = clipboardMode === 'move'
         && [...activeOperations, ...waitingTransfers].some(session => session.clipboard === copyClipboard);
     pasteButton.disabled = !folderLocation || Boolean(tab?.search) || !copySupported || !canSelect || !copyClipboard.length || moveAlreadySubmitted
         || waitingTransfers.size >= MAX_WAITING_TRANSFERS;
-    const supportsFullArchives = copySupported && !windowsNetwork();
+    const supportsFullArchives = copySupported && (!windowsNetwork() || zipCompressionSupported);
     for (const [mode, { button }] of Object.entries(archiveActions)) {
         const hasDestination = folderLocation || (isAggregateLocation(tab?.path)
             && selectedEntries?.every(entry => entryParent(entry)));
-        const supported = supportsFullArchives || (mode === 'compress' && zipCompressionSupported);
+        const supported = supportsFullArchives || zipCompressionSupported;
         button.disabled = !hasDestination || Boolean(tab?.search) || !supported || !selectedEntries?.length
             || waitingTransfers.size >= MAX_WAITING_TRANSFERS
             || (mode === 'extract' && !selectedEntries.every(isArchiveEntry));
@@ -951,7 +951,7 @@ async function archiveSelected(mode, archiveFormat = zipFormat) {
     const entries = tab && selectedSafeEntries(tab);
     if (archiveActions[mode].button.disabled || !entries?.length) return;
     if (mode === 'compress') {
-        if (archiveFormat !== zipFormat && (!copySupported || windowsNetwork())) return;
+        if (archiveFormat !== zipFormat && (!copySupported || (windowsNetwork() && !zipCompressionSupported))) return;
         let destination = tab.path;
         if (isAggregateLocation(tab.path)) {
             const { path, requestId } = tab;
@@ -1779,6 +1779,10 @@ async function refreshDevices() {
     try {
         const reply = await invoke('list_devices');
         if (!Array.isArray(reply)) throw new Error('Invalid device list');
+        if (deviceStatus === 'No devices found' && JSON.stringify(reply) === JSON.stringify(devices)) {
+            reconcileDeviceSpaceProbes();
+            return;
+        }
         const activePath = activeTab()?.path;
         const previousBreadcrumbs = activePath && JSON.stringify(breadcrumbPaths(activePath));
         const previousRoots = mountedDeviceRoots(devices);
@@ -2244,7 +2248,7 @@ function renderFileMenu() {
         Sort: () => Array.from(sortSelect.options, option => [
             option.textContent, () => setSortMode(...option.value.split(':')), option.selected
         ]),
-        Compress: () => archiveFormats.filter(format => format === zipFormat || (copySupported && !windowsNetwork())).map(format => [
+        Compress: () => archiveFormats.filter(format => format === zipFormat || (copySupported && (!windowsNetwork() || zipCompressionSupported))).map(format => [
             format.suffix.slice(1), () => archiveSelected('compress', format)
         ]),
         'Group By': () => Array.from(groupSelect.options, option => [
@@ -2257,6 +2261,9 @@ function renderFileMenu() {
     const flyoutLink = label => [label, () => {
         openFileMenuFlyout(fileMenu.querySelector(`[data-menu-flyout="${label}"]`), flyouts[label], true);
     }, true];
+    const diskUsageItems = (path, enabled, divider = false) => navigator.platform.startsWith('Linux')
+        ? [...(divider ? [null] : []), ['Disk Usage Analyzer', enabled && (() => void openFolderTool(tab, path, 'disk_usage_analyzer'))]]
+        : [];
     const items = shortcut ? [
             ['Rename', () => renameWorkspace(shortcut, card)],
             null,
@@ -2268,7 +2275,7 @@ function renderFileMenu() {
             ['Open', () => navigate(placePath)],
             ['Open in New Tab', () => createTab(placePath)],
             ['Open in New Window'],
-            ['Disk Usage Analyzer', validSessionPath(placePath) && canActivateEntry(tab) && (() => void openFolderTool(tab, placePath, 'disk_usage_analyzer'))]
+            ...diskUsageItems(placePath, validSessionPath(placePath) && canActivateEntry(tab))
         ] : !entry ? [
             ['New Folder', !newFolderButton.disabled && createFolder],
             ['New Tab', () => createTab(tab.path)],
@@ -2282,7 +2289,7 @@ function renderFileMenu() {
             ['Paste', !pasteButton.disabled && pasteCopied],
             ['Select All', Boolean(tab.visiblePaths.length) && selectAll],
             ['Open in Terminal', validSessionPath(tab.path) && canActivateEntry(tab) && (() => void openFolderTool(tab, tab.path))],
-            ['Disk Usage Analyzer', validSessionPath(tab.path) && canActivateEntry(tab) && (() => void openFolderTool(tab, tab.path, 'disk_usage_analyzer'))],
+            ...diskUsageItems(tab.path, validSessionPath(tab.path) && canActivateEntry(tab)),
             ['Properties', !propertiesButton.disabled && !tab.selected.size && (() => showProperties())]
         ] : [
             ['Open', canOpen && (() => void activateEntry(tab, entry))],
@@ -2306,7 +2313,7 @@ function renderFileMenu() {
             ['Delete Permanently', !deleteButton.disabled && requestDelete],
             ...(entry.isDirectory ? [
                 null, ['Open in Terminal', localEntry && !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path))],
-                null, ['Disk Usage Analyzer', localEntry && !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path, 'disk_usage_analyzer'))]
+                ...diskUsageItems(entry.path, localEntry && !entry.isLossy && canActivateEntry(tab), true)
             ] : []),
             null,
             ['Properties', !propertiesButton.disabled && (() => showProperties())]
@@ -2878,7 +2885,9 @@ async function renderProperties(content, selected, path) {
     status.textContent = 'Loading properties…';
     content.append(status);
     try {
-        const entry = selected || await invoke('entry_properties', { path });
+        const windows = windowsNetwork();
+        const entry = selected && (!windows || selected.isLossy) ? selected
+            : await invoke('entry_properties', { path: selected?.path ?? path });
         const basic = document.createElement('section');
         basic.className = 'tauri-properties-basic';
         const details = document.createElement('dl');
@@ -2898,7 +2907,8 @@ async function renderProperties(content, selected, path) {
             ['Symbolic link', access(entry.isSymlink)]
         ]);
         basic.append(makeFileIcon(entry), details);
-        if (navigator.platform.startsWith('Linux') && !entry.isLossy && validSessionPath(entry.path)) {
+        if ((navigator.platform.startsWith('Linux') || (windows && !entry.isDirectory))
+            && !entry.isLossy && validSessionPath(entry.path)) {
             const openWith = document.createElement('button');
             openWith.type = 'button';
             openWith.textContent = 'Open With…';
@@ -2913,7 +2923,11 @@ async function renderProperties(content, selected, path) {
             });
             basic.append(openWith);
         }
-        const permissionFields = unixPermissionFields(entry.unixPermissions);
+        const permissionFields = entry.windowsAccess ? [
+            ['Read for current user', access(entry.windowsAccess.read)],
+            ['Write for current user', access(entry.windowsAccess.write)],
+            ['Delete for current user', access(entry.windowsAccess.delete)]
+        ] : unixPermissionFields(entry.unixPermissions);
         if (permissionFields.length) {
             const permissions = document.createElement('section');
             const heading = document.createElement('h3');
@@ -2921,7 +2935,7 @@ async function renderProperties(content, selected, path) {
             const modes = document.createElement('dl');
             propertyFields(modes, permissionFields);
             permissions.append(heading, modes);
-            if (!entry.isDirectory && !entry.isSymlink && !entry.isLossy && validSessionPath(entry.path)) {
+            if (entry.unixPermissions && !entry.isDirectory && !entry.isSymlink && !entry.isLossy && validSessionPath(entry.path)) {
                 const label = document.createElement('label');
                 const toggle = document.createElement('input');
                 const message = document.createElement('p');
@@ -4345,6 +4359,8 @@ async function start() {
     try {
         homePath = await invoke('home_directory');
         filesystemPath = await invoke('filesystem_root', { path: homePath });
+        const isWindowsPath = path => /^(?:[A-Z]:[\\/]|\\\\)/i.test(path);
+        const pollWindows = isWindowsPath(filesystemPath);
         const configError = await initializeConfig().then(() => null, error => error);
         if (configError) console.warn('Could not load settings', configError);
         window.sfmBridge.onDevicesChanged(scheduleDeviceRefresh)
@@ -4374,6 +4390,7 @@ async function start() {
             }
         });
         void refreshDevices().then(() => reconnectNetworkProfiles(readNetworkProfiles()));
+        if (pollWindows) devicePollTimer = setInterval(scheduleDeviceRefresh, 10000);
         renderSidebar();
         restoreSession();
         invoke('recent_supported').then(supported => {
@@ -4498,7 +4515,6 @@ function fileDropTarget(node, payload, mode) {
     const workspace = node.closest('.tauri-workspace-shortcuts');
     if (workspace) return { element: workspace, action: 'workspace' };
     if (!copySupported || (mode === 'move' && !deleteSupported)) return null;
-    if (mode === 'copy' && !payload.external && windowsNetwork() && entries.some(entry => entry.isDirectory)) return null;
     const element = node.closest('.tauri-entry, .tauri-tab, .tauri-place[data-path]');
     let destination;
     if (element?.matches('.tauri-entry')) {
@@ -5043,7 +5059,7 @@ function openViewPreferences() {
 }
 function renderNetworkShares() {
     if (windowsNetwork()) {
-        for (const option of networkProtocol.options) {
+        for (const option of Array.from(networkProtocol.options)) {
             if (option.value !== 'smb') option.remove();
         }
         networkView.querySelector('#tauri-network-address-help').textContent =
@@ -5639,6 +5655,7 @@ window.addEventListener('resize', applySidebarWidth);
 window.addEventListener('focus', scheduleDeviceRefresh);
 window.addEventListener('pagehide', () => {
     clearTimeout(deviceRefreshTimer);
+    clearInterval(devicePollTimer);
     void stopWatchingDevices?.().catch(() => {});
     void stopWatchingFileDrops?.().catch(() => {});
     directoryWatch?.close();

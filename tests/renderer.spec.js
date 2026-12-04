@@ -1072,6 +1072,7 @@ test('Network Browse preserves the form and routes discovered shares', async ({ 
 });
 
 test('Network connects, opens, and disconnects shares from a reusable tab', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
     await page.setViewportSize({ width: 760, height: 520 });
     await page.addInitScript(() => {
         const path = '/run/user/1000/gvfs/smb-share:server=test,share=docs';
@@ -2164,26 +2165,29 @@ for (const [platform, scale] of [['Linux x86_64', 1], ['Win32', 2]]) {
     });
 }
 
-test('dragging outside the window hands selected files to the native drag command', async ({ page }) => {
-    await installFileDragFixture(page);
-    const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
-    const beta = page.getByRole('button', { name: 'Beta', exact: true });
-    await alpha.click({ modifiers: ['Shift'] });
-    await beta.click({ modifiers: ['Control'] });
-    const box = await alpha.boundingBox();
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    await page.mouse.down();
-    await page.mouse.move(box.x + box.width / 2 + 20, box.y + box.height / 2);
-    await expect(page.locator('.tauri-file-drag-ghost')).toBeVisible();
-    expect(await page.evaluate(() => window.outgoingDrags)).toEqual([]);
-    await page.mouse.move(page.viewportSize().width + 5, box.y + box.height / 2);
-    await expect.poll(() => page.evaluate(() => window.outgoingDrags)).toEqual([
-        ['/home/test/Alpha', '/home/test/Beta']
-    ]);
-    await page.mouse.up();
-    await expect(page.locator('.tauri-file-drag-ghost')).toHaveCount(0);
-    expect(await page.evaluate(() => window.dragTransferCalls)).toEqual([]);
-});
+for (const platform of ['Linux x86_64', 'Win32']) {
+    test(`dragging outside the window hands selected files to the native drag command on ${platform}`, async ({ page }) => {
+        await page.addInitScript(platform => Object.defineProperty(navigator, 'platform', { value: platform }), platform);
+        await installFileDragFixture(page);
+        const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+        const beta = page.getByRole('button', { name: 'Beta', exact: true });
+        await alpha.click({ modifiers: ['Shift'] });
+        await beta.click({ modifiers: ['Control'] });
+        const box = await alpha.boundingBox();
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.down();
+        await page.mouse.move(box.x + box.width / 2 + 20, box.y + box.height / 2);
+        await expect(page.locator('.tauri-file-drag-ghost')).toBeVisible();
+        expect(await page.evaluate(() => window.outgoingDrags)).toEqual([]);
+        await page.mouse.move(page.viewportSize().width + 5, box.y + box.height / 2);
+        await expect.poll(() => page.evaluate(() => window.outgoingDrags)).toEqual([
+            ['/home/test/Alpha', '/home/test/Beta']
+        ]);
+        await page.mouse.up();
+        await expect(page.locator('.tauri-file-drag-ghost')).toHaveCount(0);
+        expect(await page.evaluate(() => window.dragTransferCalls)).toEqual([]);
+    });
+}
 
 test('native Workspace drops create shortcuts using real entry types without copying', async ({ page }) => {
     await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
@@ -2705,7 +2709,7 @@ test('Cut markers follow replaced selections and view changes; Copy clears all m
     ]);
 });
 
-test('status popups stay visible without reserving a footer and update on navigation', async ({ page }) => {
+test('listing counts expire without reserving a footer and operation status stays visible', async ({ page }) => {
     await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
     await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
     await statusFixture(page);
@@ -2721,8 +2725,7 @@ test('status popups stay visible without reserving a footer and update on naviga
     expect(workspaceBox.x + workspaceBox.width - statusBox.x - statusBox.width).toBe(8);
     expect(workspaceBox.y + workspaceBox.height - statusBox.y - statusBox.height).toBe(8);
     await page.clock.fastForward(5000);
-    await expect(status).toHaveText('3 items');
-    await expect(status).toHaveCSS('opacity', '1');
+    await expect(status).toBeEmpty();
     expect(await main.boundingBox()).toEqual(mainBox);
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
     await expect(status).toHaveText('“Alpha” selected (5 bytes)');
@@ -2733,7 +2736,7 @@ test('status popups stay visible without reserving a footer and update on naviga
     await page.keyboard.press('Control+c');
     await page.keyboard.press('Control+v');
     await expect(panel.getByRole('progressbar')).toBeVisible();
-    await expect(status).toBeEmpty();
+    await expect(status).toHaveText('Copied 1 item.');
     await page.evaluate(event => window.operationProgress.onmessage(event), successfulTransfer);
     await expect(status).toHaveText('Copied “Alpha” to “Home”');
     await expect(status).toHaveAttribute('data-state', 'success');
@@ -4006,6 +4009,7 @@ test('single-click targets and keyboard open files once; stale open errors stay 
 });
 
 test('Properties opens a tab with folder contents, selected entries, and executable permissions', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
     await keyboardFixture(page);
     const toolbar = page.locator('.tauri-properties');
     const properties = page.getByRole('region', { name: 'Properties', exact: true });
@@ -4264,6 +4268,7 @@ test('Open in Terminal uses the current or right-clicked folder', async ({ page 
 });
 
 test('Disk Usage Analyzer uses the right-clicked folder or current directory', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
     await keyboardFixture(page);
     const analyzer = page.getByRole('menuitem', { name: 'Disk Usage Analyzer', exact: true });
     await page.getByRole('button', { name: 'Folder A', exact: true }).click({ button: 'right' });
@@ -4271,6 +4276,21 @@ test('Disk Usage Analyzer uses the right-clicked folder or current directory', a
     await page.locator('.main').click({ button: 'right', position: { x: 5, y: 5 } });
     await analyzer.click();
     expect(await page.evaluate(() => window.analyzerPaths)).toEqual(['/home/test/Folder A', '/home/test']);
+});
+
+test('Windows hides Disk Usage Analyzer in folder, background, and sidebar menus', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Win32' }));
+    await keyboardFixture(page);
+    const analyzer = page.getByRole('menuitem', { name: 'Disk Usage Analyzer', exact: true });
+    await page.getByRole('button', { name: 'Folder A', exact: true }).click({ button: 'right' });
+    await expect(page.getByRole('menuitem', { name: 'Open in Terminal', exact: true })).toBeVisible();
+    await expect(analyzer).toHaveCount(0);
+    await page.locator('.main').click({ button: 'right', position: { x: 5, y: 5 } });
+    await expect(page.getByRole('menuitem', { name: 'New Folder', exact: true })).toBeVisible();
+    await expect(analyzer).toHaveCount(0);
+    await page.locator('.sidebar').getByRole('button', { name: 'Home', exact: true }).click({ button: 'right' });
+    await expect(page.getByRole('menuitem', { name: 'Open in New Tab', exact: true })).toBeVisible();
+    await expect(analyzer).toHaveCount(0);
 });
 
 test('recursive filename search keeps results in its tab and ignores a cancelled batch', async ({ page }) => {
@@ -4652,6 +4672,7 @@ test('preview requests stay bounded, skip offscreen files and ignore replies aft
 });
 
 test('archive actions select formats, preserve unrelated actions, and patch the listing', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
     await page.addInitScript(() => {
         const directory = '/home/test';
         window.archiveCalls = [];
@@ -4774,7 +4795,7 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
     await expect(today.locator('[data-path="/output/notes.tar.gz"]')).toBeVisible();
 });
 
-test('Windows ZIP compression uses a connected SMB share without enabling extraction', async ({ page }) => {
+test('Windows ZIP compression and extraction use a connected SMB share', async ({ page }) => {
     await page.addInitScript(() => {
         const directory = '\\\\server-pi3\\Projects';
         const source = directory + '\\Reports';
@@ -4789,11 +4810,13 @@ test('Windows ZIP compression uses a connected SMB share without enabling extrac
             };
             if (command === 'start_copy') {
                 window.zipRequest = { archive: args.archive, sources: args.sources, destination: args.destination };
-                const path = directory + '\\Reports.zip';
+                const extracting = args.archive === 'extract';
+                const name = extracting ? 'Extracted' : 'Reports.zip';
+                const path = directory + '\\' + name;
                 args.progress.onmessage({
                     phase: 'finished', entryFailures: [],
                     result: { completed: [path], conflicts: [], failures: [], cancelled: false },
-                    entries: [{ name: 'Reports.zip', path }]
+                    entries: [{ name, path, isDirectory: extracting }]
                 });
                 return '90';
             }
@@ -4803,17 +4826,23 @@ test('Windows ZIP compression uses a connected SMB share without enabling extrac
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     const folder = page.locator('.tauri-entry').filter({ hasText: 'Reports' });
     await folder.click();
-    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Extract', exact: true }).filter({ visible: true })).toBeDisabled();
     await folder.click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Compress', exact: true }).hover();
     const formats = page.getByRole('menu', { name: 'Compress', exact: true });
-    await expect(formats.getByRole('menuitem')).toHaveText(['zip']);
+    await expect(formats.getByRole('menuitem')).toHaveText(['tar.gz', 'tar.xz', 'zip']);
     await formats.getByRole('menuitem', { name: 'zip', exact: true }).click();
     await expect(page.getByText('Compressed “Reports” into “Reports.zip”', { exact: true })).toBeVisible();
     await expect(page.locator('.tauri-entry').filter({ hasText: 'Reports.zip' })).toHaveCount(1);
     expect(await page.evaluate(() => window.zipRequest)).toEqual({
         archive: 'compress', sources: ['\\\\server-pi3\\Projects\\Reports'], destination: '\\\\server-pi3\\Projects'
+    });
+    await page.locator('.tauri-entry').filter({ hasText: 'Reports.zip' }).click();
+    await page.getByRole('button', { name: 'Extract', exact: true }).filter({ visible: true }).click();
+    await expect(page.locator('.tauri-entry').filter({ hasText: 'Extracted' })).toHaveCount(1);
+    expect(await page.evaluate(() => window.zipRequest)).toEqual({
+        archive: 'extract', sources: ['\\\\server-pi3\\Projects\\Reports.zip'], destination: '\\\\server-pi3\\Projects'
     });
 });
 

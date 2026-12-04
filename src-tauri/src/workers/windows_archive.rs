@@ -1,4 +1,4 @@
-use crate::windows_paths::{hold_directory, open_entry, staged_file};
+use crate::windows_paths::{hold_directory, move_without_replace, open_entry, staged_file};
 use std::collections::HashSet;
 use std::fs;
 use std::io::{self, Read, Write};
@@ -9,10 +9,107 @@ use std::time::Instant;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
 };
-use zip::{write::SimpleFileOptions, CompressionMethod, ZipWriter};
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+#[path = "windows_archive_formats.rs"]
+mod formats;
+pub use formats::{compress_tar, extract_other};
+
+pub fn compress_with_recovery(
+    sources: &[String],
+    destination: &Path,
+    format: &str,
+    overwrites: &[crate::copy_result::CopyConflict],
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(usize, u64, u64, usize),
+) -> io::Result<crate::copy_result::CopyResult> {
+    use crate::copy_result::{CopyConflict, CopyResult};
+    use crate::windows_replace;
+
+    let _destination = hold_directory(destination, cancelled)?;
+    let mut result = CopyResult::default();
+    windows_replace::recover(destination, cancelled, &mut result)?;
+    let first = sources
+        .first()
+        .ok_or_else(|| io::Error::other("Select an archive input"))?;
+    let stem = Path::new(first)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .ok_or_else(|| io::Error::other("Invalid archive name"))?;
+    let suffix = match format {
+        "compress-tar-gz" => "tar.gz",
+        "compress-tar-xz" => "tar.xz",
+        _ => "zip",
+    };
+    let name = format!("{stem}.{suffix}");
+    crate::validate_entry_name(&name).map_err(io::Error::other)?;
+    let target = destination.join(name);
+    let output = target.to_string_lossy().into_owned();
+    let mut build = |folder: &Path| match format {
+        "compress-tar-gz" | "compress-tar-xz" => compress_tar(
+            sources,
+            folder,
+            format == "compress-tar-xz",
+            cancelled,
+            &mut progress,
+        ),
+        _ => compress(sources, folder, cancelled, &mut progress),
+    };
+    if let Some(expected) = windows_replace::version(&target)? {
+        if !overwrites.iter().any(|choice| {
+            choice.source == *first && choice.destination == output && choice.expected == expected
+        }) {
+            result.conflicts.push(CopyConflict {
+                source: first.clone(),
+                destination: output,
+                expected,
+            });
+            return Ok(result);
+        }
+        let stage_parent = destination.canonicalize()?;
+        for path in sources {
+            let source = Path::new(path);
+            if windows_replace::version(source)?.as_deref() == Some(&expected) {
+                return Err(io::Error::other("The archive destination is also an input"));
+            }
+            if fs::symlink_metadata(source)?.is_dir()
+                && stage_parent.starts_with(source.canonicalize()?)
+            {
+                return Err(io::Error::other(
+                    "Choose an archive destination outside the selected folder when overwriting",
+                ));
+            }
+        }
+        let overwrite = windows_replace::publish(None, &target, &expected, cancelled, |incoming| {
+            let staged = tempfile::Builder::new()
+                .prefix(".sfm-archive-")
+                .tempdir_in(incoming.parent().unwrap())?;
+            move_without_replace(&build(staged.path())?, incoming)
+        });
+        if let Err(error) = overwrite {
+            if error.kind() == io::ErrorKind::AlreadyExists {
+                if let Some(expected) = windows_replace::version(&target)? {
+                    result.conflicts.push(CopyConflict {
+                        source: first.clone(),
+                        destination: output,
+                        expected,
+                    });
+                    return Ok(result);
+                }
+            }
+            return Err(error);
+        }
+    } else {
+        build(destination)?;
+    }
+    result.completed.push(output);
+    result.changed_destinations.push(target);
+    Ok(result)
+}
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+const MAX_EXTRACTED_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
 struct ArchiveEntry {
     path: PathBuf,
@@ -74,6 +171,26 @@ fn add_entries(
     Ok(())
 }
 
+fn collect_entries(sources: &[String], cancelled: &AtomicBool) -> io::Result<Vec<ArchiveEntry>> {
+    let mut entries = Vec::new();
+    let mut names = HashSet::new();
+    for source in sources {
+        let path = PathBuf::from(source);
+        let name = entry_name(&path)?.to_owned();
+        if !names.insert(name.to_lowercase()) {
+            return Err(io::Error::other(
+                "Selected entries have the same archive name",
+            ));
+        }
+        let parent = path
+            .parent()
+            .ok_or_else(|| io::Error::other("Expected a source folder"))?;
+        let _parent = hold_directory(parent, cancelled)?;
+        add_entries(path, name, 0, &mut entries, cancelled)?;
+    }
+    Ok(entries)
+}
+
 pub fn compress(
     sources: &[String],
     destination: &Path,
@@ -102,19 +219,7 @@ pub fn compress(
         Err(error) => return Err(error),
     }
 
-    let mut entries = Vec::new();
-    let mut names = HashSet::new();
-    for source in sources {
-        let path = PathBuf::from(source);
-        let name = entry_name(&path)?.to_owned();
-        if !names.insert(name.to_lowercase()) {
-            return Err(io::Error::other(
-                "Selected entries have the same archive name",
-            ));
-        }
-        let _parent = hold_directory(path.parent().unwrap(), cancelled)?;
-        add_entries(path, name, 0, &mut entries, cancelled)?;
-    }
+    let entries = collect_entries(sources, cancelled)?;
 
     // Create the staging file after collecting input names, including when the
     // chosen destination is inside a selected folder.
@@ -176,9 +281,127 @@ pub fn compress(
     Ok(target)
 }
 
+pub fn extract(
+    source: &Path,
+    destination: &Path,
+    cancelled: &AtomicBool,
+    mut progress: impl FnMut(usize, u64, u64, usize),
+) -> io::Result<PathBuf> {
+    let name = entry_name(source)?;
+    let stem = source
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("");
+    if !source
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("zip"))
+    {
+        return Err(io::Error::other("Windows extraction supports ZIP files"));
+    }
+    crate::validate_entry_name(stem).map_err(io::Error::other)?;
+    let target = destination.join(stem);
+    let _destination = hold_directory(destination, cancelled)?;
+    let _parent = hold_directory(source.parent().unwrap(), cancelled)?;
+    let file = open_entry(source, FILE_GENERIC_READ)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::other(format!("Not a regular ZIP file: {name}")));
+    }
+    let mut archive = ZipArchive::new(file)?;
+    let total_entries = archive.len();
+    if total_entries > MAX_ENTRIES {
+        return Err(io::Error::other("ZIP exceeds the entry limit"));
+    }
+    let total = archive
+        .decompressed_size()
+        .and_then(|bytes| u64::try_from(bytes).ok())
+        .filter(|bytes| *bytes <= MAX_EXTRACTED_BYTES)
+        .ok_or_else(|| io::Error::other("ZIP exceeds the expanded size limit"))?;
+    let staging = tempfile::Builder::new()
+        .prefix(".sfm-zip-")
+        .tempdir_in(destination)?;
+    let mut names = HashSet::new();
+    let mut buffer = vec![0; 128 * 1024];
+    let mut written = 0;
+    let mut last_update = Instant::now();
+    progress(0, 0, total, total_entries);
+    for index in 0..total_entries {
+        check_cancelled(cancelled)?;
+        let mut entry = archive.by_index(index)?;
+        let directory = entry.is_dir();
+        let name = entry.name()?;
+        let name = name.trim_end_matches('/');
+        if entry.is_symlink() || !names.insert(name.to_lowercase()) {
+            return Err(io::Error::other("ZIP contains a link or duplicate entry"));
+        }
+        let mut target = staging.path().to_owned();
+        for (depth, component) in name.split('/').enumerate() {
+            if depth >= MAX_DEPTH {
+                return Err(io::Error::other("ZIP exceeds the depth limit"));
+            }
+            crate::validate_entry_name(component).map_err(io::Error::other)?;
+            target.push(component);
+        }
+        if directory {
+            fs::create_dir_all(&target)?;
+        } else {
+            fs::create_dir_all(target.parent().unwrap())?;
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)?;
+            loop {
+                check_cancelled(cancelled)?;
+                let count = entry.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                written += count as u64;
+                if written > total {
+                    return Err(io::Error::other("ZIP exceeded its declared size"));
+                }
+                file.write_all(&buffer[..count])?;
+                if last_update.elapsed().as_millis() >= 100 {
+                    progress(index, written, total, total_entries);
+                    last_update = Instant::now();
+                }
+            }
+            file.sync_all()?;
+        }
+    }
+    check_cancelled(cancelled)?;
+    move_without_replace(staging.path(), &target)?;
+    let _ = staging.keep();
+    progress(total_entries, written, total, total_entries);
+    Ok(target)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extracts_a_zip_and_rejects_parent_paths_without_publication() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let cancelled = AtomicBool::new(false);
+        for (name, archive_path) in [("Valid", "Folder/Report.txt"), ("Invalid", "../Escape.txt")] {
+            let path = root.path().join(format!("{name}.zip"));
+            let mut writer = ZipWriter::new(fs::File::create(&path)?);
+            writer.start_file(archive_path, SimpleFileOptions::default())?;
+            writer.write_all(b"report")?;
+            writer.finish()?;
+            let result = extract(&path, root.path(), &cancelled, |_, _, _, _| {});
+            if name == "Valid" {
+                assert_eq!(fs::read(result?.join("Folder/Report.txt"))?, b"report");
+            } else {
+                assert!(result.is_err());
+                assert!(!root.path().join(name).exists());
+                assert!(!root.path().join("Escape.txt").exists());
+            }
+        }
+        assert_eq!(fs::read_dir(root.path())?.count(), 3);
+        Ok(())
+    }
 
     #[test]
     fn compresses_folder_contents_and_keeps_existing_archives() -> io::Result<()> {
