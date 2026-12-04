@@ -1,16 +1,51 @@
-pub use crate::copy_result::{CopyConflict, CopyResult};
 use crate::copy_result::CopyFailure;
+pub use crate::copy_result::{CopyConflict, CopyResult};
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
 static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+
+type WorkspaceIdentity = (u64, u64, OsString);
+static ACTIVE_WORKSPACES: Mutex<Vec<WorkspaceIdentity>> = Mutex::new(Vec::new());
+
+pub(super) struct ActiveWorkspace(WorkspaceIdentity);
+
+impl Drop for ActiveWorkspace {
+    fn drop(&mut self) {
+        ACTIVE_WORKSPACES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .retain(|workspace| workspace != &self.0);
+    }
+}
+
+pub(crate) fn is_active_workspace(path: &Path) -> bool {
+    let Some(name) = path
+        .file_name()
+        .filter(|name| name.as_encoded_bytes().starts_with(b".efm-copy-"))
+    else {
+        return false;
+    };
+    let Some(parent) = path.parent().and_then(|parent| fs::metadata(parent).ok()) else {
+        return false;
+    };
+    ACTIVE_WORKSPACES
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .iter()
+        .any(|(device, inode, active_name)| {
+            *device == parent.dev() && *inode == parent.ino() && active_name == name
+        })
+}
 
 /**
  * Represents a recovery record for the copy operation.
@@ -396,12 +431,20 @@ pub fn planned_destinations(sources: &[String], destination: &Path) -> io::Resul
  * * `Ok(PathBuf)` containing the path to the created workspace.
  * * `Err` if a workspace could not be created.
  */
-pub(super) fn create_workspace(destination: &Path) -> io::Result<PathBuf> {
+pub(super) fn create_workspace(destination: &Path) -> io::Result<(PathBuf, ActiveWorkspace)> {
+    let parent = fs::metadata(destination)?;
     for _ in 0..1000 {
         let nonce = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
-        let workspace = destination.join(format!(".efm-copy-{}-{nonce}", std::process::id()));
+        let name = OsString::from(format!(".efm-copy-{}-{nonce}", std::process::id()));
+        let workspace = destination.join(&name);
+        let active = ActiveWorkspace((parent.dev(), parent.ino(), name));
+        // Register before creation so a concurrent refresh cannot see the staging folder.
+        ACTIVE_WORKSPACES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(active.0.clone());
         match fs::DirBuilder::new().mode(0o700).create(&workspace) {
-            Ok(()) => return Ok(workspace),
+            Ok(()) => return Ok((workspace, active)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
             Err(error) => return Err(error),
         }
@@ -915,7 +958,7 @@ fn copy_one(
     }
     let parent = anchored_directory(locked_directory);
     let target = parent.join(destination.file_name().unwrap());
-    let workspace_path = create_workspace(&parent)?;
+    let (workspace_path, _active_workspace) = create_workspace(&parent)?;
     let workspace_name = workspace_path.file_name().unwrap();
     let workspace_directory = OpenOptions::new()
         .read(true)
@@ -1386,6 +1429,35 @@ mod tests {
     }
 
     #[test]
+    fn active_staging_is_hidden_from_refresh_and_location_completion() {
+        let root = fixture("staging-visibility");
+        fs::create_dir_all(root.join(".efm-copy-personal")).unwrap();
+        let (workspace, active) = super::create_workspace(&root).unwrap();
+        assert!(workspace.is_dir());
+        let path = root.to_str().unwrap();
+        let names = || {
+            crate::common::libfs::list_directory(path)
+                .unwrap()
+                .entries
+                .into_iter()
+                .map(|entry| entry.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(), [".efm-copy-personal"]);
+        let suggestions =
+            crate::common::libfs::complete_directories(&format!("{path}/.efm-copy-")).unwrap();
+        assert!(suggestions
+            .iter()
+            .all(|path| !std::path::Path::new(path).starts_with(&workspace)));
+
+        drop(active);
+        assert!(names()
+            .iter()
+            .any(|name| workspace.file_name().unwrap() == name.as_str()));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     #[ignore = "requires a writable physical MTP mount"]
     fn copies_file_and_folder_to_mtp() {
         let source = std::path::PathBuf::from(std::env::var_os("SFM_MTP_TEST_SOURCE").unwrap());
@@ -1517,7 +1589,7 @@ mod tests {
         fs::create_dir_all(destination.join("other")).unwrap();
         fs::write(source.join("file"), b"copied").unwrap();
         fs::write(destination.join("other/file"), b"removed").unwrap();
-        let retained = super::create_workspace(&destination).unwrap();
+        let retained = super::create_workspace(&destination).unwrap().0;
         fs::write(retained.join("original"), b"unrelated recovery").unwrap();
         write_record(
             &retained,
@@ -2135,7 +2207,7 @@ mod tests {
         for racing_destination in [false, true] {
             let root = fixture("recovery");
             fs::create_dir_all(&root).unwrap();
-            let workspace = super::create_workspace(&root).unwrap();
+            let workspace = super::create_workspace(&root).unwrap().0;
             fs::write(root.join("file"), "original").unwrap();
             fs::write(workspace.join("replacement"), "replacement").unwrap();
             let record = RecoveryRecord {
@@ -2176,7 +2248,7 @@ mod tests {
             let parent = root.join("destination");
             fs::create_dir_all(&parent).unwrap();
             let directory = fs::File::open(&parent).unwrap();
-            let workspace = super::create_workspace(&parent).unwrap();
+            let workspace = super::create_workspace(&parent).unwrap().0;
             fs::write(workspace.join("original"), "keep").unwrap();
             let record = RecoveryRecord {
                 name: "file".to_owned(),
@@ -2228,7 +2300,7 @@ mod tests {
     fn recovery_rejects_paths_outside_the_destination_directory() {
         let root = fixture("bad-journal");
         fs::create_dir_all(&root).unwrap();
-        let workspace = super::create_workspace(&root).unwrap();
+        let workspace = super::create_workspace(&root).unwrap().0;
         fs::write(workspace.join("original"), "keep").unwrap();
         let record = RecoveryRecord {
             name: "../escaped".to_owned(),

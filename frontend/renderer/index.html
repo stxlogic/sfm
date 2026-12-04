@@ -234,8 +234,9 @@
                 </form>
                 <div class="main" tabindex="-1" role="region" aria-label="Folder contents" aria-busy="false"></div>
                 <div class="footer">
-                    <div class="msg" role="status" aria-live="polite" aria-atomic="true"></div>
-                    <div class="tauri-operation-progress"></div>
+                    <div class="tauri-operation-progress">
+                        <div class="msg" role="status" aria-live="polite" aria-atomic="true"></div>
+                    </div>
                     <template id="tauri-operation-progress-template">
                         <div class="progress" role="group">
                             <span class="tauri-operation-target" aria-hidden="true"></span>
@@ -244,7 +245,6 @@
                             <button class="progress_cancel" type="button">Cancel</button>
                         </div>
                     </template>
-                    <div class="zoom_controls"></div>
                 </div>
             </div>
             <div class="sentinel"></div>

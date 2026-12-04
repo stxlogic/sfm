@@ -1013,7 +1013,10 @@ async fn create_document(
         .map_err(|error| error.to_string())?
     }
     #[cfg(not(target_os = "linux"))]
-    Err("Document templates are currently available on Linux".into())
+    {
+        let _ = queue;
+        Err("Document templates are currently available on Linux".into())
+    }
 }
 
 /**
@@ -1109,7 +1112,10 @@ async fn set_entry_executable(
     .map_err(|error| error.to_string())?;
 
     #[cfg(not(unix))]
-    Err("Changing executable permissions is unavailable on this platform.".into())
+    {
+        let _ = executable;
+        Err("Changing executable permissions is unavailable on this platform.".into())
+    }
 }
 
 struct FolderSizeScan {

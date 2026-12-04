@@ -166,9 +166,9 @@ function readPreference(key, allowed, fallback) {
 
 function savePreference(key, value) {
     try {
-        setConfigValue(key, value, error => showMessage(`Could not save view preference: ${error?.message || String(error)}`));
+        setConfigValue(key, value, error => showMessage(`Could not save view preference: ${error?.message || String(error)}`, 'error'));
     } catch (error) {
-        showMessage(`Could not save view preference: ${error?.message || String(error)}`);
+        showMessage(`Could not save view preference: ${error?.message || String(error)}`, 'error');
     }
 }
 
@@ -274,7 +274,7 @@ function saveSession() {
 }
 
 function reportSessionSaveError(error) {
-    if (!sessionPersistenceFailed) showMessage(`Could not save tab session: ${error?.message || String(error)}`);
+    if (!sessionPersistenceFailed) showMessage(`Could not save tab session: ${error?.message || String(error)}`, 'error');
     sessionPersistenceFailed = true;
 }
 
@@ -395,7 +395,6 @@ let deleteConfirmation = null;
 let copyClipboard = [];
 let clipboardMode = 'copy';
 let cutPaths = new Set();
-let messageTimer = null;
 const activeOperations = new Set();
 const waitingTransfers = new Set();
 const MAX_ACTIVE_OPERATIONS = 4;
@@ -683,30 +682,50 @@ function unobserveFolderSizeCard(card) {
     cancelFolderSize(size);
 }
 
+function itemCount(count, name = 'item') {
+    return `${count.toLocaleString()} ${name}${count === 1 ? '' : 's'}`;
+}
+
+function selectionMessage(tab) {
+    const selected = tab.entries.filter(entry => tab.selected.has(entry.path));
+    if (!selected.length) return '';
+    const folders = selected.filter(entry => entry.isDirectory).length;
+    const files = selected.filter(entry => !entry.isDirectory);
+    let text = selected.length === 1
+        ? `“${selected[0].displayName || selected[0].name}” selected`
+        : folders
+            ? `${itemCount(folders, 'folder')} selected${files.length ? `, ${itemCount(files.length, 'other item')} selected` : ''}`
+            : `${itemCount(files.length)} selected`;
+    const sizes = files.map(entry => entry.size).filter(size => Number.isFinite(size) && size >= 0);
+    if (sizes.length) text += ` (${formatSize(sizes.reduce((sum, size) => sum + size, 0)).replace(' Bytes', ' bytes')})`;
+    return text;
+}
+
 function listingMessage(tab) {
     if (!tab) return 'No folder open';
     if (tab.status === 'loading') return `Loading ${tab.path}...`;
     if (tab.status === 'error') return `Could not open ${tab.path}: ${tab.error}`;
     if (tab.status === 'device-unavailable') return 'Device unavailable';
     if (!tab.search && isMtpRoot(tab.path) && !tab.entries.length && !tab.failures.length) return 'Phone storage unavailable';
+    const selection = tab.selected.size ? selectionMessage(tab) : '';
+    if (tab.search) return selection;
     const visible = tab.entries.filter(entry => (showHidden || !entry.isHidden)
         && entry.name.toLocaleLowerCase().includes(tab.filter.toLocaleLowerCase())).length;
-    if (tab.search) return '';
-    return `${visible} items${tab.failures.length ? `, ${tab.failures.length} could not be read` : ''}${tab.restoreNotice ? `. ${tab.restoreNotice}` : ''}`;
+    return `${selection || itemCount(visible)}${tab.failures.length ? `, ${tab.failures.length} could not be read` : ''}${tab.restoreNotice ? `. ${tab.restoreNotice}` : ''}`;
 }
 
-function showMessage(text, transient = false) {
-    clearTimeout(messageTimer);
-    message.textContent = text;
-    if (transient) {
-        const tab = activeTab();
-        const path = tab?.path;
-        const requestId = tab?.requestId;
-        messageTimer = setTimeout(() => {
-            if (activeTab() === tab && ownsRequest(tab, path, requestId)) {
-                message.textContent = listingMessage(tab);
-            }
-        }, 4000);
+function showListingStatus(tab) {
+    const state = !tab || tab.status === 'loading' ? 'info'
+        : tab.status === 'error' || tab.status === 'device-unavailable' ? 'error'
+            : tab.failures.length || tab.restoreNotice ? 'warning' : 'listing';
+    showMessage(listingMessage(tab), state);
+}
+
+function showMessage(text, state = 'info') {
+    message.dataset.state = state;
+    if (message.textContent !== text) {
+        message.textContent = text;
+        message.title = text;
     }
 }
 
@@ -772,6 +791,7 @@ function operationConflicts({ reads, writes, transferDirectory }) {
 }
 
 function mountOperationProgress(session, label, status, determinate, waiting = false) {
+    showMessage('');
     const row = operationProgressTemplate.content.firstElementChild.cloneNode(true);
     session.row = row;
     session.progress = {
@@ -780,7 +800,7 @@ function mountOperationProgress(session, label, status, determinate, waiting = f
         cancel: row.querySelector('.progress_cancel')
     };
     const { status: text, bar, cancel } = session.progress;
-    text.id = operationProgress.childElementCount ? `tauri-progress-status-${++nextProgressLabel}` : 'tauri-progress-status';
+    text.id = operationProgress.querySelector('.progress') ? `tauri-progress-status-${++nextProgressLabel}` : 'tauri-progress-status';
     bar.setAttribute('aria-describedby', text.id);
     row.setAttribute('aria-label', label);
     const target = row.querySelector('.tauri-operation-target');
@@ -956,11 +976,18 @@ function copySelected(mode = 'copy') {
     clipboardMode = mode;
     copyClipboard = entries.map(entry => ({ path: entry.path, name: entry.name }));
     updateCutMarkers();
-    showMessage(`${mode === 'move' ? 'Cut' : 'Copied'} ${copyClipboard.length} item${copyClipboard.length === 1 ? '' : 's'}.`, true);
+    showMessage(`${mode === 'move' ? 'Cut' : 'Copied'} ${copyClipboard.length} item${copyClipboard.length === 1 ? '' : 's'}.`, 'success');
     updateActionButtons();
 }
 
-function copySummary(event, mode = 'copy') {
+function copySummary(event, session) {
+    const { mode } = session;
+    const source = session.entries[0];
+    const name = source?.displayName || source?.name || source?.path.split(/[\\/]/).at(-1);
+    const describeSources = count => count === 1 && session.entries.length === 1 && name
+        ? `“${name}”` : itemCount(count);
+    const destination = () => `“${breadcrumbPaths(session.path).at(-1)?.label || session.path}”`;
+
     if (Object.hasOwn(archiveActions, mode)) {
         const { label } = archiveActions[mode];
         const { result } = event;
@@ -968,7 +995,10 @@ function copySummary(event, mode = 'copy') {
         const error = event.message || result?.failures[0]?.message;
         if (error) return `${label} failed: ${error}`;
         if (result?.conflicts.length) return `${label} destination already exists.`;
-        return mode === 'compress' ? 'Done compressing files.' : 'Done extracting files.';
+        const subject = describeSources(session.entries.length);
+        const output = event.entries?.[0]?.name || result.completed[0]?.split(/[\\/]/).at(-1);
+        if (mode === 'compress') return output ? `Compressed ${subject} into “${output}”` : `Compressed ${subject}`;
+        return `Extracted ${subject} to ${output ? `“${output}”` : destination()}`;
     }
     if (event.phase === 'failed') return event.cancelled ? `${mode === 'move' ? 'Move' : 'Copy'} cancelled.` : `${mode === 'move' ? 'Move' : 'Copy'} failed: ${event.message}`;
     if (mode === 'move') {
@@ -976,13 +1006,13 @@ function copySummary(event, mode = 'copy') {
         if (result.cancelled) return 'Move cancelled; committed destinations and remaining sources retained.';
         if (result.failures.length) return `Move incomplete: ${result.failures[0].message}`;
         if (result.conflicts.length) return `${result.conflicts.length} move conflicts need a choice.`;
-        return `Moved ${result.completed.length} item${result.completed.length === 1 ? '' : 's'}.`;
+        return `Moved ${describeSources(result.completed.length)} to ${destination()}`;
     }
     const result = event.result;
     if (result.cancelled) return `Copy cancelled after completing ${result.completed.length} item${result.completed.length === 1 ? '' : 's'}.`;
     if (result.failures.length) return `Copy incomplete: ${result.failures[0].message}`;
     if (result.conflicts.length) return `${result.conflicts.length} copy conflict${result.conflicts.length === 1 ? ' needs' : 's need'} a choice.`;
-    return `Copied ${result.completed.length} item${result.completed.length === 1 ? '' : 's'}.`;
+    return `Copied ${describeSources(result.completed.length)} to ${destination()}`;
 }
 
 function applyConflictChoices(overwriteRemaining) {
@@ -993,7 +1023,7 @@ function applyConflictChoices(overwriteRemaining) {
     conflictDialog.close();
     if (!ownsRequest(state.tab, state.ownerPath, state.requestId)) return;
     if (!state.chosen.length) {
-        showMessage('Skipped all conflicts.', true);
+        showMessage('Skipped all conflicts.', 'success');
         updateActionButtons();
         return;
     }
@@ -1170,7 +1200,7 @@ function finishCopy(session, event) {
     updateActionButtons();
     const recovery = event.result?.recovery || [];
     const review = event.result?.reviewSources?.length ? ' Partially cleaned sources were removed from the cut clipboard; review both locations before another move.' : '';
-    const summary = `${copySummary(event, session.mode)}${review}${recovery.length ? ` ${recovery.join(' ')}` : ''}`;
+    const summary = `${copySummary(event, session)}${review}${recovery.length ? ` ${recovery.join(' ')}` : ''}`;
     if (event.phase === 'finished') {
         const entries = event.entries || [];
         for (const tab of tabs) {
@@ -1183,15 +1213,17 @@ function finishCopy(session, event) {
         invalidateRemovedLocations(new Set([...removed].filter(path => !entries.some(entry => entry.path === path))));
     }
     const result = event.result;
+    const cancelled = result?.cancelled || event.cancelled;
+    const state = result?.failures.length || recovery.length || review || event.entryFailures?.length || (!result && !cancelled) ? 'error'
+        : cancelled ? 'notice' : result?.conflicts.length ? 'warning' : 'success';
     if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
-        showMessage(summary, Boolean(result && !result.failures.length && !result.cancelled
-            && !result.conflicts.length && !recovery.length && !review && !event.entryFailures?.length));
+        showMessage(summary, state);
         if (result?.conflicts.length && !result.cancelled) {
             pendingCopyConflicts.push({ session, conflicts: result.conflicts });
             showNextCopyConflicts();
         }
     } else if (session.background && (!result || result.failures.length || result.conflicts.length || review)) {
-        showMessage(`${session.path} — ${summary}`);
+        showMessage(`${session.path} — ${summary}`, state);
     }
 }
 
@@ -1294,6 +1326,9 @@ async function runCopy(session) {
     const action = archiveActions[mode]?.label.toLowerCase() || mode;
     const status = archiveActions[mode] ? 'Preparing archive…' : `Preparing ${action}...`;
     if (session.row) {
+        if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
+            showMessage('');
+        }
         session.progress.status.textContent = status;
         session.progress.bar.value = 0;
         session.progress.bar.hidden = false;
@@ -1543,7 +1578,7 @@ async function mountSidebarDevice(device, inNewTab) {
         }
     } catch (error) {
         if (ownsView()) {
-            showMessage(`Could not mount ${device.name}: ${error?.message || String(error)}`);
+            showMessage(`Could not mount ${device.name}: ${error?.message || String(error)}`, 'error');
         }
     } finally {
         deviceMount = null;
@@ -1559,9 +1594,9 @@ async function unmountSidebarDevice(device) {
     renderDevices();
     try {
         await invoke('unmount_device', { id: device.unmountId });
-        showMessage(`Unmounted ${device.name}.`, true);
+        showMessage(`Unmounted ${device.name}.`, 'success');
     } catch (error) {
-        showMessage(`Could not unmount ${device.name}: ${error?.message || String(error)}`);
+        showMessage(`Could not unmount ${device.name}: ${error?.message || String(error)}`, 'error');
     } finally {
         deviceUnmount = null;
         renderDevices();
@@ -1796,7 +1831,7 @@ function readWorkspace() {
 function saveWorkspace(items) {
     try {
         setConfigValue(workspaceKey, JSON.stringify(items), error => {
-            showMessage(`Could not save Workspace: ${error?.message || String(error)}`);
+            showMessage(`Could not save Workspace: ${error?.message || String(error)}`, 'error');
         });
         workspaceItems = items;
         renderWorkspace();
@@ -1804,7 +1839,7 @@ function saveWorkspace(items) {
         void updateDashboards();
         return true;
     } catch (error) {
-        showMessage(`Could not save Workspace: ${error?.message || String(error)}`);
+        showMessage(`Could not save Workspace: ${error?.message || String(error)}`, 'error');
         return false;
     }
 }
@@ -1874,7 +1909,7 @@ function appendWorkspaceShortcut(container, item) {
                 else navigate(item.path);
             } else {
                 void invoke('open_entry', { path: item.path }).catch(error => {
-                    showMessage(`Could not open ${item.name}: ${error?.message || String(error)}`);
+                    showMessage(`Could not open ${item.name}: ${error?.message || String(error)}`, 'error');
                 });
             }
         }
@@ -2079,6 +2114,7 @@ function updateSelection(tab) {
         card.classList.toggle('highlight_select', selected);
         card.setAttribute('aria-pressed', String(selected));
     });
+    if (message.dataset.state === 'listing') showListingStatus(tab);
     updateActionButtons();
 }
 
@@ -2172,7 +2208,7 @@ function renderFileMenu() {
             ['Remove From Workspace', () => saveWorkspace(workspaceItems.filter(item => item.path !== shortcut.path))],
             ['Open Location', () => void invoke('parent_directory', { path: shortcut.path }).then(parent => {
                 if (parent && activeTab() === tab && ownsRequest(tab, context.path, context.requestId)) navigate(parent);
-            }).catch(error => showMessage(error?.message || String(error)))]
+            }).catch(error => showMessage(error?.message || String(error), 'error'))]
         ] : placePath ? [
             ['Open', () => navigate(placePath)],
             ['Open in New Tab', () => createTab(placePath)],
@@ -2337,7 +2373,7 @@ async function openFolderTool(tab, path, command = 'open_terminal') {
     } catch (error) {
         if (activeTab() === tab && ownsRequest(tab, ownerPath, requestId)) {
             const name = command === 'open_terminal' ? 'terminal' : 'Disk Usage Analyzer';
-            showMessage(`Could not open ${name}: ${error?.message || String(error)}`);
+            showMessage(`Could not open ${name}: ${error?.message || String(error)}`, 'error');
         }
     }
 }
@@ -2348,7 +2384,7 @@ async function launchAssociatedApp({ tab, entry, path, requestId }, appId) {
         else await invoke('open_with', { path: entry.path, appId });
     } catch (error) {
         if (activeTab() === tab && ownsRequest(tab, path, requestId)) {
-            showMessage(`Could not open ${entry.name}: ${error?.message || String(error)}`);
+            showMessage(`Could not open ${entry.name}: ${error?.message || String(error)}`, 'error');
         }
     }
 }
@@ -2373,21 +2409,21 @@ function canActivateEntry(tab) {
 async function activateEntry(tab, entry) {
     if (!canActivateEntry(tab)) return;
     if (entry.isLossy) {
-        showMessage(`Cannot open a ${entry.isDirectory ? 'folder' : 'file'} with an unsupported path encoding.`);
+        showMessage(`Cannot open a ${entry.isDirectory ? 'folder' : 'file'} with an unsupported path encoding.`, 'error');
         return;
     }
     if (entry.isDirectory) { navigate(entry.path); return; }
     if (!validSessionPath(entry.path)) {
-        showMessage('Opening files requires a mounted filesystem path.');
+        showMessage('Opening files requires a mounted filesystem path.', 'error');
         return;
     }
     const path = tab.path;
     const requestId = tab.requestId;
     try {
         await invoke('open_entry', { path: entry.path });
-        if (activeTab() === tab && ownsRequest(tab, path, requestId)) showMessage(`Opened ${entry.name}.`, true);
+        if (activeTab() === tab && ownsRequest(tab, path, requestId)) showMessage(`Opened ${entry.name}.`, 'success');
     } catch (error) {
-        if (activeTab() === tab && ownsRequest(tab, path, requestId)) showMessage(`Could not open ${entry.name}: ${error?.message || String(error)}`);
+        if (activeTab() === tab && ownsRequest(tab, path, requestId)) showMessage(`Could not open ${entry.name}: ${error?.message || String(error)}`, 'error');
     }
 }
 
@@ -2884,7 +2920,7 @@ async function renderProperties(content, selected, path) {
 function showProperties() {
     const source = activeTab();
     if (propertiesButton.disabled || document.querySelector('dialog[open]')) return;
-    if (tabs.length >= MAX_TABS) { showMessage(`At most ${MAX_TABS} tabs can be open.`); return; }
+    if (tabs.length >= MAX_TABS) { showMessage(`At most ${MAX_TABS} tabs can be open.`, 'notice'); return; }
     const selected = new Set(source.selected);
     const byPath = new Map(source.entries.filter(entry => selected.has(entry.path)).map(entry => [entry.path, entry]));
     const entries = source.visiblePaths.filter(path => byPath.has(path)).map(path => byPath.get(path));
@@ -3114,7 +3150,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
         renderVirtualRows();
         updateSelection(tab);
         updateCutMarkers();
-        if (!preserveStatus) showMessage(listingMessage(tab));
+        if (!preserveStatus) showListingStatus(tab);
         return;
     }
     if (!reuseEntries) {
@@ -3135,12 +3171,12 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     }
     if (tab.status === 'error') {
         renderState('Could not open this folder', tab.error, tab.path);
-        showMessage(`Could not open ${tab.path}: ${tab.error}`);
+        showMessage(`Could not open ${tab.path}: ${tab.error}`, 'error');
         return;
     }
     if (tab.status === 'device-unavailable') {
         renderState('Device unavailable', 'Reconnect the device or open another location.', tab.path);
-        if (!preserveStatus) showMessage(listingMessage(tab));
+        if (!preserveStatus) showListingStatus(tab);
         return;
     }
     const filter = tab.filter.toLocaleLowerCase();
@@ -3273,7 +3309,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
         const focused = Array.from(main.querySelectorAll('.tauri-entry')).find(card => card.dataset.path === tab.focusedPath);
         (focused || main).focus({ preventScroll: true });
     }
-    if (!preserveStatus) showMessage(listingMessage(tab));
+    if (!preserveStatus) showListingStatus(tab);
 }
 
 function isMtpRoot(path) {
@@ -3286,7 +3322,7 @@ async function loadDirectory(tab, path, options = {}) {
         preserveOnError = false, resetFilter = false } = options;
     if (isOnUnavailableDevice(path)) {
         if (path !== tab.path && tab.status === 'ready') {
-            if (activeTab() === tab) showMessage('Device unavailable');
+            if (activeTab() === tab) showMessage('Device unavailable', 'error');
             return;
         }
         tab.path = path;
@@ -3369,7 +3405,7 @@ async function loadDirectory(tab, path, options = {}) {
         if (fallback) Object.assign(tab, fallback);
         if (tab.id === activeTabId) {
             renderActiveTab();
-            if (fallback) showMessage(`Could not open ${path}: ${tab.error}`);
+            if (fallback) showMessage(`Could not open ${path}: ${tab.error}`, 'error');
         }
         if (fallback) saveSession();
         else directoryWatch?.sync();
@@ -3473,7 +3509,7 @@ async function runSearch(tab, query, options) {
             if (page.done && activeTab() === tab) {
                 if (!tab.entries.length) renderActiveTab();
                 syncSearchControls(tab);
-                showMessage(listingMessage(tab));
+                showListingStatus(tab);
             }
         }
     } catch (error) {
@@ -3482,7 +3518,7 @@ async function runSearch(tab, query, options) {
         search.error = error?.message || String(error);
         if (activeTab() === tab) {
             syncSearchControls(tab);
-            showMessage(listingMessage(tab));
+            showListingStatus(tab);
         }
     }
 }
@@ -3530,7 +3566,7 @@ searchStop.addEventListener('click', () => {
     stopSearch(tab.search);
     if (!tab.entries.length) renderActiveTab();
     syncSearchControls(tab);
-    showMessage(listingMessage(tab));
+    showListingStatus(tab);
     searchQuery.focus();
 });
 function dismissSearch() {
@@ -3715,7 +3751,7 @@ async function updateDashboards() {
         loadDeferredRecent(listing.deferred, current, DASHBOARD_LOCATION);
     } catch (error) {
         if (revision === dashboardRevision && activeTab()?.path === DASHBOARD_LOCATION) {
-            showMessage(`Could not update Dashboard: ${error?.message || String(error)}`);
+            showMessage(`Could not update Dashboard: ${error?.message || String(error)}`, 'error');
         }
     }
 }
@@ -3770,7 +3806,7 @@ function createTab(path) {
         activateTab(existing.id);
         return;
     }
-    if (tabs.length >= MAX_TABS) { showMessage(`At most ${MAX_TABS} tabs can be open.`); return; }
+    if (tabs.length >= MAX_TABS) { showMessage(`At most ${MAX_TABS} tabs can be open.`, 'notice'); return; }
     rememberView();
     const tab = newTab(path);
     tabs.push(tab);
@@ -3837,7 +3873,7 @@ async function navigateUp() {
         if (parent && activeTab() === tab && tab.requestId === requestId) navigate(parent);
     } catch (error) {
         if (activeTab() === tab && tab.requestId === requestId) {
-            showMessage(error?.message || String(error));
+            showMessage(error?.message || String(error), 'error');
         }
     }
 }
@@ -4007,7 +4043,7 @@ async function createEntry(command, label, args = {}) {
         }
     } catch (error) {
         if (activeTab() === tab && ownsRequest(tab, path, requestId)) {
-            showMessage(error?.message || String(error));
+            showMessage(error?.message || String(error), 'error');
         }
         return;
     } finally {
@@ -4018,14 +4054,14 @@ async function createEntry(command, label, args = {}) {
     const createdPath = created.path;
     const entry = tab.entries.find(item => item.path === createdPath);
     if (!entry || !tab.visiblePaths.includes(createdPath)) {
-        showMessage(entry ? `${label} created. Clear the filter to see it.` : `${label} created. Could not read its metadata.`);
+        showMessage(entry ? `${label} created. Clear the filter to see it.` : `${label} created. Could not read its metadata.`, entry ? 'notice' : 'error');
         return;
     }
     tab.selected.clear();
     tab.selected.add(createdPath);
     tab.selectionAnchor = createdPath;
     updateSelection(tab);
-    showMessage(`${label} created.`, true);
+    showMessage(`${label} created.`, 'success');
     openInlineRename(tab, [entry]);
 }
 
@@ -4091,7 +4127,7 @@ async function submitRename(session, edit) {
             }
             if (activeTab() === tab && ownsRequest(tab, session.path, session.requestId)) {
                 focusNext(destination);
-                showMessage('Renamed item.', true);
+                showMessage('Renamed item.', 'success');
             }
             return;
         }
@@ -4101,13 +4137,13 @@ async function submitRename(session, edit) {
         if (activeTab() === tab && ownsRequest(tab, session.path, session.requestId + 1) && tab.status === 'ready') {
             main.scrollTop = scrollTop;
             focusNext(destination);
-            showMessage('Renamed item.', true);
+            showMessage('Renamed item.', 'success');
         }
     } catch (error) {
         if (renameSession === session) {
             showRenameError(edit, error?.message || String(error));
         } else if (activeTab() === tab && ownsRequest(tab, session.path, session.requestId)) {
-            showMessage(error?.message || String(error));
+            showMessage(error?.message || String(error), 'error');
         }
     } finally {
         releaseOperation(operation);
@@ -4151,13 +4187,13 @@ function finishDelete(session, event) {
     updateActionButtons();
     if (activeTab() !== session.tab || !ownsRequest(session.tab, session.path, session.requestId)) return;
     if (event.phase === 'failed') {
-        showMessage(event.cancelled ? 'Delete cancelled.' : `Delete failed: ${event.message}`);
+        showMessage(event.cancelled ? 'Delete cancelled.' : `Delete failed: ${event.message}`, event.cancelled ? 'notice' : 'error');
     } else if (result.cancelled) {
-        showMessage(`Delete cancelled after removing ${result.removed} items.`);
+        showMessage(`Delete cancelled after removing ${itemCount(result.removed)}.`, 'notice');
     } else if (result.failures.length) {
-        showMessage(`Delete incomplete: ${result.failures[0].name}: ${result.failures[0].message}`);
+        showMessage(`Delete incomplete: ${result.failures[0].name}: ${result.failures[0].message}`, 'error');
     } else {
-        showMessage(`Deleted ${result.completed.length} items.`, true);
+        showMessage(`Deleted ${itemCount(result.completed.length)}.`, 'success');
     }
 }
 
@@ -4171,7 +4207,7 @@ async function submitDelete(event) {
     const paths = operationPaths(confirmation.entries, 'delete');
     deleteDialog.close();
     if (operationConflicts(paths)) {
-        showMessage('A file operation already uses an overlapping path.');
+        showMessage('A file operation already uses an overlapping path.', 'notice');
         return;
     }
     const session = {
@@ -4278,7 +4314,7 @@ async function start() {
             apply: applyWatchedListing,
             reportError(tab, error) {
                 if (activeTab() === tab && message.textContent === listingMessage(tab)) {
-                    showMessage(`Could not update folder: ${error?.message || String(error)}`, true);
+                    showMessage(`Could not update folder: ${error?.message || String(error)}`, 'error');
                 }
             }
         });
@@ -4292,7 +4328,7 @@ async function start() {
             action.classList.toggle('disabled', !recentSupported);
             action.setAttribute('aria-disabled', String(!recentSupported));
         }).catch(() => {});
-        if (configError) showMessage(`Could not load settings: ${configError?.message || String(configError)}`);
+        if (configError) showMessage(`Could not load settings: ${configError?.message || String(configError)}`, 'error');
         invoke('delete_supported').then(supported => {
             deleteSupported = supported === true;
             updateActionButtons();
@@ -4319,7 +4355,7 @@ async function start() {
         }
     } catch (error) {
         renderState('Could not start the file browser', error?.message || String(error));
-        showMessage(error?.message || String(error));
+        showMessage(error?.message || String(error), 'error');
     }
 }
 
@@ -4433,7 +4469,7 @@ function fileDropTarget(node, payload, mode) {
 
 async function addExternalDropToWorkspace({ tab, path, requestId, entries }) {
     if (entries.length > 256) {
-        showMessage('Drop up to 256 items at a time to add Workspace shortcuts.');
+        showMessage('Drop up to 256 items at a time to add Workspace shortcuts.', 'notice');
         return;
     }
     const items = [];
@@ -4451,7 +4487,7 @@ async function addExternalDropToWorkspace({ tab, path, requestId, entries }) {
     }
     if (!ownsDrop()) return;
     addToWorkspace(tab, items, false);
-    if (skipped) showMessage(`Could not add ${skipped} dropped item${skipped === 1 ? '' : 's'} to Workspace.`);
+    if (skipped) showMessage(`Could not add ${skipped} dropped item${skipped === 1 ? '' : 's'} to Workspace.`, 'error');
 }
 
 function submitFileDrop(payload, destination, mode, target) {
@@ -4461,7 +4497,7 @@ function submitFileDrop(payload, destination, mode, target) {
         return;
     }
     if (waitingTransfers.size >= MAX_WAITING_TRANSFERS) {
-        showMessage('Too many transfers are waiting.');
+        showMessage('Too many transfers are waiting.', 'notice');
         return;
     }
     beginCopy(payload.tab, payload.entries, { destination, mode, clipboard: null });
@@ -4478,7 +4514,7 @@ installFileDragDrop({
         try {
             await invoke('drag_files_out', { paths: entries.map(entry => entry.path) });
         } catch (error) {
-            showMessage(`Could not start file drag: ${error?.message || String(error)}`);
+            showMessage(`Could not start file drag: ${error?.message || String(error)}`, 'error');
         } finally {
             draggingOutsideApp = false;
         }
@@ -4582,7 +4618,7 @@ function clearLocationSuggestions() {
     locationSuggestions.classList.add('hidden');
     locationInput.setAttribute('aria-expanded', 'false');
     locationInput.removeAttribute('aria-activedescendant');
-    if (message.textContent === resolvingLocationMessage) showMessage(listingMessage(activeTab()));
+    if (message.textContent === resolvingLocationMessage) showListingStatus(activeTab());
 }
 
 function showLocationInput() {
@@ -4631,13 +4667,13 @@ async function submitLocation(value) {
                 throw new Error('Remote file URL');
             }
         } catch {
-            showMessage('Enter a valid local file URL.');
+            showMessage('Enter a valid local file URL.', 'error');
             return;
         }
     }
     if (!validSessionPath(path)) {
         if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
-            showMessage('Enter an absolute path or a location URL.');
+            showMessage('Enter an absolute path or a location URL.', 'error');
             return;
         }
         clearLocationSuggestions();
@@ -4648,7 +4684,7 @@ async function submitLocation(value) {
             if (request !== completionRequest) return;
             if (!validBrowsePath(path)) throw new Error('Network location is unavailable.');
         } catch (error) {
-            if (request === completionRequest) showMessage(String(error?.message || error));
+            if (request === completionRequest) showMessage(String(error?.message || error), 'error');
             return;
         }
     }
@@ -5008,6 +5044,8 @@ function openNetwork() {
 }
 
 const networkForm = networkView.querySelector('form');
+const networkConnectionStatus = networkView.querySelector('.tauri-network-status');
+let networkStatusTimer;
 const networkAddress = networkForm.elements.server;
 const networkProtocol = networkForm.elements.protocol;
 const networkUsername = networkForm.elements.username;
@@ -5272,7 +5310,9 @@ function openDiscoveredLocation(address) {
         networkPassword.value = '';
         networkProtocol.value = endpoint.protocol.slice(0, -1);
         networkProtocol.dispatchEvent(new Event('change'));
-        networkView.querySelector('.tauri-network-status').textContent = '';
+        clearTimeout(networkStatusTimer);
+        networkConnectionStatus.textContent = '';
+        delete networkConnectionStatus.dataset.state;
     }
     networkAddress.focus();
 }
@@ -5306,8 +5346,9 @@ networkForm.addEventListener('submit', async event => {
     event.preventDefault();
     const form = event.currentTarget;
     const button = form.querySelector('button[type="submit"]');
-    const status = networkView.querySelector('.tauri-network-status');
+    const status = networkConnectionStatus;
     if (button.disabled) return;
+    clearTimeout(networkStatusTimer);
     const rawAddress = networkAddress.value.trim();
     const server = windowsNetwork() ? windowsSmbInput(rawAddress) : rawAddress;
     if (!server) {
@@ -5348,6 +5389,7 @@ networkForm.addEventListener('submit', async event => {
             try {
                 await saveNetworkProfiles(profiles);
             } catch {
+                status.dataset.state = 'warning';
                 status.textContent += ' Could not save the connection settings.';
             }
         }
@@ -5357,6 +5399,12 @@ networkForm.addEventListener('submit', async event => {
     } finally {
         updateNetworkOptions();
         button.disabled = false;
+        if (status.dataset.state === 'success') {
+            networkStatusTimer = setTimeout(() => {
+                status.textContent = '';
+                delete status.dataset.state;
+            }, 4000);
+        }
     }
 });
 
@@ -5667,7 +5715,7 @@ fullscreenMenu.addEventListener('click', event => {
     menu.classList.remove('open');
     menu.focus();
     void invoke('toggle_fullscreen').catch(error => {
-        showMessage(`Could not toggle full screen: ${error?.message || String(error)}`);
+        showMessage(`Could not toggle full screen: ${error?.message || String(error)}`, 'error');
     });
 });
 fullscreenMenu.addEventListener('keydown', event => {

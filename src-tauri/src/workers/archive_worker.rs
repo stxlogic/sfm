@@ -128,16 +128,21 @@ pub fn destination(
 struct Workspace {
     path: PathBuf,
     directory: File,
+    _active: copy_worker::ActiveWorkspace,
 }
 
 impl Workspace {
     fn new(parent: &Path) -> io::Result<Self> {
-        let path = copy_worker::create_workspace(parent)?;
+        let (path, active) = copy_worker::create_workspace(parent)?;
         let directory = OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
             .open(&path)?;
-        Ok(Self { path, directory })
+        Ok(Self {
+            path,
+            directory,
+            _active: active,
+        })
     }
 
     fn is_current(&self) -> bool {

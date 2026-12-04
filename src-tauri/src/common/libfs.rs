@@ -419,8 +419,13 @@ pub fn list_directory(path: &str) -> Result<DirectoryListing, String> {
     for entry in entries {
         match entry {
             Ok(entry) => {
+                let path = entry.path();
+                #[cfg(target_os = "linux")]
+                if crate::workers::copy_worker::is_active_workspace(&path) {
+                    continue;
+                }
                 items.push(Ok(paths.len()));
-                paths.push(entry.path());
+                paths.push(path);
             }
             Err(error) => items.push(Err(error)),
         }
@@ -624,6 +629,10 @@ pub fn complete_directories(input: &str) -> io::Result<Vec<String>> {
     };
     let mut matches = Vec::new();
     for entry in fs::read_dir(directory)?.take(4096).flatten() {
+        #[cfg(target_os = "linux")]
+        if crate::workers::copy_worker::is_active_workspace(&entry.path()) {
+            continue;
+        }
         let Ok(name) = entry.file_name().into_string() else {
             continue;
         };
@@ -771,9 +780,11 @@ fn is_link_or_reparse_point(metadata: &Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    use super::perms_from_stats;
     use super::{
         entry_metadata, get_content_type, get_file, inspect_entries, list_directory, mkdir,
-        perms_from_stats, record_entry_result, rename_noreplace, timestamp,
+        record_entry_result, rename_noreplace, timestamp,
     };
     use std::fs;
     use std::io;

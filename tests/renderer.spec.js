@@ -70,7 +70,7 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
     expect(await page.evaluate(() => window.copyCalls.length)).toBe(1);
     await dialog.getByRole('button', { name: 'Keep', exact: true }).click();
     await expect(dialog).toBeHidden();
-    await expect(page.locator('.footer .msg')).toHaveText('Copied 1 item.');
+    await expect(page.locator('.footer .msg')).toHaveText('Copied “<literal>” to “Home”');
     const calls = await page.evaluate(() => window.copyCalls);
     expect(calls[1]).toEqual({
         sources: ['/source/<literal>'], destination: '/home/test',
@@ -164,7 +164,7 @@ test('copy and paste retain sources and refresh the destination', async ({ page 
     await expect(page.locator('#tauri-progress-status')).toHaveText('Finishing: 5 Bytes of 5 Bytes');
     await page.evaluate(() => window.finishMockCopy());
     await expect(page.locator('.tauri-entry-name')).toHaveText(['Alpha', 'Alpha (Copy 1)']);
-    await expect(page.locator('.footer .msg')).toHaveText('Copied 1 item.');
+    await expect(page.locator('.footer .msg')).toHaveText('Copied “Alpha” to “Home”');
     expect(await page.evaluate(() => ({
         calls: window.listCalls,
         sameCard: window.originalCard === document.querySelector('.tauri-entry')
@@ -297,7 +297,7 @@ test('delete progress can be cancelled and retains unfinished entries', async ({
     await expect(page.locator('.progress_status')).toHaveText('Deleting: 1 of 2');
     await page.locator('.progress_cancel').click();
     await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
-    await expect(page.locator('.footer .msg')).toHaveText('Delete cancelled after removing 1 items.');
+    await expect(page.locator('.footer .msg')).toHaveText('Delete cancelled after removing 1 item.');
     await expect(page.locator('.progress')).toBeHidden();
 });
 
@@ -1528,10 +1528,10 @@ test('date groups match the Electron layout and respond to filtering and view ch
     const layout = await page.locator('.tauri-directory').boundingBox();
     const sidebar = await page.locator('.sidebar').boundingBox();
     const pane = await page.locator('.main').boundingBox();
-    const footer = await page.locator('.footer').boundingBox();
+    const workspace = await page.locator('.tauri-workspace').boundingBox();
     expect(layout.x).toBeGreaterThanOrEqual(sidebar.x + sidebar.width);
     expect(layout.x + layout.width).toBeLessThanOrEqual(760);
-    expect(pane.y + pane.height).toBeLessThanOrEqual(footer.y + 1);
+    expect(workspace.y + workspace.height - pane.y - pane.height).toBe(8);
     await page.setViewportSize({ width: 1440, height: 720 });
     await page.getByRole('textbox', { name: 'Filter files' }).fill('yesterday');
     await expect(page.locator('.tauri-group-heading')).toHaveText(['Yesterday']);
@@ -2547,13 +2547,13 @@ test('Cut paste consumes completed sources and Copy replaces cut intent', async 
     await page.keyboard.press('Control+x');
     await expect(page.locator('.footer .msg')).toHaveText('Cut 1 item.');
     await page.keyboard.press('Control+v');
-    await expect(page.locator('.footer .msg')).toHaveText('Moved 1 item.');
+    await expect(page.locator('.footer .msg')).toHaveText('Moved “Alpha” to “Home”');
     await expect(page.getByRole('button', { name: 'Paste' })).toBeDisabled();
     await page.locator('.tauri-entry').click();
     await page.getByRole('button', { name: 'Cut', exact: true }).click();
     await page.keyboard.press('Control+c');
     await page.keyboard.press('Control+v');
-    await expect(page.locator('.footer .msg')).toHaveText('Copied 1 item.');
+    await expect(page.locator('.footer .msg')).toHaveText('Copied “Alpha” to “Home”');
     await expect(page.getByRole('button', { name: 'Paste' })).toBeEnabled();
     expect(await page.evaluate(() => window.transfers)).toEqual([true, false]);
 });
@@ -2679,28 +2679,50 @@ test('Cut markers follow replaced selections and view changes; Copy clears all m
     ]);
 });
 
-test('completion status expires after four seconds and timers respect newer navigation', async ({ page }) => {
+test('status popups stay visible without reserving a footer and update on navigation', async ({ page }) => {
     await page.clock.install({ time: new Date('2026-01-01T00:00:00Z') });
     await page.clock.pauseAt(new Date('2026-01-01T00:00:01Z'));
     await statusFixture(page);
+    const panel = page.locator('.tauri-operation-progress');
+    const status = panel.locator('.msg');
+    await expect(status).toHaveText('3 items');
+    await expect(panel).toHaveCSS('border-radius', '8px');
+    const statusColor = await status.evaluate(element => getComputedStyle(element).color);
+    const main = page.getByRole('region', { name: 'Folder contents' });
+    const mainBox = await main.boundingBox();
+    const workspaceBox = await page.locator('.tauri-workspace').boundingBox();
+    const statusBox = await panel.boundingBox();
+    expect(workspaceBox.x + workspaceBox.width - statusBox.x - statusBox.width).toBe(8);
+    expect(workspaceBox.y + workspaceBox.height - statusBox.y - statusBox.height).toBe(8);
+    await page.clock.fastForward(5000);
+    await expect(status).toHaveText('3 items');
+    await expect(status).toHaveCSS('opacity', '1');
+    expect(await main.boundingBox()).toEqual(mainBox);
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
+    await expect(status).toHaveText('“Alpha” selected (5 bytes)');
+    const beta = page.locator('.tauri-entry').filter({ hasText: 'Beta' });
+    await beta.click({ modifiers: ['Control'] });
+    await expect(status).toHaveText('2 items selected (10 bytes)');
+    await beta.click({ modifiers: ['Control'] });
     await page.keyboard.press('Control+c');
     await page.keyboard.press('Control+v');
+    await expect(panel.getByRole('progressbar')).toBeVisible();
+    await expect(status).toBeEmpty();
     await page.evaluate(event => window.operationProgress.onmessage(event), successfulTransfer);
-    const status = page.locator('.footer .msg');
-    await expect(status).toHaveText('Copied 1 item.');
+    await expect(status).toHaveText('Copied “Alpha” to “Home”');
+    await expect(status).toHaveAttribute('data-state', 'success');
     await expect(status).toHaveAttribute('role', 'status');
     await expect(status).toHaveAttribute('aria-atomic', 'true');
-    await page.clock.fastForward(3999);
-    await expect(status).toHaveText('Copied 1 item.');
-    await page.clock.fastForward(1);
-    await expect(status).toHaveText('3 items');
+    await page.clock.fastForward(5000);
+    await expect(status).toHaveText('Copied “Alpha” to “Home”');
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
     await page.keyboard.press('Control+x');
     await page.keyboard.press('Control+l');
     await page.locator('.location').fill('/missing');
     await page.locator('.location').press('Enter');
     await expect(status).toHaveText('Could not open /missing: <unavailable>');
+    await expect(status).toHaveAttribute('data-state', 'error');
+    await expect(status).toHaveCSS('color', statusColor);
     await page.clock.fastForward(5000);
     await expect(status).toHaveText('Could not open /missing: <unavailable>');
 });
@@ -3797,7 +3819,7 @@ test('drag selection retains virtual list items while autoscrolling', async ({ p
 test('large lists mount a bounded range and preserve selection, previews and tab scroll', async ({ page }) => {
     await installSessionFixture(page, { version: 1, activeIndex: 0, tabs: [savedTab('/a'), savedTab('/second')] }, 1001);
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
-    await expect(page.locator('.footer .msg')).toHaveText('1001 items');
+    await expect(page.locator('.footer .msg')).toHaveText('1,001 items');
     const main = page.locator('.main');
     const cards = main.locator('.tauri-entry');
     const first = main.getByRole('button', { name: 'File 0000', exact: true });
@@ -3842,7 +3864,7 @@ test('large lists mount a bounded range and preserve selection, previews and tab
     await expect(last).toBeFocused();
     await page.keyboard.press('Delete');
     await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
-    await expect(page.locator('.footer .msg')).toHaveText('Deleted 1 items.');
+    await expect(page.locator('.footer .msg')).toHaveText('Deleted 1 item.');
     await expect(last).toHaveCount(0);
     await expect(beforeLast).toBeVisible();
 });
@@ -4662,7 +4684,7 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
         { mode: 'compress', sources: ['/home/test/notes.txt', '/home/test/report.txt'] }
     ]);
     await page.evaluate(() => window.finishArchive());
-    await expect(page.getByText('Done compressing files.')).toBeVisible();
+    await expect(page.getByText('Compressed 2 items into “notes.zip”', { exact: true })).toBeVisible();
     await expect(entry('notes.zip')).toHaveCount(1);
     await entry('notes.zip').click();
     await entry('notes.txt').click({ button: 'right' });
@@ -4688,7 +4710,7 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
     await entry('notes.tar.gz').click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Extract', exact: true }).click();
     await page.evaluate(() => window.finishArchive());
-    await expect(page.getByText('Done extracting files.')).toBeVisible();
+    await expect(page.getByText('Extracted “notes.tar.gz” to “notes”', { exact: true })).toBeVisible();
     const today = page.locator('.tauri-group').filter({ has: page.getByRole('heading', { name: 'Today', exact: true }) });
     await expect(today.getByRole('button', { name: 'notes', exact: true })).toBeVisible();
     expect(await page.evaluate(() => window.listCalls)).toBe(1);
@@ -4762,7 +4784,7 @@ test('Windows ZIP compression works independently of copy and extraction', async
     const formats = page.getByRole('menu', { name: 'Compress', exact: true });
     await expect(formats.getByRole('menuitem')).toHaveText(['zip']);
     await formats.getByRole('menuitem', { name: 'zip', exact: true }).click();
-    await expect(page.getByText('Done compressing files.')).toBeVisible();
+    await expect(page.getByText('Compressed “Reports” into “Reports.zip”', { exact: true })).toBeVisible();
     await expect(page.locator('.tauri-entry').filter({ hasText: 'Reports.zip' })).toHaveCount(1);
     expect(await page.evaluate(() => window.zipRequest)).toEqual({
         archive: 'compress', sources: ['C:\\Users\\Test\\Reports'], destination: 'C:\\Users\\Test'

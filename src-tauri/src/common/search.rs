@@ -296,6 +296,10 @@ impl Cursor<ReadDir> {
                 continue;
             };
             let path = child.path();
+            #[cfg(target_os = "linux")]
+            if crate::workers::copy_worker::is_active_workspace(&path) {
+                continue;
+            }
             if kind.is_dir()
                 && !kind.is_symlink()
                 && self

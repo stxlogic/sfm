@@ -212,6 +212,7 @@ html.window-maximized {
 }
 
 .tauri-workspace {
+    position: relative;
     display: flex;
     flex: 1;
     flex-direction: column;
@@ -475,13 +476,28 @@ html.window-maximized {
 }
 
 .tauri-workspace .footer {
-    position: static;
-    flex: 0 0 26px;
+    position: absolute;
+    inset: auto 8px 8px;
+    z-index: 2;
     width: auto;
-    padding: 4px 8px;
+    justify-content: flex-end;
+    align-items: flex-end;
+    padding: 0;
+    background: transparent;
     border: 0;
-    border-top: 1px solid var(--border);
-    border-radius: 0;
+    pointer-events: none;
+}
+
+.tauri-network-status[data-state="error"] {
+    color: light-dark(#9b2929, #ffa6a1);
+}
+
+.tauri-network-status[data-state="warning"] {
+    color: light-dark(#795213, #f4c677);
+}
+
+.tauri-network-status[data-state="success"] {
+    color: light-dark(#236536, #97d6a4);
 }
 
 .tauri-workspace .tab-content-toolbar {
@@ -1016,13 +1032,39 @@ html.window-maximized {
 
 .tauri-operation-progress {
     display: flex;
-    flex: 1 1 auto;
+    flex: 0 1 420px;
     flex-direction: column;
     min-width: 0;
+    padding: 4px 8px;
+    background: var(--main);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    pointer-events: auto;
 }
 
-.tauri-operation-progress:empty {
-    display: none;
+.tauri-operation-progress:not(:has(> .msg:not(:empty), > .progress)) {
+    position: absolute;
+    padding: 0;
+    border: 0;
+    background: transparent;
+    pointer-events: none;
+}
+
+.tauri-operation-progress .msg {
+    padding: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tauri-operation-progress .msg:empty {
+    position: absolute;
+    opacity: 0;
+    pointer-events: none;
+}
+
+.tauri-operation-progress .msg:not(:empty) + .progress {
+    margin-block-start: 4px;
 }
 
 .tauri-operation-target {
@@ -1528,12 +1570,4 @@ html.window-maximized {
     background: var(--main);
     overflow-wrap: anywhere;
     font-size: 0.85rem;
-}
-
-.tauri-network-status[data-state="error"] {
-    color: light-dark(#9b2929, #ffa6a1);
-}
-
-.tauri-network-status[data-state="success"] {
-    color: light-dark(#236536, #97d6a4);
 }
