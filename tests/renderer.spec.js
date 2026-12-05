@@ -32,6 +32,7 @@ test.beforeEach(async ({ context }) => {
 
 test('copy conflicts collect Keep and Overwrite choices without changing the clipboard', async ({ page }) => {
     await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
         window.copyCalls = [];
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
@@ -39,6 +40,7 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
             if (command === 'user_places') return [];
             if (command === 'copy_supported') return true;
             if (command === 'delete_supported') return false;
+            if (command === 'open_entry') throw new Error('<strong>Access denied</strong>');
             if (command === 'list_directory') return { entries: [
                 { name: '<literal>', path: '/home/test/<literal>', size: 32, mtime: 1735408550 },
                 { name: 'Beta', path: '/home/test/Beta' }
@@ -80,6 +82,18 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
         overwrites: [{ source: '/source/<literal>', destination: '/home/test/<literal>', expected: 'version-one' }]
     });
     await expect(page.getByRole('button', { name: 'Paste', exact: true })).toBeEnabled();
+    const literal = page.getByRole('button', { name: '<literal>', exact: true });
+    await literal.click();
+    await page.locator('.tauri-properties').click();
+    const properties = page.getByRole('region', { name: 'Properties', exact: true });
+    await expect(properties.getByText('<literal>', { exact: true })).toBeVisible();
+    await expect(properties.getByText('/home/test/<literal>', { exact: true })).toBeVisible();
+    await expect(properties.locator('literal')).toHaveCount(0);
+    await page.getByRole('button', { name: 'Close Properties tab', exact: true }).click();
+    await literal.dblclick();
+    const status = page.locator('.footer .msg');
+    await expect(status).toHaveText('Could not open <literal>: <strong>Access denied</strong>');
+    await expect(status.locator('literal, strong')).toHaveCount(0);
 });
 
 test('copy conflict Skip All, Cancel, and Escape preserve destinations without starting overwrite', async ({ page }) => {
@@ -748,6 +762,21 @@ test('sidebar uses platform folder paths and marks unported views unavailable', 
     await page.getByRole('button', { name: 'Documents', exact: true }).click();
     await expect(page.locator('.tauri-entry-name')).toHaveText('Document.txt');
     await expect(page.locator('.location')).toHaveValue('/custom/documents');
+    const sidebar = page.locator('#tauri-sidebar');
+    for (const name of ['Workspace', 'Remote', 'Devices']) {
+        const toggle = sidebar.getByRole('button', { name, exact: true });
+        await expect(toggle).toHaveAttribute('aria-expanded', 'true');
+        await toggle.press('Space');
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await expect(sidebar.getByRole('group', { name, exact: true })).toHaveCount(0);
+    }
+    await page.reload();
+    for (const name of ['Workspace', 'Remote', 'Devices']) {
+        const toggle = sidebar.getByRole('button', { name, exact: true });
+        await expect(toggle).toHaveAttribute('aria-expanded', 'false');
+        await toggle.click();
+        await expect(sidebar.getByRole('group', { name, exact: true })).toBeVisible();
+    }
 });
 
 test('Dashboard combines files and folders in the standard listing', async ({ page }) => {
@@ -1148,6 +1177,10 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await expect(network.getByText('smb://test/docs', { exact: true })).toBeVisible();
     const shareRow = network.getByRole('listitem').filter({ hasText: 'projects on test' });
     expect((await shareRow.boundingBox()).height).toBeLessThanOrEqual(40);
+    const remote = page.getByRole('group', { name: 'Remote', exact: true });
+    const devices = page.getByRole('group', { name: 'Devices', exact: true });
+    await expect(remote.getByRole('button', { name: 'projects on test', exact: true })).toBeVisible();
+    await expect(devices.getByRole('button', { name: 'projects on test', exact: true })).toHaveCount(0);
     await network.getByRole('button', { name: 'Open projects on test', exact: true }).click();
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/run/user/1000/gvfs/smb-share:server=test,share=docs');
     await expect(page.locator('.breadcrumbs').getByRole('button', { name: 'projects on test', exact: true })).toBeVisible();
@@ -1635,6 +1668,7 @@ test('sorting retains folder and hidden partitions in grouped and plain views', 
                 { name: 'Z file', path: '/zfile', contentType: 'image/jpeg', mtime: 30, ctime: 20, size: 20 },
                 { name: '.hidden', path: '/hidden', contentType: 'image/png', isHidden: true, mtime: 99, size: 1 }
             ], failures: [] };
+            if (command === 'folder_size') return args.path === '/a' ? 10 : 20;
             throw new Error(`Unexpected command: ${command}`);
         } } };
     });
@@ -3370,6 +3404,9 @@ test('list header column menu updates visible columns and persists them', async 
     await page.getByRole('button', { name: 'List View', exact: true }).click();
     await chooseToolbarViewOption(page, 'Group By', 'Type');
     const nameHeading = page.getByRole('button', { name: /^Sort by Name/ });
+    const icon = page.locator('.tauri-entry .tauri-icon-wrap').first();
+    await expect(icon).toBeVisible();
+    expect(Math.abs((await nameHeading.boundingBox()).x - (await icon.boundingBox()).x)).toBeLessThanOrEqual(2);
     const menu = page.getByRole('group', { name: 'Show columns' });
     await nameHeading.click({ button: 'right' });
     await expect(menu).toBeVisible();
@@ -3394,7 +3431,18 @@ test('list header column menu updates visible columns and persists them', async 
     await expect(nameHeading).toBeFocused();
     await nameHeading.press('Shift+F10');
     await expect(menu.getByRole('checkbox', { name: 'Type', exact: true })).toBeChecked();
+    await page.keyboard.press('Escape');
+    const headerColumns = page.locator('.tauri-list-header').first().locator('[data-column]');
+    const sizeHeading = page.getByRole('button', { name: /^Sort by Size/ });
+    const typeHeading = page.getByRole('button', { name: /^Sort by Type/ });
+    await sizeHeading.dragTo(nameHeading);
+    await expect(headerColumns).toHaveText(['Name', 'Size', 'Type']);
+    await sizeHeading.dragTo(typeHeading);
+    await expect(headerColumns).toHaveText(['Name', 'Type', 'Size']);
+    const detailColumns = page.locator('.tauri-entry').first().locator('[data-column]');
+    await expect(detailColumns.first()).toHaveAttribute('data-column', 'type');
     await page.reload();
+    await expect(headerColumns).toHaveText(['Name', 'Type', 'Size']);
     await expect(page.locator('.tauri-entry [data-column="type"]')).toHaveCount(3);
     await expect(page.getByRole('button', { name: /^Sort by Modified/ })).toHaveCount(0);
 });
@@ -4145,6 +4193,36 @@ test('Properties opens a tab with folder contents, selected entries, and executa
     await expect(page.getByRole('tab', { name: 'Properties', selected: true })).toBeFocused();
     await expect(properties.locator('dd')).toContainText(['/home/test', 'Folder', '2 folders, 8 files (10 items)']);
     await expect(properties.getByRole('status')).toHaveText('2.0 kB');
+    const alignment = await properties.locator('.tauri-properties-basic dt').evaluateAll(terms => {
+        const textBounds = node => {
+            const range = document.createRange();
+            range.selectNode(node);
+            return range.getBoundingClientRect();
+        };
+        const path = terms.find(term => term.textContent === 'Path');
+        const columns = [textBounds(path.firstChild).left, textBounds(path.nextElementSibling.firstChild).left];
+        return terms.filter(term => ['Contents', 'Size'].includes(term.textContent)).map(term => {
+            const value = term.nextElementSibling;
+            const labelBounds = textBounds(term.firstChild);
+            const valueBounds = textBounds((value.querySelector('[role="status"]') || value.firstElementChild).firstChild);
+            return [labelBounds.left - columns[0], valueBounds.left - columns[1], valueBounds.top - labelBounds.top];
+        });
+    });
+    expect(alignment).toEqual([[0, 0, 0], [0, 0, 0]]);
+    const viewport = page.viewportSize();
+    await page.setViewportSize({ width: 1600, height: viewport.height });
+    const panelStyle = panel => panel.evaluate(element => ({
+        width: element.getBoundingClientRect().width,
+        background: getComputedStyle(element).backgroundColor
+    }));
+    const propertiesPanel = await panelStyle(properties.getByRole('article').first());
+    await page.locator('#tauri-sidebar').getByRole('button', { name: 'Network', exact: true }).click();
+    const networkPanel = page.getByRole('tabpanel', { name: 'Connect' }).locator('.tauri-network-form');
+    await expect(networkPanel).toBeVisible();
+    expect(propertiesPanel).toEqual(await panelStyle(networkPanel));
+    await page.getByRole('button', { name: 'Close Network tab', exact: true }).click();
+    await page.getByRole('tab', { name: 'Properties', exact: true }).click();
+    await page.setViewportSize(viewport);
     expect(await page.evaluate(() => window.folderSizeCalls)).toContain('/home/test');
     await properties.getByRole('button', { name: 'Open With…', exact: true }).click();
     expect(await page.evaluate(() => window.otherAppPath)).toBe('/home/test');
@@ -4160,6 +4238,12 @@ test('Properties opens a tab with folder contents, selected entries, and executa
     await expect(first.locator('dd')).toContainText(['File 0.txt', '/home/test/File 0.txt', 'text/plain', '1 file', '0 bytes']);
     await expect(cards.last().locator('dd').first()).toHaveText('File 1.txt');
     await expect(first.getByRole('heading', { name: 'Permissions' })).toBeVisible();
+    await page.setViewportSize({ width: 700, height: viewport.height });
+    const [details, permissions] = await first.locator(':scope > section').evaluateAll(sections =>
+        sections.map(section => section.getBoundingClientRect().toJSON()));
+    expect(permissions.top).toBeGreaterThanOrEqual(details.bottom);
+    expect(await first.evaluate(card => card.scrollWidth <= card.clientWidth)).toBe(true);
+    await page.setViewportSize(viewport);
     await first.getByRole('button', { name: 'Open With…', exact: true }).click();
     expect(await page.evaluate(() => window.otherAppPath)).toBe('/home/test/File 0.txt');
     const executable = first.getByRole('checkbox', { name: 'Allow executing file as program' });
@@ -4217,21 +4301,28 @@ test('a selected folder opens in a new tab from the menu or keyboard', async ({ 
 });
 
 test('folder sizes update each card as its background scan completes', async ({ page }) => {
+    await page.addInitScript(() => localStorage.setItem('sfm.view.sort', 'size:asc'));
     await keyboardFixture(page, true);
     const folderA = page.getByRole('button', { name: 'Folder A', exact: true }).locator('[data-column="size"]');
     const folderB = page.getByRole('button', { name: 'Folder B', exact: true }).locator('[data-column="size"]');
     await expect.poll(() => page.evaluate(() => window.folderSizeCalls)).toEqual(['/home/test/Folder A']);
     await expect(folderA).toHaveText('-');
     await expect(folderB).toHaveText('-');
-    await page.evaluate(() => window.finishFolderSize(1024));
-    await expect(folderA).toHaveText('1.0 kB');
+    await page.evaluate(() => window.finishFolderSize(2048));
+    await expect(folderA).toHaveText('2.0 kB');
     await expect(folderB).toHaveText('-');
     await expect.poll(() => page.evaluate(() => window.folderSizeCalls)).toEqual(['/home/test/Folder A', '/home/test/Folder B']);
-    await page.evaluate(() => window.finishFolderSize(2048));
-    await expect(folderB).toHaveText('2.0 kB');
+    await page.evaluate(() => window.finishFolderSize(1024));
+    await expect(folderB).toHaveText('1.0 kB');
+    const names = page.locator('.tauri-entry-name');
+    await expect(names.nth(0)).toHaveText('Folder B');
+    await expect(names.nth(1)).toHaveText('Folder A');
     await page.getByRole('button', { name: 'List View', exact: true }).click();
-    await expect(folderA).toHaveText('1.0 kB');
-    await expect(folderB).toHaveText('2.0 kB');
+    await expect(folderA).toHaveText('2.0 kB');
+    await expect(folderB).toHaveText('1.0 kB');
+    await chooseToolbarViewOption(page, 'Sort By', 'size:desc');
+    await expect(names.nth(0)).toHaveText('Folder A');
+    await expect(names.nth(1)).toHaveText('Folder B');
     expect(await page.evaluate(() => window.folderSizeCalls)).toHaveLength(2);
 });
 

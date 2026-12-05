@@ -432,6 +432,21 @@ hr {
     background: var(--highlight);
 }
 
+button.col_context_menu_item {
+    width: 100%;
+    border: 0;
+    background: transparent;
+}
+
+button.col_context_menu_item:enabled:hover {
+    background: var(--highlight);
+}
+
+button.col_context_menu_item:disabled {
+    opacity: 0.5;
+    cursor: default;
+}
+
 .col_context_menu_item input[type="checkbox"] {
     margin: 0;
     flex: 0 0 14px;

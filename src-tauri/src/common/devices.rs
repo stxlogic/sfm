@@ -148,6 +148,18 @@ pub fn disk_space(uri: &str, cancellable: &gio::Cancellable) -> Result<DiskSpace
     })
 }
 
+#[cfg(any(target_os = "linux", windows))]
+pub fn wait_for_disk_space(
+    receiver: std::sync::mpsc::Receiver<Result<DiskSpace, String>>,
+    timeout: std::time::Duration,
+    cancel: impl FnOnce(),
+) -> Result<DiskSpace, String> {
+    receiver.recv_timeout(timeout).unwrap_or_else(|_| {
+        cancel();
+        Err("Disk space probe did not finish.".to_owned())
+    })
+}
+
 #[cfg(windows)]
 pub fn disk_space(path: &str, is_home: bool) -> Result<DiskSpace, String> {
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
@@ -506,6 +518,30 @@ pub fn discover() -> Result<Vec<Device>, String> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+    use gio::prelude::CancellableExt;
+    use std::{sync::mpsc::sync_channel, time::Duration};
+
+    #[test]
+    fn stalled_disk_space_probe_cancels_and_a_new_probe_can_succeed() {
+        let cancellable = gio::Cancellable::new();
+        let (_stalled, receiver) = sync_channel(1);
+        let error =
+            wait_for_disk_space(receiver, Duration::from_millis(10), || cancellable.cancel())
+                .err()
+                .expect("a stalled probe should time out");
+        assert_eq!(error, "Disk space probe did not finish.");
+        assert!(cancellable.is_cancelled());
+
+        let (sender, receiver) = sync_channel(1);
+        let uri = filesystem_uri("/", false).unwrap();
+        sender
+            .send(disk_space(&uri, &gio::Cancellable::new()))
+            .unwrap();
+        let space =
+            wait_for_disk_space(receiver, Duration::ZERO, || panic!("retry timed out")).unwrap();
+        assert!(space.total > 0);
+        assert!(space.available <= space.total);
+    }
 
     #[test]
     fn gio_reports_capacity_for_the_local_filesystem() {

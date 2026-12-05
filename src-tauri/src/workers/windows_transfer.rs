@@ -384,6 +384,66 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires SFM_TEST_SECOND_VOLUME on a writable Windows volume separate from TEMP"]
+    fn cross_volume_move_preserves_sources_on_conflict_and_cancellation() -> io::Result<()> {
+        let second_volume = std::env::var_os("SFM_TEST_SECOND_VOLUME").ok_or_else(|| {
+            io::Error::other("Set SFM_TEST_SECOND_VOLUME to a writable directory")
+        })?;
+        let root = tempfile::tempdir()?;
+        let destination = tempfile::tempdir_in(second_volume)?;
+        let source = root.path().join("Source");
+        let target = destination.path().join("Source");
+        let relative = "Nested/report.txt";
+        let bytes = b"cross-volume test";
+        fs::create_dir_all(source.join("Nested"))?;
+        fs::write(source.join(relative), bytes)?;
+        let rename = move_without_replace(&source, &target).unwrap_err();
+        assert_eq!(rename.raw_os_error(), Some(ERROR_NOT_SAME_DEVICE as i32));
+
+        let sources = [source.to_string_lossy().into_owned()];
+        let cancelled = AtomicBool::new(false);
+        fs::write(&target, b"keep")?;
+        let conflict = run(
+            &sources,
+            destination.path(),
+            &[],
+            true,
+            &cancelled,
+            |_, _| {},
+        )?;
+        assert_eq!(conflict.conflicts.len(), 1);
+        assert!(conflict.moved_sources.is_empty());
+        assert_eq!(fs::read(&target)?, b"keep");
+        assert_eq!(fs::read(source.join(relative))?, bytes);
+        fs::remove_file(&target)?;
+
+        let interrupted = transfer(&source, destination.path(), true, &cancelled, |_| {
+            cancelled.store(true, Ordering::Release);
+        })
+        .unwrap_err();
+        assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(fs::read(source.join(relative))?, bytes);
+        assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+
+        cancelled.store(false, Ordering::Release);
+        let moved = run(
+            &sources,
+            destination.path(),
+            &[],
+            true,
+            &cancelled,
+            |_, _| {},
+        )?;
+        if let Some(failure) = moved.failures.first() {
+            panic!("Cross-volume move failed: {}", failure.message);
+        }
+        assert_eq!(moved.moved_sources, sources);
+        assert_eq!(fs::read(target.join(relative))?, bytes);
+        assert!(!source.exists());
+        Ok(())
+    }
+
+    #[test]
     fn staged_move_verifies_and_removes_a_nested_source() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("Source");

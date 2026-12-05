@@ -332,6 +332,7 @@ function readColumns(key, fallback) {
         const value = JSON.parse(configValue(key));
         if (!Array.isArray(value) || value.length > columns.length
             || value.some(field => !columns.some(column => column.key === field))) return [...fallback];
+        if (key === preferenceKeys.listColumns) return [...new Set(['name', ...value])];
         return columns.filter(column => column.key === 'name' || value.includes(column.key)).map(column => column.key);
     } catch { return [...fallback]; }
 }
@@ -351,7 +352,7 @@ function applyViewPreferences() {
     root.classList.toggle('theme-light', themePreference === 'system' && !systemTheme.matches);
     root.style.setProperty('--grid-icon-size', `${gridIconSize}px`);
     root.style.setProperty('--list-icon-size', `${listIconSize}px`);
-    const visible = columns.filter(column => listColumns.includes(column.key));
+    const visible = listColumns.map(key => columns.find(column => column.key === key));
     const detailWidths = visible.filter(column => column.key !== 'name').map(column => `${column.width}px`);
     root.style.setProperty('--list-columns', [`${listIconSize}px`, 'minmax(120px, 1fr)', ...detailWidths].join(' '));
     root.style.setProperty('--list-min-width', `${Number(listIconSize) + visible.reduce((sum, column) => sum + column.width + 8, 0) + 32}px`);
@@ -609,6 +610,7 @@ const folderSizeTargets = new WeakMap();
 const folderSizeQueue = new Set();
 let folderSizeActive = false;
 let folderSizeRequest = null;
+let folderSizeSortFrame = null;
 let nextFolderSizeId = Date.now() * 1000;
 const folderSizeObserver = new IntersectionObserver(changes => {
     for (const { target, isIntersecting } of changes) {
@@ -636,8 +638,10 @@ function folderSizeUnavailable(entry) {
 function showFolderSize(target, result) {
     const inProperties = target.closest('.tauri-properties-view');
     if (!target.isConnected) return;
-    target.textContent = result.error ? (inProperties ? result.error : '—') : formatSize(result.bytes);
-    target.title = result.error || '';
+    if (!target.matches('.tauri-entry')) {
+        target.textContent = result.error ? (inProperties ? result.error : '—') : formatSize(result.bytes);
+        target.title = result.error || '';
+    }
     if (!inProperties) {
         folderSizeObserver.unobserve(target);
         folderSizeTargets.delete(target);
@@ -675,6 +679,20 @@ async function scanFolderSizes() {
                 }
                 if (request.cancelled) continue;
                 folderSizeResults.set(entry, result);
+                if (Number.isFinite(result.bytes) && sortBy === 'size' && main.contains(target)
+                    && !target.closest('.tauri-properties-view') && folderSizeSortFrame === null) {
+                    const tab = activeTab();
+                    const entries = tab.entries;
+                    folderSizeSortFrame = requestAnimationFrame(() => {
+                        folderSizeSortFrame = null;
+                        if (tab !== activeTab() || entries !== tab.entries || sortBy !== 'size') return;
+                        tab.renderedView = null;
+                        renderActiveTab({
+                            reuseEntries: new Set(entries.map(entry => entry.path)),
+                            preserveStatus: true
+                        });
+                    });
+                }
             }
             showFolderSize(target, result);
         }
@@ -690,7 +708,7 @@ function disconnectFolderSizeCards() {
 }
 
 function unobserveFolderSizeCard(card) {
-    const size = card.querySelector('[data-column="size"]');
+    const size = folderSizeTargets.has(card) ? card : card.querySelector('[data-column="size"]');
     if (!size) return;
     folderSizeObserver.unobserve(size);
     cancelFolderSize(size);
@@ -1118,6 +1136,7 @@ function showCopyConflicts(session, conflicts, warning) {
         for (const label of ['Keep', 'Overwrite']) {
             const button = document.createElement('button');
             button.type = 'button';
+            button.className = 'col_context_menu_item';
             button.textContent = label;
             button.addEventListener('click', () => {
                 if (!conflictSession) return;
@@ -1564,9 +1583,11 @@ function renderDeviceSpace({ place, path, detail, bar, summary, usedPercent }) {
 
 function renderDevices() {
     const section = sidebar.querySelector('.tauri-device-list');
-    if (!section) return;
-    if (fileMenuContext && section.contains(fileMenuContext.card)) closeFileMenu(false);
+    const remote = sidebar.querySelector('.tauri-remote-list');
+    if (!section || !remote) return;
+    if (fileMenuContext && [section, remote].some(list => list.contains(fileMenuContext.card))) closeFileMenu(false);
     section.replaceChildren();
+    remote.replaceChildren();
     attachDeviceSpace(sidebar.querySelector('.tauri-filesystem-place'), filesystemPath, 'tauri-filesystem-space');
     const seen = new Set([filesystemPath]);
     const icons = { phone: 'bi-phone', network: 'bi-hdd-network', disk: 'bi-hdd' };
@@ -1590,7 +1611,7 @@ function renderDevices() {
             mount: !device.mounted && device.mountId && !deviceMount && !deviceUnmount
                 ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null
         });
-        attachDeviceSpace(place, path, `tauri-device-space-${section.children.length}`);
+        attachDeviceSpace(place, path, `tauri-device-space-${seen.size}`);
         if (canUnmount) {
             const unmount = document.createElement('button');
             unmount.className = 'tauri-device-unmount';
@@ -1602,7 +1623,7 @@ function renderDevices() {
             unmount.addEventListener('click', () => void unmountSidebarDevice(device));
             row.append(unmount);
         }
-        section.append(row);
+        (device.kind === 'network' ? remote : section).append(row);
     }
     if (!section.children.length) {
         const status = document.createElement('p');
@@ -1884,7 +1905,6 @@ function scheduleDeviceRefresh() {
 
 const workspaceKey = 'sfm.workspace.v1';
 let workspaceItems = readWorkspace();
-let workspaceExpanded = true;
 let draggedShortcut = null;
 
 function readWorkspace() {
@@ -1987,25 +2007,9 @@ function appendWorkspaceShortcut(container, item) {
 }
 
 function renderWorkspace() {
-    const section = sidebar.querySelector('.tauri-workspace-shortcuts');
+    const section = sidebar.querySelector('#tauri-sidebar-workspace');
     if (!section) return;
     section.replaceChildren();
-    const heading = document.createElement('button');
-    heading.type = 'button';
-    heading.className = 'tauri-workspace-heading';
-    heading.setAttribute('aria-expanded', String(workspaceExpanded));
-    const chevron = document.createElement('i');
-    chevron.className = `bi bi-chevron-${workspaceExpanded ? 'down' : 'right'}`;
-    chevron.setAttribute('aria-hidden', 'true');
-    heading.append(chevron, 'Workspace');
-    heading.addEventListener('click', () => {
-        workspaceExpanded = !workspaceExpanded;
-        renderWorkspace();
-        section.firstElementChild.focus();
-    });
-    section.append(heading);
-    if (!workspaceExpanded) return;
-
     if (!workspaceItems.length) {
         const empty = document.createElement('div');
         empty.className = 'tauri-workspace-empty';
@@ -2063,24 +2067,47 @@ function renderSidebar() {
     for (const place of places) appendSidebarPlace(sidebar, place);
     appendSidebarPlace(sidebar, { label: 'File System', path: filesystemPath, icon: 'bi-hdd' })
         .classList.add('tauri-filesystem-place');
+    const appendSection = (label, id, container = sidebar) => {
+        const key = `sfm.view.${id}Expanded`;
+        const heading = document.createElement('button');
+        heading.type = 'button';
+        heading.className = 'tauri-sidebar-section';
+        const chevron = document.createElement('i');
+        chevron.setAttribute('aria-hidden', 'true');
+        heading.append(chevron, label);
+
+        const group = document.createElement('div');
+        group.id = `tauri-sidebar-${id}`;
+        group.setAttribute('role', 'group');
+        group.setAttribute('aria-label', label);
+        heading.setAttribute('aria-controls', group.id);
+        const setExpanded = expanded => {
+            group.hidden = !expanded;
+            heading.setAttribute('aria-expanded', String(expanded));
+            chevron.className = `bi bi-chevron-${expanded ? 'down' : 'right'}`;
+        };
+        setExpanded(readPreference(key, ['true', 'false'], 'true') === 'true');
+        heading.addEventListener('click', () => {
+            const expanded = group.hidden;
+            setExpanded(expanded);
+            savePreference(key, String(expanded));
+        });
+        container.append(heading, group);
+        return group;
+    };
     const workspace = document.createElement('div');
     workspace.className = 'tauri-workspace-shortcuts';
     sidebar.append(workspace);
+    appendSection('Workspace', 'workspace', workspace);
     renderWorkspace();
-    const appendSection = label => {
-        const heading = document.createElement('div');
-        heading.className = 'tauri-sidebar-section';
-        heading.textContent = label;
-        const group = document.createElement('div');
-        group.setAttribute('role', 'group');
-        group.setAttribute('aria-label', label);
-        sidebar.append(heading, group);
-        return group;
-    };
-    appendSidebarPlace(appendSection('Remote'), {
+    const remote = appendSection('Remote', 'remote');
+    appendSidebarPlace(remote, {
         label: NETWORK_LOCATION, icon: 'bi-hdd-network', path: NETWORK_LOCATION, activate: openNetwork
     });
-    appendSection('Devices').className = 'tauri-device-list';
+    const remoteList = document.createElement('div');
+    remoteList.className = 'tauri-remote-list';
+    remote.append(remoteList);
+    appendSection('Devices', 'devices').className = 'tauri-device-list';
     renderDevices();
 }
 
@@ -2789,6 +2816,11 @@ function makeEntryCard(entry, className, displayName = entry.name) {
     const content = viewMode === 'list' ? card : document.createElement('span');
     if (viewMode !== 'list') { content.className = 'tauri-entry-content'; card.append(content); }
     const visible = viewMode === 'list' ? listColumns : gridColumns;
+    if (sortBy === 'size' && !visible.includes('size') && entry.isDirectory
+        && !folderSizeUnavailable(entry) && !folderSizeResults.has(entry)) {
+        folderSizeTargets.set(card, entry);
+        folderSizeObserver.observe(card);
+    }
     for (const key of visible) {
         if (key === 'name') { content.append(name); continue; }
         const folderSize = key === 'size' && entry.isDirectory;
@@ -3072,6 +3104,13 @@ function setShowHidden(visible, persist = true) {
     if (persist) savePreference(preferenceKeys.hidden, String(visible));
 }
 
+function sortValue(entry) {
+    if (sortBy === 'size' && (entry.isDirectory || entry.isDir)) {
+        return folderSizeResults.get(entry)?.bytes;
+    }
+    return entry[sortBy];
+}
+
 function sortFiles(files) {
     return [...files].sort((left, right) => {
         const leftDirectory = !!(left.isDirectory || left.isDir);
@@ -3085,8 +3124,8 @@ function sortFiles(files) {
             const key = sortBy === 'type' ? 'contentType' : sortBy;
             result = (left[key] || '').localeCompare(right[key] || '');
         } else {
-            const leftValue = left[sortBy];
-            const rightValue = right[sortBy];
+            const leftValue = sortValue(left);
+            const rightValue = sortValue(right);
             const leftKnown = Number.isFinite(leftValue);
             const rightKnown = Number.isFinite(rightValue);
             if (leftKnown !== rightKnown) return leftKnown ? -1 : 1;
@@ -3100,12 +3139,34 @@ let dismissColumnMenu;
 
 function setVisibleColumns(mode, controls) {
     const selected = [...controls.querySelectorAll('input:checked')].map(input => input.value);
-    if (mode === 'grid') gridColumns = selected;
-    else listColumns = selected;
+    if (mode === 'list') {
+        const ordered = listColumns.filter(key => selected.includes(key));
+        ordered.push(...selected.filter(key => !ordered.includes(key)));
+        applyListColumns(ordered, controls.id === 'col_context_menu');
+        return;
+    }
+    gridColumns = selected;
     rememberView();
     applyViewPreferences();
-    renderActiveTab({ keepColumnMenu: controls.id === 'col_context_menu' });
-    savePreference(preferenceKeys[`${mode}Columns`], JSON.stringify(selected));
+    renderActiveTab();
+    savePreference(preferenceKeys.gridColumns, JSON.stringify(selected));
+}
+
+function applyListColumns(keys, keepColumnMenu = false) {
+    listColumns = keys;
+    rememberView();
+    applyViewPreferences();
+    renderActiveTab({ keepColumnMenu });
+    savePreference(preferenceKeys.listColumns, JSON.stringify(keys));
+}
+
+function moveListColumn(field, target) {
+    const index = listColumns.indexOf(field);
+    if (index < 1 || target < 1 || target >= listColumns.length || index === target) return;
+    const reordered = [...listColumns];
+    reordered.splice(index, 1);
+    reordered.splice(target, 0, field);
+    applyListColumns(reordered);
 }
 
 function openColumnMenu(event, header) {
@@ -3142,6 +3203,22 @@ function openColumnMenu(event, header) {
         text.textContent = label;
         row.append(input, text);
         menu.append(row);
+    }
+    const field = opener.closest('[data-column]')?.dataset.column;
+    const index = listColumns.indexOf(field);
+    if (index > 0) {
+        for (const [label, offset] of [['Move column left', -1], ['Move column right', 1]]) {
+            const target = index + offset;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.textContent = label;
+            button.disabled = target < 1 || target >= listColumns.length;
+            button.addEventListener('click', () => {
+                moveListColumn(field, target);
+                listing.querySelector(`.tauri-list-header [data-column="${field}"]`)?.focus();
+            });
+            menu.append(button);
+        }
     }
     menu.addEventListener('change', () => setVisibleColumns('list', menu));
     document.body.append(menu);
@@ -3180,22 +3257,56 @@ function openColumnMenu(event, header) {
 function makeListHeader() {
     const header = document.createElement('div');
     header.className = 'tauri-list-header';
+    let draggedColumn;
+    header.addEventListener('dragstart', event => {
+        const heading = event.target.closest('[draggable="true"][data-column]');
+        if (!heading) return;
+        draggedColumn = heading;
+        event.dataTransfer.effectAllowed = 'move';
+        event.dataTransfer.setData('application/x-sfm-list-column', heading.dataset.column);
+    });
+    header.addEventListener('dragend', () => {
+        header.querySelector('.tauri-column-drop-target')?.classList.remove('tauri-column-drop-target');
+        draggedColumn = null;
+    });
+    header.addEventListener('dragover', event => {
+        const target = event.target.closest('[draggable="true"][data-column]');
+        if (!draggedColumn || !target || target === draggedColumn) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = 'move';
+        target.classList.add('tauri-column-drop-target');
+    });
+    header.addEventListener('dragleave', event => {
+        const target = event.target.closest('.tauri-column-drop-target');
+        if (target && !target.contains(event.relatedTarget)) target.classList.remove('tauri-column-drop-target');
+    });
+    header.addEventListener('drop', event => {
+        const target = event.target.closest('.tauri-column-drop-target');
+        if (!draggedColumn || !target) return;
+        event.preventDefault();
+        target.classList.remove('tauri-column-drop-target');
+        moveListColumn(draggedColumn.dataset.column, listColumns.indexOf(target.dataset.column));
+    });
     header.addEventListener('contextmenu', event => openColumnMenu(event, header));
     header.addEventListener('keydown', event => {
         if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
             openColumnMenu(event, header);
         }
     });
-    header.append(document.createElement('span'));
-    for (const { label, key: field } of columns.filter(column => listColumns.includes(column.key))) {
+    for (const { label, key: field } of listColumns.map(key => columns.find(column => column.key === key))) {
         if (!sortOptions.includes(`${field}:asc`)) {
             const heading = document.createElement('span');
             heading.textContent = label;
+            heading.dataset.column = field;
+            heading.tabIndex = 0;
+            heading.draggable = true;
             header.append(heading);
             continue;
         }
         const column = document.createElement('button');
         column.className = 'tauri-sort-heading';
+        column.dataset.column = field;
+        column.draggable = field !== 'name';
         column.type = 'button';
         column.textContent = label;
         column.setAttribute('aria-label', `Sort by ${label}${sortBy === field ? `, ${sortDirection === 'asc' ? 'ascending' : 'descending'}` : ''}`);
@@ -3309,7 +3420,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
                 if (previewTargets.has(wrap) && !wrap.querySelector('.tauri-image-preview')) previewObserver?.observe(wrap);
                 if (nativeIconTargets.has(wrap)) nativeIconObserver?.observe(wrap);
             }
-            for (const size of main.querySelectorAll('[data-column="size"]')) {
+            for (const size of main.querySelectorAll('.tauri-entry, [data-column="size"]')) {
                 if (folderSizeTargets.has(size)) folderSizeObserver.observe(size);
             }
         }

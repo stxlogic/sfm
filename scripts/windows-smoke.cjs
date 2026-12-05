@@ -7,6 +7,7 @@ const os = require('node:os');
 const path = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('playwright');
+const { expect } = require('@playwright/test');
 
 async function availablePort() {
     const server = net.createServer().listen(0, '127.0.0.1');
@@ -173,6 +174,23 @@ async function smoke() {
             await assert.rejects(invoke('open_entry', { path: renamed.path }), /Only regular files/);
             await navigate(page, fixture);
             const sampleCard = page.getByRole('button', { name: 'Hello Windows.txt', exact: true });
+            await expect(sampleCard).toBeVisible();
+            const listView = page.getByRole('button', { name: 'List View', exact: true });
+            if (await listView.isVisible()) await listView.click();
+            const header = page.locator('.tauri-list-header').first();
+            const sizeHeading = header.locator('[data-column="size"]');
+            const modifiedHeading = header.locator('[data-column="mtime"]');
+            await expect(sizeHeading).toBeVisible();
+            await expect(modifiedHeading).toBeVisible();
+            const headers = header.locator('[data-column]');
+            const order = await headers.evaluateAll(cells => cells.map(cell => cell.dataset.column));
+            const target = order.indexOf('mtime');
+            const [size] = order.splice(order.indexOf('size'), 1);
+            order.splice(target, 0, size);
+            await sizeHeading.dragTo(modifiedHeading);
+            await expect.poll(() => headers.evaluateAll(cells => cells.map(cell => cell.dataset.column))).toEqual(order);
+            await expect.poll(() => sampleCard.locator('[data-column]').evaluateAll(cells =>
+                cells.map(cell => cell.dataset.column))).toEqual(order.slice(1));
             await sampleCard.click({ modifiers: ['Control'], timeout: 5000 });
             await page.locator('.tauri-properties').click();
             const props = page.getByRole('region', { name: 'Properties', exact: true });
@@ -208,6 +226,12 @@ async function smoke() {
             await restored.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor({ timeout: 5000 });
 
             await restored.getByRole('tab', { name: fixture, exact: true }).click();
+            const restoredHeaders = restored.locator('.tauri-list-header').first().locator('[data-column]');
+            await expect.poll(() => restoredHeaders.evaluateAll(cells =>
+                cells.map(cell => cell.dataset.column))).toEqual(order);
+            const restoredCells = restored.getByRole('button', { name: 'Hello Windows.txt', exact: true }).locator('[data-column]');
+            await expect.poll(() => restoredCells.evaluateAll(cells =>
+                cells.map(cell => cell.dataset.column))).toEqual(order.slice(1));
             const nextWindow = restored.context().waitForEvent('page', { timeout: 10000 });
             await restored.getByRole('button', { name: 'Renamed folder', exact: true }).click({ button: 'right' });
             await restored.getByRole('menuitem', { name: 'Open in New Window', exact: true }).click();

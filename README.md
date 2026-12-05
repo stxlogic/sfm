@@ -103,7 +103,7 @@ the real app with a temporary Home and WebView2 profile. It checks directory
 listing and external rename tracking, folder creation and rename, template
 collisions, folder copy, overwrite backup retention, recursive Delete and junction
 protection, ZIP and TAR.XZ round-trips, file access in Properties, and tab and
-Back history restore after a native restart. It also checks that a second window
+Back history restore and list column order after a native restart. It also checks that a second window
 restores its own tabs on reload and keeps watching its folder after the first
 window closes.
 
@@ -117,6 +117,15 @@ try {
     Remove-Item Env:TAURI_CONFIG
 }
 npm.cmd run test:windows:smoke -- .\src-tauri\target\debug\electron-file-manager-tauri.exe
+```
+
+To test cross-volume moves, set `SFM_TEST_SECOND_VOLUME` to a writable directory
+on a separate local Windows volume from `TEMP`. The test creates and removes its
+own temporary directories on both volumes.
+
+```powershell
+$env:SFM_TEST_SECOND_VOLUME = 'D:\'
+cargo test --manifest-path src-tauri/Cargo.toml cross_volume_move_preserves_sources -- --ignored
 ```
 
 Append `--open-file` to have Windows open the fixture text file in its associated app.

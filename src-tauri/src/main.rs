@@ -1419,17 +1419,13 @@ async fn device_disk_space(
         });
 
         tauri::async_runtime::spawn_blocking(move || {
-            match receiver.recv_timeout(std::time::Duration::from_secs(3)) {
-                Ok(result) => result,
-                Err(_) => {
-                    #[cfg(target_os = "linux")]
-                    {
-                        use gio::prelude::CancellableExt;
-                        cancellable.cancel();
-                    }
-                    Err("Disk space probe did not finish.".to_owned())
+            devices::wait_for_disk_space(receiver, std::time::Duration::from_secs(3), || {
+                #[cfg(target_os = "linux")]
+                {
+                    use gio::prelude::CancellableExt;
+                    cancellable.cancel();
                 }
-            }
+            })
         })
         .await
         .map_err(|error| error.to_string())?

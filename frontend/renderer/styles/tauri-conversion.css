@@ -300,11 +300,18 @@ html.window-maximized {
 }
 
 .tauri-sidebar-section {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    width: 100%;
     margin: 6px 0 0;
     padding: 6px 10px;
+    border: 0;
     border-top: 1px solid var(--border);
     color: var(--text);
     opacity: 0.55;
+    background: transparent;
+    cursor: pointer;
 }
 
 .tauri-device-row {
@@ -684,6 +691,19 @@ html.window-maximized {
     outline: 2px solid var(--blue);
 }
 
+.tauri-list-header [data-column="name"] {
+    grid-column: span 2;
+}
+
+.tauri-list-header [draggable="true"] {
+    cursor: grab;
+}
+
+.tauri-column-drop-target {
+    outline: 2px solid var(--blue);
+    outline-offset: -2px;
+}
+
 .list_view :is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) {
     min-height: 34px;
 }
@@ -818,33 +838,44 @@ html.window-maximized {
     background: rgba(0, 0, 0, 0.45);
 }
 
-.tauri-properties-view {
-    padding: 16px;
+.tauri-properties-view h2 {
+    margin: 0 0 16px;
+    font-size: 1.25rem;
 }
-.tauri-properties-view h2 { margin: 0 0 12px; }
 .tauri-properties-body {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
-    align-items: start;
-    gap: 16px;
-    padding: 16px;
-    margin-bottom: 12px;
-    border: 1px solid var(--border);
-    border-radius: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    gap: 20px;
+    margin-bottom: 16px;
+}
+.tauri-properties-body > section {
+    flex: 1 1 220px;
+    min-width: 0;
+}
+.tauri-properties-body > .tauri-properties-basic {
+    flex: 2 1 340px;
 }
 .tauri-properties-basic > .tauri-icon-wrap {
-    width: 48px;
-    height: 48px;
+    width: 56px;
+    height: 56px;
+    padding: 4px;
+    border-radius: 10px;
+    background: var(--main);
 }
 .tauri-properties-basic .tauri-entry-icon {
     width: 48px;
     height: 48px;
 }
-.tauri-properties-body h3 { margin: 0; }
+.tauri-properties-body h3 {
+    margin: 0;
+    font-size: 1rem;
+}
 .tauri-properties-body label {
     display: flex;
     align-items: center;
     gap: 8px;
+    margin-top: 8px;
 }
 .tauri-properties-body input[type="checkbox"] {
     width: 16px;
@@ -853,11 +884,30 @@ html.window-maximized {
 }
 .tauri-properties-body dl {
     display: grid;
-    grid-template-columns: max-content minmax(0, 1fr);
-    gap: 8px 16px;
+    grid-template-columns: fit-content(48%) minmax(0, 1fr);
+    column-gap: 16px;
+    margin: 10px 0 12px;
 }
-.tauri-properties-body dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
-.tauri-properties-body dd [role="status"] { display: block; }
+.tauri-properties-body :is(dt, dd) {
+    padding-block: 6px;
+    border-bottom: 1px solid var(--border);
+    overflow-wrap: anywhere;
+}
+.tauri-properties-body dt {
+    color: var(--text-secondary, var(--text));
+}
+.tauri-properties-body dd {
+    margin: 0;
+    user-select: text;
+}
+.tauri-properties-basic dd:first-of-type { font-weight: 600; }
+.tauri-properties-basic dd > span,
+.tauri-properties-basic dd > span > [role="status"] {
+    display: block;
+    padding: 0;
+}
+.tauri-properties-basic dd button { margin-top: 6px; }
+.tauri-properties-body button:enabled:hover { background: var(--highlight-select); }
 
 .tauri-conflict-list {
     display: grid;
@@ -1193,24 +1243,6 @@ html.window-maximized {
     outline-offset: -2px;
 }
 
-.tauri-workspace-shortcuts {
-    border-top: 1px solid var(--border);
-    margin-top: 8px;
-    min-height: 48px;
-}
-
-.tauri-workspace-heading {
-    display: flex;
-    align-items: center;
-    gap: 6px;
-    width: 100%;
-    padding: 6px 8px;
-    border: 0;
-    background: transparent;
-    color: var(--text);
-    cursor: pointer;
-}
-
 .tauri-workspace-empty { padding: 12px 8px; }
 .sidebar .tauri-workspace-place[hidden] { display: none; }
 .tauri-workspace-name { flex: 1; min-width: 0; }
@@ -1343,11 +1375,15 @@ html.window-maximized {
     margin-bottom: 12px;
 }
 
+.tauri-properties-view,
+.tauri-network {
+    padding: 12px clamp(10px, 2vw, 20px);
+    color: var(--text);
+}
+
 .tauri-network {
     display: grid;
     gap: 16px;
-    padding: 12px clamp(10px, 2vw, 20px);
-    color: var(--text);
 }
 
 .tauri-network-connect {
@@ -1389,6 +1425,7 @@ html.window-maximized {
     font-weight: normal;
 }
 
+.tauri-properties-body,
 .tauri-network-form,
 .tauri-network-connections {
     min-width: 0;

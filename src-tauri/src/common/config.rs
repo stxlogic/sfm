@@ -32,6 +32,9 @@ const KEYS: &[&str] = &[
     "sfm.view.gridColumns",
     "sfm.view.listColumns",
     "sfm.view.sidebarWidth",
+    "sfm.view.workspaceExpanded",
+    "sfm.view.remoteExpanded",
+    "sfm.view.devicesExpanded",
     "sfm.view.showTabToolbar",
     "sfm.view.showRemoteFolderSizes",
     "sfm.view.ctrlWheelResizeIcons",
@@ -59,9 +62,10 @@ fn valid(key: &str, value: &str) -> bool {
         "sfm.network.profiles" => network_profiles(value).is_ok(),
         "sfm.view.showTabToolbar"
         | "sfm.view.showRemoteFolderSizes"
-        | "sfm.view.ctrlWheelResizeIcons" => {
-            matches!(value, "true" | "false")
-        }
+        | "sfm.view.ctrlWheelResizeIcons"
+        | "sfm.view.workspaceExpanded"
+        | "sfm.view.remoteExpanded"
+        | "sfm.view.devicesExpanded" => matches!(value, "true" | "false"),
         _ => value.len() <= 128,
     }
 }
