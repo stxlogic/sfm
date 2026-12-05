@@ -42,6 +42,7 @@ fn main() {
         "toggle_maximize",
         "toggle_fullscreen",
         "close_window",
+        "open_new_window",
         "create_folder",
         "list_document_templates",
         "create_document",

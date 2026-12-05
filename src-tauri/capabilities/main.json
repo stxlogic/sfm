@@ -1,7 +1,7 @@
 {
   "identifier": "main-window",
-  "description": "Commands used by the main file manager window.",
-  "windows": ["main"],
+  "description": "Commands used by file manager windows.",
+  "windows": ["main", "file-window-*"],
   "permissions": [
     "core:event:allow-listen",
     "core:event:allow-unlisten",
@@ -49,6 +49,7 @@
     "allow-toggle-maximize",
     "allow-toggle-fullscreen",
     "allow-close-window",
+    "allow-open-new-window",
     "allow-create-folder",
     "allow-list-document-templates",
     "allow-create-document",

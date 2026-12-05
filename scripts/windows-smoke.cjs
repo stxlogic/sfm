@@ -206,6 +206,33 @@ async function smoke() {
             await restored.getByRole('tab', { name: fixture, exact: true }).waitFor({ timeout: 5000 });
             await restored.getByRole('button', { name: 'Back', exact: true }).click();
             await restored.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor({ timeout: 5000 });
+
+            await restored.getByRole('tab', { name: fixture, exact: true }).click();
+            const nextWindow = restored.context().waitForEvent('page', { timeout: 10000 });
+            await restored.getByRole('button', { name: 'Renamed folder', exact: true }).click({ button: 'right' });
+            await restored.getByRole('menuitem', { name: 'Open in New Window', exact: true }).click();
+            const secondary = await nextWindow;
+            await secondary.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor({ timeout: 10000 });
+            assert.equal(await secondary.getByRole('tab').count(), 1);
+            await secondary.locator('.tauri-new-tab').click();
+            await navigate(secondary, templatesPath);
+            await secondary.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor();
+            await secondary.reload();
+            await secondary.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor();
+            assert.equal(await secondary.getByRole('tab').count(), 2);
+            await secondary.getByRole('button', { name: 'Back', exact: true }).click();
+            await secondary.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor();
+            assert.equal(await restored.getByRole('tab', { selected: true }).getAttribute('aria-label'), fixture);
+
+            const mainClosed = restored.waitForEvent('close', { timeout: 10000 });
+            await restored.locator('.titlebar-close').click();
+            await mainClosed;
+            const watched = path.join(renamed.path, 'Secondary watch.txt');
+            await fs.writeFile(watched, 'Secondary window still watches its own folder');
+            await secondary.getByRole('button', { name: 'Secondary watch.txt', exact: true }).waitFor({ timeout: 5000 });
+            const lastClosed = once(app, 'exit');
+            await secondary.locator('.titlebar-close').click();
+            assert.equal((await lastClosed)[0], 0);
         })()]);
         console.log('Windows WebView2 smoke passed');
     } finally {

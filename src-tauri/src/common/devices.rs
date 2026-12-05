@@ -40,7 +40,7 @@ pub fn watch_windows_devices(window: &tauri::WebviewWindow) -> Result<(), String
             )
         {
             let target = unsafe { (*window).clone() };
-            let _ = target.emit("devices-changed", ());
+            let _ = target.emit_to(target.label(), "devices-changed", ());
         }
         if message == WM_NCDESTROY {
             unsafe {
@@ -199,7 +199,7 @@ pub fn watch_changes(app: &tauri::AppHandle) {
         ] {
             let app = app.clone();
             monitor.connect_local(signal, false, move |_| {
-                let _ = app.emit_to("main", "devices-changed", ());
+                let _ = app.emit("devices-changed", ());
                 None
             });
         }

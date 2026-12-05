@@ -1602,3 +1602,20 @@ html.window-maximized {
     overflow-wrap: anywhere;
     font-size: 0.85rem;
 }
+
+#col_context_menu {
+    z-index: 20;
+    max-height: calc(100vh - 16px);
+    overflow: auto;
+}
+
+#col_context_menu input[type="checkbox"] {
+    box-sizing: border-box;
+    width: 14px;
+    height: 14px;
+    padding: 0;
+}
+
+#col_context_menu .col_context_menu_item span {
+    padding: 0;
+}

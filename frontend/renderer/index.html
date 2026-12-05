@@ -18,7 +18,7 @@
             <div class="titlebar-menu">
                 <div class="menu-item" tabindex="0">File
                     <div class="menu-dropdown">
-                        <div class="menu-dropdown-item" data-action="new-window">New Window</div>
+                        <div class="menu-dropdown-item" role="button" tabindex="0" data-action="new-window">New Window</div>
                         <div class="menu-dropdown-item" data-action="new-tab">New Tab<span class="menu-shortcut">Ctrl+T</span></div>
                         <div class="menu-dropdown-item" data-action="close-tab" tabindex="0" role="button">Close Tab<span class="menu-shortcut">Ctrl+W</span></div>
                         <div class="menu-dropdown-item disabled" data-action="open-folder-in-tab" tabindex="0" role="button" aria-disabled="true">Open in New Tab</div>
@@ -319,13 +319,16 @@
                         <div class="tauri-network-options">
                             <label class="tauri-network-option" id="tauri-network-ssh-key" hidden><input type="checkbox" checked disabled> Use SSH key authentication</label>
                             <label class="tauri-network-option"><input type="checkbox" name="saveConnection" checked> Save connection</label>
-                            <label class="tauri-network-option"><input type="checkbox" name="autoReconnect"> Reconnect automatically after startup</label>
                         </div>
                         <div class="tauri-network-actions">
                             <button type="submit"><i class="bi bi-plug" aria-hidden="true"></i> Connect</button>
                         </div>
                         <p class="tauri-network-status" role="status" aria-label="Connection status"></p>
                     </form>
+                    <section class="tauri-network-connections" aria-labelledby="tauri-saved-shares" hidden>
+                        <h2 id="tauri-saved-shares">Saved Connections</h2>
+                        <ul class="tauri-network-shares tauri-saved-shares"></ul>
+                    </section>
                     <section class="tauri-network-connections" aria-labelledby="tauri-connected-shares">
                         <h2 id="tauri-connected-shares">Connected Shares</h2>
                         <p class="tauri-network-empty">No connected shares</p>

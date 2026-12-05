@@ -31,11 +31,12 @@ mod windows_transfer;
 mod windows_replace;
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
-use tauri::{Manager, State, Url, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, State, Url, WebviewWindow, WebviewWindowBuilder};
 
 /**
  * Checks if the given URL is considered trusted for navigation.
@@ -100,7 +101,9 @@ fn is_trusted_navigation_for_mode(url: &Url, dev_url: Option<&Url>, development:
  */
 fn validate_caller(window: &WebviewWindow) -> Result<(), String> {
     let url = window.url().map_err(|error| error.to_string())?;
-    if window.label() == "main"
+    if window
+        .try_state::<FileWindows>()
+        .is_some_and(|windows| windows.get(window.label()).is_some())
         && is_trusted_navigation(&url, window.app_handle().config().build.dev_url.as_ref())
     {
         Ok(())
@@ -181,6 +184,36 @@ struct CopyJobs {
     next_id: AtomicU64,
     active: Mutex<std::collections::HashMap<u64, Arc<AtomicBool>>>,
     close_requested: AtomicBool,
+}
+
+#[derive(Default)]
+struct FileWindow {
+    copies: Arc<CopyJobs>,
+    deletes: Arc<DeleteJobs>,
+    searches: Arc<common::search::Searches>,
+    folder_size: Mutex<FolderSizeScan>,
+    normal_size: Mutex<Option<WindowSize>>,
+    #[cfg(target_os = "linux")]
+    watch_request: Arc<AtomicU64>,
+}
+
+#[derive(Default)]
+struct FileWindows {
+    next_id: AtomicU64,
+    windows: Mutex<HashMap<String, Arc<FileWindow>>>,
+}
+
+impl FileWindows {
+    fn get(&self, label: &str) -> Option<Arc<FileWindow>> {
+        self.windows.lock().unwrap().get(label).cloned()
+    }
+}
+
+fn file_window(window: &WebviewWindow) -> Result<Arc<FileWindow>, String> {
+    window
+        .state::<FileWindows>()
+        .get(window.label())
+        .ok_or_else(|| "File manager window unavailable".to_owned())
 }
 
 /**
@@ -316,7 +349,6 @@ fn zip_compression_supported(window: WebviewWindow) -> Result<bool, String> {
 async fn start_copy(
     window: WebviewWindow,
     queue: State<'_, common::operation_queue::OperationQueue>,
-    jobs: State<'_, Arc<CopyJobs>>,
     sources: Vec<String>,
     destination: String,
     overwrites: Option<Vec<workers::copy_worker::CopyConflict>>,
@@ -325,6 +357,7 @@ async fn start_copy(
     progress: Channel<CopyEvent>,
 ) -> Result<String, String> {
     validate_caller(&window)?;
+    let jobs = &file_window(&window)?.copies;
     validate_local_path(&destination)?;
     if sources.is_empty() || sources.len() > 100_000 {
         return Err("Invalid copy selection".to_owned());
@@ -399,7 +432,7 @@ async fn start_copy(
     };
     launch_copy_job(
         window,
-        jobs.inner(),
+        jobs,
         permit,
         destination.clone(),
         progress,
@@ -565,7 +598,6 @@ fn launch_copy_job(
 fn start_copy(
     window: WebviewWindow,
     queue: State<'_, common::operation_queue::OperationQueue>,
-    jobs: State<'_, Arc<CopyJobs>>,
     sources: Vec<String>,
     destination: String,
     overwrites: Option<Vec<copy_result::CopyConflict>>,
@@ -574,6 +606,7 @@ fn start_copy(
     progress: Channel<CopyEvent>,
 ) -> Result<String, String> {
     validate_caller(&window)?;
+    let jobs = &file_window(&window)?.copies;
     let moving = move_sources.unwrap_or(false);
     if !matches!(archive.as_deref(), None | Some("compress" | "compress-tar-gz" | "compress-tar-xz" | "extract"))
         || (archive.is_some() && moving)
@@ -594,7 +627,7 @@ fn start_copy(
     let permit = queue.try_start()?;
     launch_copy_job(
         window,
-        jobs.inner(),
+        jobs,
         permit,
         destination.clone(),
         progress,
@@ -667,10 +700,10 @@ fn start_copy(window: WebviewWindow) -> Result<String, String> {
 #[tauri::command]
 fn cancel_copy(
     window: WebviewWindow,
-    jobs: State<'_, Arc<CopyJobs>>,
     id: String,
 ) -> Result<(), String> {
     validate_caller(&window)?;
+    let jobs = &file_window(&window)?.copies;
     let id = id
         .parse::<u64>()
         .map_err(|_| "Invalid copy operation".to_owned())?;
@@ -729,12 +762,12 @@ async fn delete_supported(window: WebviewWindow) -> Result<bool, String> {
 async fn start_delete(
     window: WebviewWindow,
     queue: State<'_, common::operation_queue::OperationQueue>,
-    jobs: State<'_, Arc<DeleteJobs>>,
     parent: String,
     names: Vec<String>,
     progress: Channel<DeleteEvent>,
 ) -> Result<String, String> {
     validate_caller(&window)?;
+    let jobs = &file_window(&window)?.deletes;
     validate_local_path(&parent)?;
     if names.is_empty() || names.len() > 100_000 {
         return Err("Invalid delete selection".to_owned());
@@ -779,7 +812,7 @@ async fn start_delete(
         }
         active.insert(id, Arc::clone(&flag));
     }
-    let jobs = Arc::clone(&jobs);
+    let jobs = Arc::clone(jobs);
     tauri::async_runtime::spawn_blocking(move || {
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if progress.send(DeleteEvent::Scanning { count: 0 }).is_err() {
@@ -862,10 +895,10 @@ fn start_delete(window: WebviewWindow) -> Result<String, String> {
 #[tauri::command]
 fn cancel_delete(
     window: WebviewWindow,
-    jobs: State<'_, Arc<DeleteJobs>>,
     id: String,
 ) -> Result<(), String> {
     validate_caller(&window)?;
+    let jobs = &file_window(&window)?.deletes;
     let id = id
         .parse::<u64>()
         .map_err(|_| "Invalid delete operation".to_owned())?;
@@ -1179,20 +1212,17 @@ async fn set_entry_executable(
     }
 }
 
+#[derive(Default)]
 struct FolderSizeScan {
     active: Option<(u64, Arc<AtomicBool>)>,
     last_cancelled: Option<u64>,
 }
 
-static FOLDER_SIZE_SCAN: Mutex<FolderSizeScan> = Mutex::new(FolderSizeScan {
-    active: None,
-    last_cancelled: None,
-});
-
 #[tauri::command]
 fn cancel_folder_size(window: WebviewWindow, id: u64) -> Result<(), String> {
     validate_caller(&window)?;
-    let mut scan = FOLDER_SIZE_SCAN.lock().unwrap();
+    let state = file_window(&window)?;
+    let mut scan = state.folder_size.lock().unwrap();
     scan.last_cancelled = Some(id);
     if let Some((active, flag)) = &scan.active {
         if *active == id {
@@ -1206,8 +1236,9 @@ fn cancel_folder_size(window: WebviewWindow, id: u64) -> Result<(), String> {
 async fn folder_size(window: WebviewWindow, path: String, id: u64) -> Result<u64, String> {
     validate_caller(&window)?;
     validate_local_path(&path)?;
+    let state = file_window(&window)?;
     let cancelled = {
-        let mut scan = FOLDER_SIZE_SCAN.lock().unwrap();
+        let mut scan = state.folder_size.lock().unwrap();
         if scan.active.is_some() {
             return Err("Another folder size calculation is in progress".into());
         }
@@ -1220,7 +1251,7 @@ async fn folder_size(window: WebviewWindow, path: String, id: u64) -> Result<u64
             .map_err(|error| format!("Could not calculate folder size: {error}"))
     })
     .await;
-    FOLDER_SIZE_SCAN.lock().unwrap().active = None;
+    state.folder_size.lock().unwrap().active = None;
     result.map_err(|error| format!("Folder size task failed: {error}"))?
 }
 
@@ -1567,9 +1598,12 @@ fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), St
         validate_local_path(path)?;
     }
     #[cfg(target_os = "linux")]
-    common::directory_watch::sync(window, paths);
+    {
+        let request = file_window(&window)?.watch_request.clone();
+        common::directory_watch::sync(&window, paths, request);
+    }
     #[cfg(windows)]
-    common::directory_watch::sync(window, paths)?;
+    common::directory_watch::sync(&window, paths)?;
     Ok(())
 }
 
@@ -2342,20 +2376,20 @@ async fn launch_folder_tool(
 #[tauri::command]
 async fn start_search(
     window: WebviewWindow,
-    searches: State<'_, Arc<common::search::Searches>>,
     path: String,
     query: String,
     show_hidden: bool,
     options: common::search::SearchOptions,
 ) -> Result<String, String> {
     validate_caller(&window)?;
+    let searches = &file_window(&window)?.searches;
     #[cfg(target_os = "linux")]
     if !Path::new(&path).is_absolute() {
         let uri = parse_network_location(&path)?;
         return searches.start_provider(uri.into(), &query, show_hidden, options);
     }
     validate_local_path(&path)?;
-    let searches = Arc::clone(searches.inner());
+    let searches = Arc::clone(searches);
     tauri::async_runtime::spawn_blocking(move || {
         searches.start(Path::new(&path), &query, show_hidden, options)
     })
@@ -2366,12 +2400,12 @@ async fn start_search(
 #[tauri::command]
 async fn next_search(
     window: WebviewWindow,
-    searches: State<'_, Arc<common::search::Searches>>,
     id: String,
 ) -> Result<common::search::SearchPage, String> {
     validate_caller(&window)?;
+    let searches = &file_window(&window)?.searches;
     let id = id.parse().map_err(|_| "Invalid search identifier")?;
-    let searches = Arc::clone(searches.inner());
+    let searches = Arc::clone(searches);
     tauri::async_runtime::spawn_blocking(move || searches.next(id))
         .await
         .map_err(|error| error.to_string())?
@@ -2380,10 +2414,10 @@ async fn next_search(
 #[tauri::command]
 fn cancel_search(
     window: WebviewWindow,
-    searches: State<'_, Arc<common::search::Searches>>,
     id: String,
 ) -> Result<(), String> {
     validate_caller(&window)?;
+    let searches = &file_window(&window)?.searches;
     searches.cancel(id.parse().map_err(|_| "Invalid search identifier")?);
     Ok(())
 }
@@ -2973,6 +3007,295 @@ impl WindowSize {
     }
 }
 
+fn build_file_window(
+    app: &AppHandle,
+    label: &str,
+    source: Option<(&WebviewWindow, &str)>,
+    state: &Arc<FileWindow>,
+) -> Result<WebviewWindow, Box<dyn std::error::Error>> {
+    #[cfg(not(target_os = "linux"))]
+    let _ = state;
+    let dev_url = app.config().build.dev_url.clone();
+    let mut config = app
+        .config()
+        .app
+        .windows
+        .iter()
+        .find(|window| window.label == "main")
+        .cloned()
+        .ok_or_else(|| std::io::Error::other("Missing main window configuration"))?;
+    config.label = label.to_owned();
+    let monitor = source
+        .and_then(|(window, _)| window.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten());
+    if let Some(saved) = app
+        .path()
+        .app_config_dir()
+        .ok()
+        .and_then(|dir| WindowSize::read(&dir.join("window-size.json")))
+    {
+        config.width = f64::from(saved.width);
+        config.height = f64::from(saved.height);
+    }
+    if let Some(monitor) = monitor {
+        let work_area = monitor.work_area();
+        let scale = monitor.scale_factor();
+        let available = work_area.size.to_logical::<f64>(scale);
+        config.width = config.width.min(available.width);
+        config.height = config.height.min(available.height);
+        if let Some(position) = source.and_then(|(window, _)| window.outer_position().ok()) {
+            let position = position.to_logical::<f64>(scale);
+            let start = work_area.position.to_logical::<f64>(scale);
+            config.x = Some(
+                (position.x + 30.0)
+                    .clamp(start.x, start.x + (available.width - config.width).max(0.0)),
+            );
+            config.y = Some((position.y + 30.0).clamp(
+                start.y,
+                start.y + (available.height - config.height).max(0.0),
+            ));
+        }
+    }
+    config.width = config.width.max(config.min_width.unwrap_or(1.0));
+    config.height = config.height.max(config.min_height.unwrap_or(1.0));
+    let mut builder = WebviewWindowBuilder::from_config(app, &config)?;
+    #[cfg(target_os = "linux")]
+    {
+        builder = builder.visible(false);
+    }
+    if let Some((_, path)) = source {
+        let startup = serde_json::to_string(&serde_json::json!({ "label": label, "path": path }))?;
+        builder = builder.initialization_script(format!("window.sfmWindowStartup = {startup};"));
+    }
+    let window = builder
+        .on_navigation(move |url| is_trusted_navigation(url, dev_url.as_ref()))
+        .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
+        .build()?;
+    #[cfg(windows)]
+    {
+        let target = window.clone();
+        window.run_on_main_thread(move || {
+            if let Err(error) = common::devices::watch_windows_devices(&target) {
+                eprintln!("{error}");
+            }
+        })?;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use gtk::prelude::*;
+
+        // GTK theme decorations sit outside the webview's rounded clip.
+        let native_window = window.gtk_window()?;
+        native_window.connect_drag_data_get(|_, _, data, _, _| {
+            EXTERNAL_DRAG.with(|drag| {
+                if let Some(drag) = drag.borrow().as_ref() {
+                    let uris: Vec<_> = drag.uris.iter().map(String::as_str).collect();
+                    data.set_uris(&uris);
+                }
+            });
+        });
+        native_window.connect_drag_end(|_, _| {
+            EXTERNAL_DRAG.with(|drag| {
+                if let Some(drag) = drag.borrow_mut().take() {
+                    let _ = drag.finish.try_send(Ok(()));
+                }
+            });
+        });
+        let state = Arc::downgrade(state);
+        // Tauri can report the previous GTK allocation. Wait for the
+        // native window state to settle before saving a normal size.
+        let resize_pending = std::rc::Rc::new(std::cell::Cell::new(false));
+        native_window.connect_configure_event(move |window, _| {
+            if !resize_pending.replace(true) {
+                let window = window.downgrade();
+                let pending = resize_pending.clone();
+                let state = state.clone();
+                gtk::glib::timeout_add_local_once(
+                    std::time::Duration::from_millis(100),
+                    move || {
+                        pending.set(false);
+                        if let (Some(state), Some(size)) = (
+                            state.upgrade(),
+                            window.upgrade().as_ref().and_then(WindowSize::current_gtk),
+                        ) {
+                            *state.normal_size.lock().unwrap() = Some(size);
+                        }
+                    },
+                );
+            }
+            false
+        });
+        let app_handle = app.clone();
+        let label = label.to_owned();
+        native_window.connect_window_state_event(move |_, event| {
+            use gtk::gdk::WindowState;
+            let square_states =
+                WindowState::MAXIMIZED | WindowState::FULLSCREEN | WindowState::TILED;
+            if event.changed_mask().intersects(square_states) {
+                if let Some(webview) = app_handle.get_webview_window(&label) {
+                    let square = event.new_window_state().intersects(square_states);
+                    let _ = webview.eval(&format!(
+                        "document.documentElement.classList.toggle('window-maximized', {square})"
+                    ));
+                }
+            }
+            gtk::glib::Propagation::Proceed
+        });
+        native_window.style_context().add_class("sfm-window");
+        // On Wayland, retain GTK's client-side resize handles and
+        // let the webview paint the only visible titlebar.
+        if let Some(titlebar) = native_window.titlebar() {
+            titlebar.set_no_show_all(true);
+            titlebar.hide();
+            native_window.style_context().add_class("sfm-wayland");
+            native_window.set_decorated(true);
+        }
+        if config.label == "main" {
+            let css = gtk::CssProvider::new();
+            css.load_from_data(
+                b"window.sfm-window, window.sfm-window decoration { border: none; box-shadow: none; background: transparent; }
+                window.sfm-wayland decoration { margin: 8px; }
+                window.sfm-wayland.maximized decoration, window.sfm-wayland.fullscreen decoration,
+                window.sfm-wayland.tiled decoration { margin: 0; }",
+            )?;
+            if let Some(screen) = gtk::prelude::WidgetExt::screen(&native_window) {
+                gtk::StyleContext::add_provider_for_screen(
+                    &screen,
+                    &css,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
+        }
+        window.show()?;
+    }
+    Ok(window)
+}
+
+fn create_file_window(
+    app: &AppHandle,
+    label: &str,
+    source: Option<(&WebviewWindow, &str)>,
+) -> Result<(), String> {
+    let state = Arc::new(FileWindow::default());
+    let registry = app.state::<FileWindows>();
+    registry
+        .windows
+        .lock()
+        .unwrap()
+        .insert(label.to_owned(), state.clone());
+    if let Err(error) = build_file_window(app, label, source, &state) {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.destroy();
+        }
+        registry.windows.lock().unwrap().remove(label);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn validate_window_location(path: &str) -> Result<(), String> {
+    if matches!(path, "Recent" | "Dashboard" | "Network" | "Settings") {
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if !Path::new(path).is_absolute() {
+        return parse_network_location(path).map(|_| ());
+    }
+    validate_local_path(path)
+}
+
+#[tauri::command]
+async fn open_new_window(window: WebviewWindow, path: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_window_location(&path)?;
+    let app = window.app_handle().clone();
+    let id = app
+        .state::<FileWindows>()
+        .next_id
+        .fetch_add(1, Ordering::Relaxed);
+    let label = format!("file-window-{id}");
+
+    #[cfg(not(target_os = "linux"))]
+    return create_file_window(&app, &label, Some((&window, &path)));
+
+    #[cfg(target_os = "linux")]
+    {
+        let (sender, mut result) = tauri::async_runtime::channel(1);
+        let source = window.clone();
+        window
+            .run_on_main_thread(move || {
+                let _ = sender.try_send(create_file_window(&app, &label, Some((&source, &path))));
+            })
+            .map_err(|error| error.to_string())?;
+        result
+            .recv()
+            .await
+            .ok_or_else(|| "Window creation was interrupted".to_owned())?
+    }
+}
+
+fn file_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
+    let registry = window.state::<FileWindows>();
+    let Some(state) = registry.get(window.label()) else {
+        return;
+    };
+    match event {
+        #[cfg(not(target_os = "linux"))]
+        tauri::WindowEvent::Resized(physical) => {
+            if let Some(size) = WindowSize::from_resize(window, *physical) {
+                *state.normal_size.lock().unwrap() = Some(size);
+            }
+            if let Some(webview) = window.get_webview_window(window.label()) {
+                let square = window.is_maximized().unwrap_or(false)
+                    || window.is_fullscreen().unwrap_or(false);
+                let _ = webview.eval(format!(
+                    "document.documentElement.classList.toggle('window-maximized', {square})"
+                ));
+            }
+        }
+        tauri::WindowEvent::CloseRequested { api, .. } => {
+            state.deletes.close_requested.store(true, Ordering::Release);
+            state.copies.close_requested.store(true, Ordering::Release);
+            let deleting = state.deletes.cancel_before_close();
+            let copying = state.copies.cancel_before_close();
+            if deleting || copying {
+                api.prevent_close();
+                return;
+            }
+            if window.label() == "main" {
+                #[cfg(target_os = "linux")]
+                let size = window
+                    .gtk_window()
+                    .ok()
+                    .as_ref()
+                    .and_then(WindowSize::current_gtk);
+                #[cfg(not(target_os = "linux"))]
+                let size = window
+                    .inner_size()
+                    .ok()
+                    .and_then(|physical| WindowSize::from_resize(window, physical));
+                let size = size.or(*state.normal_size.lock().unwrap());
+                if let (Some(size), Ok(config_dir)) = (size, window.path().app_config_dir()) {
+                    if let Err(error) = size.save(&config_dir.join("window-size.json")) {
+                        eprintln!("Could not save window size: {error}");
+                    }
+                }
+            }
+        }
+        tauri::WindowEvent::Destroyed => {
+            registry.windows.lock().unwrap().remove(window.label());
+            if let Some((_, flag)) = &state.folder_size.lock().unwrap().active {
+                flag.store(true, Ordering::Release);
+            }
+            #[cfg(target_os = "linux")]
+            common::directory_watch::clear(window.label(), state.watch_request.clone());
+            #[cfg(windows)]
+            let _ = common::directory_watch::clear(window.label());
+        }
+        _ => {}
+    }
+}
+
 /**
  * The main entry point for the Tauri application.
  */
@@ -3002,167 +3325,12 @@ fn main() {
     tauri::Builder::default()
         .manage(common::config::Config::default())
         .manage(common::operation_queue::OperationQueue::default())
-        .manage(Arc::new(common::search::Searches::default()))
-        .manage(Arc::new(DeleteJobs::default()))
-        .manage(Arc::new(CopyJobs::default()))
-        .manage(Arc::new(Mutex::new(None::<WindowSize>)))
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::Resized(_physical) = event {
-                    #[cfg(not(target_os = "linux"))]
-                    if let Some(size) = WindowSize::from_resize(window, *_physical) {
-                        *window.state::<Arc<Mutex<Option<WindowSize>>>>().lock().unwrap() = Some(size);
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    if let Some(webview) = window.get_webview_window("main") {
-                        let square = window.is_maximized().unwrap_or(false)
-                            || window.is_fullscreen().unwrap_or(false);
-                        let _ = webview.eval(&format!(
-                            "document.documentElement.classList.toggle('window-maximized', {square})"
-                        ));
-                    }
-                }
-                if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                    let deletes = window.state::<Arc<DeleteJobs>>();
-                    let copies = window.state::<Arc<CopyJobs>>();
-                    deletes.close_requested.store(true, Ordering::Release);
-                    copies.close_requested.store(true, Ordering::Release);
-                    let deleting = deletes.cancel_before_close();
-                    let copying = copies.cancel_before_close();
-                    if deleting || copying {
-                        api.prevent_close();
-                    } else {
-                        let state = window.state::<Arc<Mutex<Option<WindowSize>>>>();
-                        #[cfg(target_os = "linux")]
-                        let size = window.gtk_window().ok().as_ref().and_then(WindowSize::current_gtk)
-                            .or(*state.lock().unwrap());
-                        #[cfg(not(target_os = "linux"))]
-                        let size = window.inner_size().ok()
-                            .and_then(|physical| WindowSize::from_resize(window, physical))
-                            .or(*state.lock().unwrap());
-                        if let (Some(size), Ok(config_dir)) = (size, window.path().app_config_dir()) {
-                            if let Err(error) = size.save(&config_dir.join("window-size.json")) {
-                                eprintln!("Could not save window size: {error}");
-                            }
-                        }
-                    }
-                }
-            }
-        })
+        .manage(FileWindows::default())
+        .on_window_event(file_window_event)
         .setup(|app| {
-            let dev_url = app.config().build.dev_url.clone();
-            let config = app
-                .config()
-                .app
-                .windows
-                .iter()
-                .find(|window| window.label == "main")
-                .ok_or_else(|| std::io::Error::other("Missing main window configuration"))?;
-            let mut builder = WebviewWindowBuilder::from_config(app, config)?;
+            create_file_window(app.handle(), "main", None).map_err(std::io::Error::other)?;
             #[cfg(target_os = "linux")]
-            { builder = builder.visible(false); }
-            if let Some(saved) = app.path().app_config_dir().ok()
-                .and_then(|dir| WindowSize::read(&dir.join("window-size.json")))
-            {
-                let min_width = config.min_width.unwrap_or(1.0);
-                let min_height = config.min_height.unwrap_or(1.0);
-                let (width, height) = if let Ok(Some(monitor)) = app.primary_monitor() {
-                    let available = monitor.work_area().size.to_logical::<f64>(monitor.scale_factor());
-                    (f64::from(saved.width).min(available.width), f64::from(saved.height).min(available.height))
-                } else {
-                    (f64::from(saved.width), f64::from(saved.height))
-                };
-                builder = builder.inner_size(width.max(min_width), height.max(min_height));
-            }
-            let main_window = builder
-                .on_navigation(move |url| is_trusted_navigation(url, dev_url.as_ref()))
-                .on_new_window(|_, _| tauri::webview::NewWindowResponse::Deny)
-                .build()?;
-            #[cfg(windows)]
-            if let Err(error) = common::devices::watch_windows_devices(&main_window) {
-                eprintln!("{error}");
-            }
-            #[cfg(target_os = "linux")]
-            {
-                use gtk::prelude::*;
-
-                // GTK theme decorations sit outside the webview's rounded clip.
-                let native_window = main_window.gtk_window()?;
-                native_window.connect_drag_data_get(|_, _, data, _, _| {
-                    EXTERNAL_DRAG.with(|drag| {
-                        if let Some(drag) = drag.borrow().as_ref() {
-                            let uris: Vec<_> = drag.uris.iter().map(String::as_str).collect();
-                            data.set_uris(&uris);
-                        }
-                    });
-                });
-                native_window.connect_drag_end(|_, _| {
-                    EXTERNAL_DRAG.with(|drag| {
-                        if let Some(drag) = drag.borrow_mut().take() {
-                            let _ = drag.finish.try_send(Ok(()));
-                        }
-                    });
-                });
-                let state = Arc::clone(app.state::<Arc<Mutex<Option<WindowSize>>>>().inner());
-                // Tauri can report the previous GTK allocation. Wait for the
-                // native window state to settle before saving a normal size.
-                let resize_pending = std::rc::Rc::new(std::cell::Cell::new(false));
-                native_window.connect_configure_event(move |window, _| {
-                    if !resize_pending.replace(true) {
-                        let window = window.downgrade();
-                        let pending = resize_pending.clone();
-                        let state = Arc::clone(&state);
-                        gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(100), move || {
-                            pending.set(false);
-                            if let Some(size) = window.upgrade().as_ref().and_then(WindowSize::current_gtk) {
-                                *state.lock().unwrap() = Some(size);
-                            }
-                        });
-                    }
-                    false
-                });
-                let app_handle = app.handle().clone();
-                native_window.connect_window_state_event(move |_, event| {
-                    use gtk::gdk::WindowState;
-                    let square_states = WindowState::MAXIMIZED | WindowState::FULLSCREEN | WindowState::TILED;
-                    if event.changed_mask().intersects(square_states) {
-                        if let Some(webview) = app_handle.get_webview_window("main") {
-                            let square = event.new_window_state().intersects(square_states);
-                            let _ = webview.eval(&format!(
-                                "document.documentElement.classList.toggle('window-maximized', {square})"
-                            ));
-                        }
-                    }
-                    gtk::glib::Propagation::Proceed
-                });
-                native_window.style_context().add_class("sfm-window");
-                // On Wayland, retain GTK's client-side resize handles and
-                // let the webview paint the only visible titlebar.
-                if let Some(titlebar) = native_window.titlebar() {
-                    titlebar.set_no_show_all(true);
-                    titlebar.hide();
-                    native_window.style_context().add_class("sfm-wayland");
-                    native_window.set_decorated(true);
-                }
-                let css = gtk::CssProvider::new();
-                css.load_from_data(
-                    b"window.sfm-window, window.sfm-window decoration { border: none; box-shadow: none; background: transparent; }
-                    window.sfm-wayland decoration { margin: 8px; }
-                    window.sfm-wayland.maximized decoration, window.sfm-wayland.fullscreen decoration,
-                    window.sfm-wayland.tiled decoration { margin: 0; }",
-                )?;
-                if let Some(screen) = gtk::prelude::WidgetExt::screen(&native_window) {
-                    gtk::StyleContext::add_provider_for_screen(
-                        &screen,
-                        &css,
-                        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
-                    );
-                }
-                common::devices::watch_changes(app.handle());
-                main_window.show()?;
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = main_window;
+            common::devices::watch_changes(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -3218,7 +3386,8 @@ fn main() {
             minimize_window,
             toggle_maximize,
             toggle_fullscreen,
-            close_window
+            close_window,
+            open_new_window
         ])
         .run(tauri::generate_context!())
         .expect("error while running Tauri application");
@@ -3226,6 +3395,54 @@ fn main() {
 
 #[cfg(test)]
 mod security_tests {
+    #[test]
+    fn closing_one_window_cancels_only_its_own_jobs() {
+        use super::*;
+        let closing = FileWindow::default();
+        let remaining = FileWindow::default();
+        for window in [&closing, &remaining] {
+            window
+                .copies
+                .active
+                .lock()
+                .unwrap()
+                .insert(1, Arc::new(AtomicBool::new(false)));
+            window
+                .deletes
+                .active
+                .lock()
+                .unwrap()
+                .insert(1, Arc::new(AtomicBool::new(false)));
+        }
+        assert!(closing.copies.cancel_before_close());
+        assert!(closing.deletes.cancel_before_close());
+        assert!(closing.copies.active.lock().unwrap()[&1].load(Ordering::Acquire));
+        assert!(closing.deletes.active.lock().unwrap()[&1].load(Ordering::Acquire));
+        assert!(!remaining.copies.active.lock().unwrap()[&1].load(Ordering::Acquire));
+        assert!(!remaining.deletes.active.lock().unwrap()[&1].load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn new_windows_only_accept_file_manager_locations() {
+        use super::validate_window_location;
+        #[cfg(windows)]
+        let local = r"C:\Documents\A # folder";
+        #[cfg(not(windows))]
+        let local = "/home/test/A # folder";
+        assert!(validate_window_location(local).is_ok());
+        assert!(validate_window_location("Dashboard").is_ok());
+        #[cfg(target_os = "linux")]
+        assert!(validate_window_location("smb://server/share").is_ok());
+        for location in [
+            "relative/path",
+            "https://example.com/",
+            "smb://user:password@server/share",
+            "a\0b",
+        ] {
+            assert!(validate_window_location(location).is_err(), "{location:?}");
+        }
+    }
+
     #[test]
     fn electron_network_import_converts_legacy_ssh_without_credentials() {
         let profile = serde_json::from_value::<super::ElectronNetworkProfile>(serde_json::json!({

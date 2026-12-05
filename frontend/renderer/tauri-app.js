@@ -175,6 +175,7 @@ function savePreference(key, value) {
 }
 
 const sessionKey = 'sfm.session.v1';
+const secondaryWindow = window.sfmWindowStartup;
 const RECENT_LOCATION = 'Recent';
 const DASHBOARD_LOCATION = 'Dashboard';
 const SETTINGS_LOCATION = 'Settings';
@@ -229,7 +230,7 @@ function validTabLocation(value) {
 
 function readSession() {
     try {
-        const raw = configValue(sessionKey);
+        const raw = secondaryWindow ? sessionStorage.getItem(sessionKey) : configValue(sessionKey);
         if (!raw || raw.length > MAX_SESSION_BYTES || new TextEncoder().encode(raw).length > MAX_SESSION_BYTES) return null;
         const saved = JSON.parse(raw);
         if (saved?.version !== 1 || !Array.isArray(saved.tabs) || !saved.tabs.length
@@ -269,7 +270,12 @@ function saveSession() {
                 filter: tab.path === tab.saved.path ? (tab.search?.base.filter ?? tab.filter) : '',
                 scrollTop: tab.path === tab.saved.path ? (tab.search?.base.scrollTop ?? tab.scrollTop) : 0 })) });
         if (new TextEncoder().encode(value).length > MAX_SESSION_BYTES) throw new Error('Session exceeds the 1 MiB storage limit');
-        setConfigValue(sessionKey, value, reportSessionSaveError, () => { sessionPersistenceFailed = false; });
+        if (secondaryWindow) {
+            sessionStorage.setItem(sessionKey, value);
+            sessionPersistenceFailed = false;
+        } else {
+            setConfigValue(sessionKey, value, reportSessionSaveError, () => { sessionPersistenceFailed = false; });
+        }
     } catch (error) {
         reportSessionSaveError(error);
     }
@@ -282,8 +288,13 @@ function reportSessionSaveError(error) {
 
 function restoreSession() {
     const saved = readSession();
-    if (!saved) { createTab(homePath); return; }
-    saved.tabs.forEach(snapshot => tabs.push(newTab(snapshot.path, snapshot)));
+    if (!saved) { createTab(secondaryWindow?.path ?? homePath); return; }
+    saved.tabs.forEach(snapshot => {
+        const tab = newTab(snapshot.path, snapshot);
+        tab.savedNetworkAddress = savedNetworkAddress(snapshot.path);
+        if (tab.savedNetworkAddress) tab.status = 'network-disconnected';
+        tabs.push(tab);
+    });
     activeTabId = tabs[saved.activeIndex].id;
     renderActiveTab();
     // Load the active folder first; each reply still belongs to its own tab/request.
@@ -292,7 +303,7 @@ function restoreSession() {
     void Promise.all(Array.from({ length: Math.min(4, pending.length) }, async () => {
         while (pending.length) {
             const tab = pending.shift();
-            if (!tabs.includes(tab) || tab.requestId !== 0) continue;
+            if (!tabs.includes(tab) || tab.requestId !== 0 || tab.savedNetworkAddress) continue;
             await loadDirectory(tab, tab.path, { addHistory: false, historyIndex: tab.historyIndex, restore: true });
         }
     }));
@@ -2274,7 +2285,7 @@ function renderFileMenu() {
         ] : placePath ? [
             ['Open', () => navigate(placePath)],
             ['Open in New Tab', () => createTab(placePath)],
-            ['Open in New Window'],
+            ['Open in New Window', () => void openNewWindow(placePath)],
             ...diskUsageItems(placePath, validSessionPath(placePath) && canActivateEntry(tab))
         ] : !entry ? [
             ['New Folder', !newFolderButton.disabled && createFolder],
@@ -2295,7 +2306,7 @@ function renderFileMenu() {
             ['Open', canOpen && (() => void activateEntry(tab, entry))],
             ...(entry.isDirectory ? [
                 ['Open in New Tab', canOpen && (() => createTab(entry.path))],
-                ['Open in New Window']
+                ['Open in New Window', canOpen && (() => void openNewWindow(entry.path))]
             ] : []),
             canOpen && localEntry ? flyoutLink('Open With') : ['Open With'],
             null,
@@ -3085,9 +3096,96 @@ function sortFiles(files) {
     });
 }
 
+let dismissColumnMenu;
+
+function setVisibleColumns(mode, controls) {
+    const selected = [...controls.querySelectorAll('input:checked')].map(input => input.value);
+    if (mode === 'grid') gridColumns = selected;
+    else listColumns = selected;
+    rememberView();
+    applyViewPreferences();
+    renderActiveTab({ keepColumnMenu: controls.id === 'col_context_menu' });
+    savePreference(preferenceKeys[`${mode}Columns`], JSON.stringify(selected));
+}
+
+function openColumnMenu(event, header) {
+    const keyboard = event.type === 'keydown';
+    event.preventDefault();
+    event.stopPropagation();
+    closeFileMenu(false);
+    dismissColumnMenu?.();
+
+    const opener = event.target;
+    const listing = header.closest('.tauri-network-discovered') || main;
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    const menu = document.createElement('div');
+    menu.id = 'col_context_menu';
+    menu.className = 'col_context_menu';
+    menu.setAttribute('role', 'group');
+    menu.setAttribute('aria-labelledby', 'column-menu-title');
+    const title = document.createElement('div');
+    title.id = 'column-menu-title';
+    title.className = 'col_context_menu_title';
+    title.textContent = 'Show columns';
+    menu.append(title);
+
+    for (const { key, label } of columns) {
+        const row = document.createElement('label');
+        row.className = 'col_context_menu_item';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.value = key;
+        input.checked = listColumns.includes(key);
+        input.disabled = key === 'name';
+        const text = document.createElement('span');
+        text.textContent = label;
+        row.append(input, text);
+        menu.append(row);
+    }
+    menu.addEventListener('change', () => setVisibleColumns('list', menu));
+    document.body.append(menu);
+    const bounds = opener.getBoundingClientRect();
+    const x = keyboard ? bounds.left : event.clientX;
+    const y = keyboard ? bounds.bottom : event.clientY;
+    menu.style.left = `${Math.max(8, Math.min(x, innerWidth - menu.offsetWidth - 8))}px`;
+    menu.style.top = `${Math.max(8, Math.min(y, innerHeight - menu.offsetHeight - 8))}px`;
+
+    dismissColumnMenu = (restoreFocus = false) => {
+        listeners.abort();
+        menu.remove();
+        dismissColumnMenu = undefined;
+        if (restoreFocus) {
+            const target = header.isConnected && opener.matches('button')
+                ? opener : listing.querySelector('.tauri-sort-heading');
+            target?.focus({ preventScroll: true });
+        }
+    };
+    document.addEventListener('pointerdown', event => {
+        if (!menu.contains(event.target)) dismissColumnMenu();
+    }, options);
+    document.addEventListener('focusin', event => {
+        if (!menu.contains(event.target)) dismissColumnMenu();
+    }, options);
+    menu.addEventListener('keydown', event => {
+        if (event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        dismissColumnMenu(true);
+    });
+    if (!keyboard) menu.addEventListener('mouseleave', () => dismissColumnMenu(true));
+    menu.querySelector('input:enabled').focus({ preventScroll: true });
+}
+
 function makeListHeader() {
     const header = document.createElement('div');
     header.className = 'tauri-list-header';
+    header.addEventListener('contextmenu', event => openColumnMenu(event, header));
+    header.addEventListener('keydown', event => {
+        if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+            openColumnMenu(event, header);
+        }
+    });
     header.append(document.createElement('span'));
     for (const { label, key: field } of columns.filter(column => listColumns.includes(column.key))) {
         if (!sortOptions.includes(`${field}:asc`)) {
@@ -3113,7 +3211,8 @@ function makeListHeader() {
     return header;
 }
 
-function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = false } = {}) {
+function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = false, keepColumnMenu = false } = {}) {
+    if (!keepColumnMenu) dismissColumnMenu?.();
     if (!keepFileMenu) closeFileMenu();
     directoryWatch?.sync();
     if (renameSession) queueMicrotask(positionRenameEditor);
@@ -3241,6 +3340,34 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     if (tab.status === 'error') {
         renderState('Could not open this folder', tab.error, tab.path);
         showMessage(`Could not open ${tab.path}: ${tab.error}`, 'error');
+        return;
+    }
+    if (tab.status === 'network-disconnected') {
+        const path = tab.path;
+        const requestId = tab.requestId;
+        renderState('Saved network connection', tab.error || path);
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.className = 'tauri-state-retry';
+        open.textContent = 'Connect';
+        open.addEventListener('click', async () => {
+            open.disabled = true;
+            try {
+                const endpoint = providerURL(windowsSmbInput(path));
+                if (!mountedNetworkLocation(endpoint)) await connectSavedProfile(tab.savedNetworkAddress);
+                if (ownsRequest(tab, path, requestId)) {
+                    await loadDirectory(tab, path, { addHistory: false, historyIndex: tab.historyIndex });
+                }
+            } catch (error) {
+                if (!ownsRequest(tab, path, requestId)) return;
+                tab.error = `Could not connect: ${error?.message || String(error)}`;
+                if (activeTab() === tab) renderActiveTab();
+            } finally {
+                open.disabled = false;
+            }
+        });
+        main.firstElementChild.append(open);
+        if (!preserveStatus) showMessage('');
         return;
     }
     if (tab.status === 'device-unavailable') {
@@ -3387,6 +3514,7 @@ function isMtpRoot(path) {
 
 async function loadDirectory(tab, path, options = {}) {
     closeSearch(tab);
+    tab.savedNetworkAddress = null;
     const { addHistory = true, historyIndex = null, restore = false, fallbackNotice = '',
         preserveOnError = false, resetFilter = false } = options;
     if (isOnUnavailableDevice(path)) {
@@ -3866,6 +3994,14 @@ function newTab(path, saved = null) {
         filter: saved?.filter || '', selected: new Set(), selectionAnchor: null, focusedPath: null,
         entries: [], visiblePaths: [], failures: []
     };
+}
+
+async function openNewWindow(path) {
+    try {
+        await invoke('open_new_window', { path });
+    } catch (error) {
+        showMessage(`Could not open a new window: ${error?.message || String(error)}`, 'error');
+    }
 }
 
 function createTab(path) {
@@ -4389,7 +4525,7 @@ async function start() {
                 }
             }
         });
-        void refreshDevices().then(() => reconnectNetworkProfiles(readNetworkProfiles()));
+        void refreshDevices();
         if (pollWindows) devicePollTimer = setInterval(scheduleDeviceRefresh, 10000);
         renderSidebar();
         restoreSession();
@@ -4666,6 +4802,17 @@ document.addEventListener('keydown', async event => {
     } else if (event.key === 'F5' || ((event.ctrlKey || event.metaKey) && !event.shiftKey && event.key.toLowerCase() === 'r')) {
         event.preventDefault();
         void refreshDirectory();
+    } else if (!editable && !event.defaultPrevented && !event.isComposing
+        && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey
+        && /^[a-z0-9_.-]$/i.test(event.key)
+        && !event.target.closest('select, [role="menu"]') && !toolbarMenuTrigger) {
+        const tab = activeTab();
+        if (tab?.status !== 'ready' || [SETTINGS_LOCATION, PROPERTIES_LOCATION, NETWORK_LOCATION].includes(tab.path)) return;
+        event.preventDefault();
+        filterInput.textContent = tab.filter + event.key;
+        filterInput.focus();
+        window.getSelection()?.collapse(filterInput, filterInput.childNodes.length);
+        updateFilter();
     }
 });
 
@@ -4821,14 +4968,15 @@ locationInput.addEventListener('keydown', event => {
     }
 });
 
-filterInput.addEventListener('input', () => {
+function updateFilter() {
     const tab = activeTab();
     if (!tab) return;
     tab.filter = filterInput.textContent.replace(/\n/g, '');
     tab.scrollTop = 0;
     renderActiveTab();
     saveSession();
-});
+}
+filterInput.addEventListener('input', updateFilter);
 filterInput.addEventListener('focus', () => filterInput.classList.add('active'));
 filterInput.addEventListener('blur', () => {
     if (!filterInput.textContent) filterInput.classList.remove('active');
@@ -4996,12 +5144,7 @@ for (const preferences of [viewDialog, settingsView]) {
             const input = document.createElement('input');
             input.type = 'checkbox'; input.value = column.key;
             input.disabled = column.key === 'name';
-            input.addEventListener('change', () => {
-                const selected = columns.filter(c => c.key === 'name' || [...fieldset.querySelectorAll('input:checked')].some(i => i.value === c.key)).map(c => c.key);
-                if (mode === 'grid') gridColumns = selected; else listColumns = selected;
-                rememberView(); applyViewPreferences(); renderActiveTab();
-                savePreference(preferenceKeys[`${mode}Columns`], JSON.stringify(selected));
-            });
+            input.addEventListener('change', () => setVisibleColumns(mode, fieldset));
             const text = document.createTextNode(column.label + (preferences === settingsView && input.disabled ? ' (always visible)' : ''));
             if (preferences === settingsView) label.append(text, input);
             else label.append(input, text);
@@ -5066,6 +5209,7 @@ function renderNetworkShares() {
             'Enter server/share, a UNC path, or an SMB URL. Windows can prompt for credentials.';
         browseServerForm.hidden = false;
     }
+    renderSavedNetworkShares();
     const list = networkView.querySelector('.tauri-mounted-shares');
     const shares = devices.filter(device => device.kind === 'network' && device.mounted);
     networkView.querySelector('.tauri-network-empty').hidden = shares.length > 0;
@@ -5130,7 +5274,6 @@ const networkUsername = networkForm.elements.username;
 const networkPassword = networkForm.elements.password;
 const networkSshKey = networkView.querySelector('#tauri-network-ssh-key');
 const saveNetworkConnection = networkForm.elements.saveConnection;
-const autoReconnect = networkForm.elements.autoReconnect;
 const networkProfilesKey = 'sfm.network.profiles';
 function readNetworkProfiles() {
     try {
@@ -5160,24 +5303,113 @@ function windowsSmbInput(value) {
     return `smb://${host}${segments.length ? '/' + path : ''}`;
 }
 
-let networkReconnectQueue = Promise.resolve();
-function reconnectNetworkProfiles(profiles) {
-    networkReconnectQueue = networkReconnectQueue.then(async () => {
-        let failures = 0;
-        for (const [address, reconnect] of profiles) {
-            if (reconnect !== true || !validBrowsePath(address)
-                || (windowsNetwork() && providerURL(address)?.protocol !== 'smb:')) continue;
-            try {
-                await invoke('connect_network', { address, reconnect: true });
-                scheduleDeviceRefresh();
-            } catch {
-                failures++;
-            }
-        }
+// Preserve legacy profile values on disk. Every saved profile now connects on access.
+function networkEndpointMatches(root, endpoint, allowDescendant = false) {
+    if (root.protocol !== endpoint.protocol || root.hostname.toLowerCase() !== endpoint.hostname.toLowerCase()) return false;
+    const defaultPort = root.protocol === 'smb:' ? '445' : '';
+    if ((root.port || defaultPort) !== (endpoint.port || defaultPort)) return false;
+    const normalize = url => {
+        const path = url.pathname.replace(/\/+$/, '');
+        return windowsNetwork() && url.protocol === 'smb:' ? path.toLowerCase() : path;
+    };
+    const from = normalize(root);
+    const to = normalize(endpoint);
+    return from === to || (allowDescendant && to.startsWith(`${from}/`));
+}
+
+function savedNetworkAddress(path) {
+    const endpoint = providerURL(windowsSmbInput(path));
+    if (!endpoint) return null;
+    let match = null;
+    for (const address of readNetworkProfiles().keys()) {
+        const root = providerURL(address);
+        if (!root || (endpoint.username && root.username !== endpoint.username)
+            || !networkEndpointMatches(root, endpoint, true)) continue;
+        if (!match || root.pathname.length > new URL(match).pathname.length) match = address;
+    }
+    return match;
+}
+
+const pendingSavedConnections = new Map();
+
+function connectSavedProfile(address) {
+    if (pendingSavedConnections.has(address)) return pendingSavedConnections.get(address);
+    const pending = invoke('connect_network', { address }).then(async path => {
+        if (!validBrowsePath(path)) throw new Error('A browseable location is unavailable.');
         await refreshDevices();
-        return failures;
+        return path;
+    }).finally(() => {
+        pendingSavedConnections.delete(address);
+        renderSavedNetworkShares();
     });
-    return networkReconnectQueue;
+    pendingSavedConnections.set(address, pending);
+    return pending;
+}
+
+function showNetworkConnectionStatus(text, state) {
+    clearTimeout(networkStatusTimer);
+    networkConnectionStatus.textContent = text;
+    networkConnectionStatus.dataset.state = state;
+}
+
+function renderSavedNetworkShares() {
+    const list = networkView.querySelector('.tauri-saved-shares');
+    const selected = list.contains(document.activeElement) ? document.activeElement.dataset.savedAddress : null;
+    list.replaceChildren();
+    for (const address of readNetworkProfiles().keys()) {
+        const endpoint = providerURL(address);
+        if (!endpoint || endpoint.protocol === 'mtp:' || (windowsNetwork() && endpoint.protocol !== 'smb:')) continue;
+        const row = document.createElement('li');
+        const details = document.createElement('div');
+        details.className = 'tauri-network-share-details';
+        const name = document.createElement('strong');
+        const label = `${endpoint.host}${endpoint.pathname}`;
+        name.textContent = label;
+        details.append(name);
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.textContent = 'Open';
+        open.setAttribute('aria-label', `Open saved connection ${label}`);
+        open.dataset.savedAddress = address;
+        open.disabled = pendingSavedConnections.has(address);
+        open.addEventListener('click', async () => {
+            const owner = activeTab();
+            open.disabled = true;
+            showNetworkConnectionStatus('Connecting…', 'pending');
+            try {
+                const path = mountedNetworkLocation(endpoint) || await connectSavedProfile(address);
+                showNetworkConnectionStatus('', '');
+                if (activeTab() === owner && owner.path === NETWORK_LOCATION) {
+                    const existing = tabs.find(tab => tab.path === path && tab.status === 'ready');
+                    if (existing) activateTab(existing.id);
+                    else createTab(path);
+                }
+            } catch (error) {
+                showNetworkConnectionStatus(`Could not connect: ${error?.message || String(error)}`, 'error');
+            } finally {
+                open.disabled = false;
+            }
+        });
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Forget';
+        remove.setAttribute('aria-label', `Forget saved connection ${label}`);
+        remove.addEventListener('click', async () => {
+            const profiles = readNetworkProfiles();
+            profiles.delete(address);
+            try {
+                await saveNetworkProfiles(profiles);
+                renderSavedNetworkShares();
+                networkAddress.focus();
+            } catch (error) {
+                showNetworkConnectionStatus(`Could not save connection settings: ${error?.message || String(error)}`, 'error');
+            }
+        });
+        row.append(details, open, remove);
+        list.append(row);
+        if (selected === address) open.focus({ preventScroll: true });
+    }
+    list.parentElement.hidden = !list.childElementCount;
 }
 
 function updateNetworkOptions(pending = false) {
@@ -5188,8 +5420,6 @@ function updateNetworkOptions(pending = false) {
     networkPassword.closest('label').hidden = ['nfs', 'sftp'].includes(networkProtocol.value);
     networkSshKey.hidden = networkProtocol.value !== 'sftp';
     saveNetworkConnection.disabled = pending;
-    autoReconnect.disabled = pending || !saveNetworkConnection.checked;
-    if (!saveNetworkConnection.checked) autoReconnect.checked = false;
 }
 
 const networkModes = networkView.querySelectorAll('[data-network-mode]');
@@ -5350,31 +5580,22 @@ async function loadNetworkBrowse() {
     }
 }
 
-function openDiscoveredLocation(address) {
-    const endpoint = new URL(address);
+function mountedNetworkLocation(endpoint) {
     const mounted = devices.filter(device => {
         if (device.kind !== 'network' || !device.mounted || !validBrowsePath(device.path)) return false;
-        const location = device.unmountId || device.rootPath;
-        if (windowsNetwork() && typeof device.rootPath === 'string' && device.rootPath.startsWith('\\\\')) {
-            const [host, share] = device.rootPath.slice(2).split(/[\\/]/);
-            const root = new URL('smb://placeholder/');
-            root.hostname = host;
-            root.pathname = '/' + encodeURIComponent(share);
-            return root.hostname.toLowerCase() === endpoint.hostname.toLowerCase()
-                && root.pathname.toLowerCase() === endpoint.pathname.replace(/\/$/, '').toLowerCase();
-        }
-        if (!URL.canParse(location)) return false;
-        const root = new URL(location);
-        const defaultPort = endpoint.protocol === 'smb:' ? '445' : '';
-        return root.protocol === endpoint.protocol
-            && root.hostname.toLowerCase() === endpoint.hostname.toLowerCase()
-            && (root.port || defaultPort) === (endpoint.port || defaultPort)
-            && root.pathname.replace(/\/$/, '') === endpoint.pathname.replace(/\/$/, '');
+        const root = providerURL(windowsSmbInput(device.rootPath || '')) || providerURL(device.unmountId);
+        return root && networkEndpointMatches(root, endpoint);
     });
-    if (mounted.length === 1 || (windowsNetwork() && mounted.length > 0)) {
-        const tab = tabs.find(tab => tab.path === mounted[0].path);
+    return mounted.length === 1 || (windowsNetwork() && mounted.length > 0) ? mounted[0].path : null;
+}
+
+function openDiscoveredLocation(address) {
+    const endpoint = new URL(address);
+    const path = mountedNetworkLocation(endpoint);
+    if (path) {
+        const tab = tabs.find(tab => tab.path === path);
         if (tab) activateTab(tab.id);
-        else createTab(mounted[0].path);
+        else createTab(path);
         return;
     }
     if (networkAddress.readOnly) {
@@ -5462,10 +5683,11 @@ networkForm.addEventListener('submit', async event => {
         scheduleDeviceRefresh();
         const profiles = readNetworkProfiles();
         if (saveNetworkConnection.checked || profiles.has(address)) {
-            if (saveNetworkConnection.checked) profiles.set(address, autoReconnect.checked);
+            if (saveNetworkConnection.checked) profiles.set(address, false);
             else profiles.delete(address);
             try {
                 await saveNetworkProfiles(profiles);
+                renderSavedNetworkShares();
             } catch {
                 status.dataset.state = 'warning';
                 status.textContent += ' Could not save the connection settings.';
@@ -5735,6 +5957,21 @@ document.querySelector('[data-action="go-root"]').addEventListener('click', () =
 document.querySelector('[data-action="up"]').addEventListener('click', navigateUp);
 document.querySelector('[data-action="back"]').addEventListener('click', () => navigateHistory(-1));
 document.querySelector('[data-action="forward"]').addEventListener('click', () => navigateHistory(1));
+const newWindowMenu = document.querySelector('[data-action="new-window"]');
+newWindowMenu.addEventListener('click', event => {
+    event.stopPropagation();
+    const menu = newWindowMenu.closest('.menu-item');
+    menu.classList.remove('open');
+    menu.focus();
+    const path = activeTab()?.path;
+    if (homePath) void openNewWindow(validTabLocation(path) ? path : homePath);
+});
+newWindowMenu.addEventListener('keydown', event => {
+    if (!['Enter', ' '].includes(event.key)) return;
+    event.preventDefault();
+    event.stopPropagation();
+    newWindowMenu.click();
+});
 document.querySelector('[data-action="new-tab"]').addEventListener('click', () => createTab(activeTab()?.path || homePath));
 document.querySelector('[data-action="new-folder"]').addEventListener('click', createFolder);
 document.querySelector('[data-action="rename"]').addEventListener('click', renameSelected);

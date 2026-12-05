@@ -241,9 +241,12 @@ struct DirectoryChange<'a> {
     renames: Renames,
 }
 
-type Request = (WebviewWindow, Vec<String>);
+enum Request {
+    Sync(WebviewWindow, Vec<String>),
+    Clear(String),
+}
 
-pub fn sync(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+fn submit(request: Request) -> Result<(), String> {
     static WORKER: OnceLock<mpsc::Sender<Request>> = OnceLock::new();
     WORKER
         .get_or_init(|| {
@@ -251,43 +254,74 @@ pub fn sync(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
             std::thread::spawn(move || run(requests));
             sender
         })
-        .send((window, paths))
+        .send(request)
         .map_err(|error| error.to_string())
 }
 
+pub fn sync(window: &WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+    submit(Request::Sync(window.clone(), paths))
+}
+
+pub fn clear(label: &str) -> Result<(), String> {
+    submit(Request::Clear(label.to_owned()))
+}
+
 fn run(requests: mpsc::Receiver<Request>) {
-    let mut watches = HashMap::new();
-    let mut window = None;
+    let mut subscriptions: HashMap<String, (WebviewWindow, HashMap<String, Watch>)> =
+        HashMap::new();
     loop {
         match requests.recv_timeout(CHECK_INTERVAL) {
             Ok(first) => {
-                let (target, paths) = requests.try_iter().last().unwrap_or(first);
-                let paths: HashSet<_> = paths.into_iter().collect();
-                watches.retain(|path, _| paths.contains(path));
-                for path in paths {
-                    watches.entry(path.clone()).or_insert_with(|| {
-                        let watch = Watch::open(&path);
-                        // Close the gap between the initial listing and registration.
-                        let _ = target.emit(
-                            "directory-changed",
-                            DirectoryChange {
-                                path: &path,
-                                renames: Vec::new(),
-                            },
-                        );
-                        watch
-                    });
+                let mut latest = HashMap::new();
+                for request in std::iter::once(first).chain(requests.try_iter()) {
+                    let label = match &request {
+                        Request::Sync(window, _) => window.label(),
+                        Request::Clear(label) => label,
+                    };
+                    latest.insert(label.to_owned(), request);
                 }
-                window = Some(target);
+                for (label, request) in latest {
+                    match request {
+                        Request::Sync(window, paths) => {
+                            let (_, watches) = subscriptions
+                                .entry(label)
+                                .or_insert_with(|| (window.clone(), HashMap::new()));
+                            let paths: HashSet<_> = paths.into_iter().collect();
+                            watches.retain(|path, _| paths.contains(path));
+                            for path in paths {
+                                watches.entry(path.clone()).or_insert_with(|| {
+                                    let watch = Watch::open(&path);
+                                    // Close the gap between the initial listing and registration.
+                                    let _ = window.emit_to(
+                                        window.label(),
+                                        "directory-changed",
+                                        DirectoryChange {
+                                            path: &path,
+                                            renames: Vec::new(),
+                                        },
+                                    );
+                                    watch
+                                });
+                            }
+                        }
+                        Request::Clear(_) => {
+                            subscriptions.remove(&label);
+                        }
+                    }
+                }
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         }
-        if let Some(window) = &window {
-            let now = Instant::now();
-            for (path, watch) in &mut watches {
+        let now = Instant::now();
+        for (window, watches) in subscriptions.values_mut() {
+            for (path, watch) in watches {
                 if let Some(renames) = watch.changed(path, now) {
-                    let _ = window.emit("directory-changed", DirectoryChange { path, renames });
+                    let _ = window.emit_to(
+                        window.label(),
+                        "directory-changed",
+                        DirectoryChange { path, renames },
+                    );
                 }
             }
         }

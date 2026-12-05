@@ -103,7 +103,9 @@ the real app with a temporary Home and WebView2 profile. It checks directory
 listing and external rename tracking, folder creation and rename, template
 collisions, folder copy, overwrite backup retention, recursive Delete and junction
 protection, ZIP and TAR.XZ round-trips, file access in Properties, and tab and
-Back history restore after a native restart.
+Back history restore after a native restart. It also checks that a second window
+restores its own tabs on reload and keeps watching its folder after the first
+window closes.
 
 ```powershell
 npm.cmd run build:bridge

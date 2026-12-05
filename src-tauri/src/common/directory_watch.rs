@@ -10,13 +10,11 @@ use std::sync::{
     OnceLock,
 };
 use std::time::Duration;
-use tauri::{Emitter, WebviewWindow};
+use tauri::{AppHandle, Emitter, Manager, WebviewWindow};
 
 thread_local! {
-    static MONITORS: RefCell<HashMap<String, DirectoryWatch>> = RefCell::default();
+    static MONITORS: RefCell<HashMap<String, HashMap<String, DirectoryWatch>>> = RefCell::default();
 }
-
-static REQUEST: AtomicU64 = AtomicU64::new(0);
 
 enum DirectoryWatch {
     Monitor(gio::FileMonitor),
@@ -40,7 +38,33 @@ struct DirectoryChange {
     renames: Vec<(String, String)>,
 }
 
-pub fn sync(window: WebviewWindow, paths: Vec<String>) {
+pub fn sync(window: &WebviewWindow, paths: Vec<String>, revision: std::sync::Arc<AtomicU64>) {
+    let app = window.app_handle().clone();
+    let label = window.label().to_owned();
+    let request = revision.fetch_add(1, Ordering::AcqRel) + 1;
+    let mut paths = Some(paths);
+    post(move || {
+        if request == revision.load(Ordering::Acquire) && app.get_webview_window(&label).is_some() {
+            update(
+                &app,
+                &label,
+                paths.take().unwrap_or_default(),
+                request,
+                &revision,
+            );
+        }
+    });
+}
+
+pub fn clear(label: &str, revision: std::sync::Arc<AtomicU64>) {
+    revision.fetch_add(1, Ordering::AcqRel);
+    let label = label.to_owned();
+    post(move || {
+        MONITORS.with(|state| state.borrow_mut().remove(&label));
+    });
+}
+
+fn post(mut callback: impl FnMut() + Send + 'static) {
     // GIO monitor creation can block on a provider. Own the monitors and their event loop
     // on a worker so refreshing subscriptions does not block the GTK thread.
     static CONTEXT: OnceLock<MainContext> = OnceLock::new();
@@ -54,12 +78,8 @@ pub fn sync(window: WebviewWindow, paths: Vec<String>) {
         });
         context
     });
-    let request = REQUEST.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut paths = Some(paths);
     glib::idle_source_new(None, Priority::DEFAULT, move || {
-        if request == REQUEST.load(Ordering::Acquire) {
-            update(&window, paths.take().unwrap_or_default(), request);
-        }
+        callback();
         ControlFlow::Break
     })
     .attach(Some(context));
@@ -70,7 +90,7 @@ fn is_gvfs_path(path: &Path) -> bool {
         || path.starts_with(glib::home_dir().join(".gvfs"))
 }
 
-fn update(window: &WebviewWindow, paths: Vec<String>, request: u64) {
+fn update(app: &AppHandle, label: &str, paths: Vec<String>, request: u64, revision: &AtomicU64) {
     let paths: HashSet<_> = paths.into_iter().collect();
     let mut mounts = Vec::new();
     if paths.iter().any(|path| is_gvfs_path(Path::new(path))) {
@@ -85,10 +105,11 @@ fn update(window: &WebviewWindow, paths: Vec<String>, request: u64) {
         }
     }
     MONITORS.with(|state| {
-        let mut monitors = state.borrow_mut();
+        let mut state = state.borrow_mut();
+        let monitors = state.entry(label.to_owned()).or_default();
         monitors.retain(|path, _| paths.contains(path));
         for path in paths {
-            if request != REQUEST.load(Ordering::Acquire) {
+            if request != revision.load(Ordering::Acquire) {
                 break;
             }
             if monitors.contains_key(&path) {
@@ -126,14 +147,21 @@ fn update(window: &WebviewWindow, paths: Vec<String>, request: u64) {
                     )
                 }
                 .ok()?;
-                watch_changes(window.clone(), path.clone(), &directory, &monitor);
+                watch_changes(
+                    app.clone(),
+                    label.to_owned(),
+                    path.clone(),
+                    &directory,
+                    &monitor,
+                );
                 Some(DirectoryWatch::Monitor(monitor))
             });
             if let Some(monitor) = monitor {
                 monitors.insert(path, monitor);
             } else if remote {
                 // Some remote backends, including SMB, do not provide directory monitors.
-                let window = window.clone();
+                let app = app.clone();
+                let label = label.to_owned();
                 let watched_path = path.clone();
                 let task = MainContext::ref_thread_default().spawn_local(async move {
                     loop {
@@ -142,7 +170,7 @@ fn update(window: &WebviewWindow, paths: Vec<String>, request: u64) {
                             path: watched_path.clone(),
                             renames: Vec::new(),
                         };
-                        let _ = window.emit("directory-changed", change);
+                        let _ = app.emit_to(label.as_str(), "directory-changed", change);
                     }
                 });
                 monitors.insert(path, DirectoryWatch::Poll(task));
@@ -152,7 +180,8 @@ fn update(window: &WebviewWindow, paths: Vec<String>, request: u64) {
 }
 
 fn watch_changes(
-    window: WebviewWindow,
+    app: AppHandle,
+    label: String,
     path: String,
     directory: &gio::File,
     monitor: &gio::FileMonitor,
@@ -172,12 +201,17 @@ fn watch_changes(
             let pending = Rc::clone(&pending);
             let path = path.clone();
             let monitor = monitor.clone();
-            let window = window.clone();
+            let app = app.clone();
+            let label = label.clone();
             MainContext::ref_thread_default().spawn_local(async move {
                 glib::timeout_future(Duration::from_millis(120)).await;
                 let renames = pending.borrow_mut().take().unwrap_or_default();
                 if !monitor.is_cancelled() {
-                    let _ = window.emit("directory-changed", DirectoryChange { path, renames });
+                    let _ = app.emit_to(
+                        label.as_str(),
+                        "directory-changed",
+                        DirectoryChange { path, renames },
+                    );
                 }
             });
         }
