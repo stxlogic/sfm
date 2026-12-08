@@ -1,8 +1,11 @@
 [Desktop Entry]
 Type=Application
 Name={{name}}
+GenericName=File Manager
+Comment=A desktop file manager for browsing and managing files.
+Keywords=file;files;manager;sfm;
 Exec=env GDK_BACKEND=x11 {{exec}}
 Icon={{icon}}
-StartupWMClass=Electron-file-manager-tauri
+StartupWMClass=Sfm
 Categories={{categories}}
 Terminal=false

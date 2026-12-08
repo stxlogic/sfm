@@ -1,4 +1,4 @@
-# Tauri conversion
+# SFM
 
 This is the separate Tauri v2/Rust starting point. The Electron app remains
 unchanged and is still the working application.
@@ -86,8 +86,9 @@ server, use `cargo build --manifest-path src-tauri/Cargo.toml --features tauri/c
 On Linux, `npm run build:deb` builds the Debian package under
 `src-tauri/target/release/bundle/deb/`. The installed application-menu launcher
 sets `GDK_BACKEND=x11` for GTK and WebKitGTK. On a Wayland desktop this uses
-XWayland. For a direct terminal launch, use
-`GDK_BACKEND=x11 electron-file-manager-tauri`.
+XWayland. A direct `sfm` launch also uses X11 when `DISPLAY` is
+available, unless `GDK_BACKEND` is set explicitly. Window position
+restores on X11. Native Wayland lets the compositor place the window.
 
 On Windows, run `npm ci` and then `npm run build:windows` from a machine
 configured with the [Tauri Windows prerequisites](https://v2.tauri.app/start/prerequisites/#windows).
@@ -116,7 +117,7 @@ try {
 } finally {
     Remove-Item Env:TAURI_CONFIG
 }
-npm.cmd run test:windows:smoke -- .\src-tauri\target\debug\electron-file-manager-tauri.exe
+npm.cmd run test:windows:smoke -- .\src-tauri\target\debug\sfm.exe
 ```
 
 To test cross-volume moves, set `SFM_TEST_SECOND_VOLUME` to a writable directory

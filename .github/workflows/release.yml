@@ -1,0 +1,94 @@
+name: Draft desktop release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (for example, sfm-0.1.0)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            bundle: deb
+            build_script: build:deb
+            asset: 'src-tauri/target/release/bundle/deb/*.deb'
+          - runner: windows-2025
+            bundle: nsis
+            build_script: build:windows
+            asset: 'src-tauri/target/release/bundle/nsis/*.exe'
+            extra_asset: 'src-tauri/target/release/bundle/msi/*.msi'
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Check release version
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: >-
+          cargo metadata --manifest-path src-tauri/Cargo.toml --no-deps --locked --format-version 1 |
+          node -e "const version = require('./src-tauri/tauri.conf.json').version;
+          const lock = require('./package-lock.json');
+          const cargo = JSON.parse(require('node:fs').readFileSync(0, 'utf8')).packages.find(pkg => pkg.name === 'sfm');
+          if ([require('./package.json').version, lock.version, lock.packages[''].version, cargo?.version]
+          .some(value => value !== version)) throw new Error('Release versions must all match ' + version);
+          const tag = process.env.RELEASE_TAG;
+          if (tag !== 'sfm-' + version && tag !== 'v' + version)
+          throw new Error('Release tag ' + tag + ' does not match app version ' + version)"
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libarchive13t64
+      - run: npm ci
+      - name: Run renderer tests
+        if: runner.os == 'Linux'
+        run: |
+          npx playwright install chromium --with-deps
+          npm run test:renderer
+      - run: npm run ${{ matrix.build_script }} -- -- --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-${{ matrix.bundle }}
+          path: ${{ matrix.asset }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: matrix.extra_asset != ''
+        with:
+          name: installer-${{ matrix.runner }}-extra
+          path: ${{ matrix.extra_asset }}
+          if-no-files-found: error
+
+  draft:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: installer-*
+          path: installers
+          merge-multiple: true
+      - name: Create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+        run: |
+          gh release create "$RELEASE_TAG" installers/* \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --generate-notes

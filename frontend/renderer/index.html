@@ -3,7 +3,7 @@
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' file: data: blob:; media-src 'self' file: blob:; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';" />
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src ipc: http://ipc.localhost https://ipc.localhost; object-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none';" />
         <title></title>
         <link rel="stylesheet" href="styles/index.css">
         <link rel="stylesheet" href="../assets/font/bootstrap-icons.css">
@@ -451,6 +451,15 @@
                 </div>
                 <div class="about-dialog-footer">
                     <button id="about-dialog-close" class="about-dialog-close-btn" data-dialog-close>Close</button>
+                </div>
+            </div>
+        </dialog>
+        <dialog id="operation-recovery-dialog" class="tauri-help-dialog" aria-labelledby="operation-recovery-title">
+            <div class="about-dialog-content">
+                <h2 id="operation-recovery-title" class="about-dialog-title">Interrupted File Operations</h2>
+                <ul id="operation-recovery-messages" class="shortcuts-list" tabindex="0"></ul>
+                <div class="about-dialog-footer">
+                    <button type="button" class="about-dialog-close-btn" data-dialog-close>Close</button>
                 </div>
             </div>
         </dialog>

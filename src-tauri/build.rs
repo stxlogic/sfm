@@ -1,6 +1,7 @@
 fn main() {
     const COMMANDS: &[&str] = &[
         "app_info",
+        "system_color_scheme",
         "open_project_homepage",
         "drag_files_out",
         "load_config",
@@ -12,6 +13,8 @@ fn main() {
         "device_disk_space",
         "mount_device",
         "unmount_device",
+        "eject_device",
+        "recover_interrupted_deletes",
         "list_directory",
         "list_recent",
         "load_recent_entry",

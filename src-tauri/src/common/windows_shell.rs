@@ -255,6 +255,9 @@ pub fn open_with(
                 let Some(id) = (unsafe { handler.GetName().ok().and_then(take_string) }) else {
                     continue;
                 };
+                if crate::validate_application_id(&id).is_err() {
+                    continue;
+                }
                 if app_id == Some(id.as_str()) {
                     let data = drag_data(&[path.to_owned()]).map_err(|error| error.to_string())?;
                     unsafe { handler.Invoke(&data) }.map_err(|error| error.to_string())?;

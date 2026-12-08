@@ -1,27 +1,96 @@
+use super::copy_worker::{is_active_workspace, ActiveWorkspace};
 use crate::delete_result::{DeleteFailure, DeleteResult};
 use rustix::fd::OwnedFd;
 use rustix::fs::{
-    fstat, open, openat2, unlinkat, AtFlags, FileType, Mode, OFlags, RawDir, ResolveFlags, CWD,
+    fstat, mkdirat, open, openat2, renameat_with, statx, unlinkat, AtFlags, FileType, Mode, OFlags,
+    RawDir, RenameFlags, ResolveFlags, StatxFlags, CWD,
 };
 use std::collections::HashSet;
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::io;
 use std::mem::MaybeUninit;
+use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+pub(crate) mod recovery;
 
 const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
+static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
+
+struct DeleteWorkspace<'a> {
+    parent: &'a OwnedFd,
+    name: CString,
+    directory: OwnedFd,
+    journal: Option<PathBuf>,
+    _active: ActiveWorkspace,
+}
+
+impl<'a> DeleteWorkspace<'a> {
+    fn create(parent: &'a OwnedFd) -> io::Result<Self> {
+        let parent_stat = fstat(parent)?;
+        for _ in 0..1000 {
+            let nonce = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
+            let name = format!(".efm-delete-{}-{nonce}", std::process::id());
+            let active = ActiveWorkspace::register(
+                parent_stat.st_dev,
+                parent_stat.st_ino,
+                OsString::from(&name),
+            );
+            let name = CString::new(name).unwrap();
+            match mkdirat(parent, name.as_c_str(), Mode::RWXU) {
+                Ok(()) => {
+                    let directory = open_child(parent, &name, true)?;
+                    let stat = fstat(&directory)?;
+                    if stat.st_uid != unsafe { libc::geteuid() } || stat.st_mode & 0o077 != 0 {
+                        return Err(io::Error::other("Delete workspace is not private"));
+                    }
+                    rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)?;
+                    return Ok(Self {
+                        parent,
+                        name,
+                        directory,
+                        journal: recovery::journal_path(),
+                        _active: active,
+                    });
+                }
+                Err(rustix::io::Errno::EXIST) => continue,
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Err(io::Error::other("Could not reserve a delete workspace"))
+    }
+
+    fn fd_path(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+    }
+}
+
+impl Drop for DeleteWorkspace<'_> {
+    fn drop(&mut self) {
+        if let Ok(current) = open_child(self.parent, &self.name, false) {
+            if identity(&current)
+                .ok()
+                .is_some_and(|id| identity(&self.directory).ok() == Some(id))
+            {
+                // A workspace containing retained data must survive failure or cancellation.
+                let _ = unlinkat(self.parent, self.name.as_c_str(), AtFlags::REMOVEDIR);
+            }
+        }
+    }
+}
 
 /**
  * Represents the identity of a filesystem entry.
  */
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Identity {
-    device: u64,
+    device: (u32, u32),
     inode: u64,
     kind: FileType,
+    created: Option<(i64, u32)>,
 }
 
 /**
@@ -94,11 +163,25 @@ fn cancelled(flag: &AtomicBool) -> io::Result<()> {
  * * `Err` if the identity could not be determined.
  */
 fn identity(fd: &OwnedFd) -> io::Result<Identity> {
-    let stat = fstat(fd)?;
+    let stat = statx(
+        fd,
+        "",
+        AtFlags::EMPTY_PATH,
+        StatxFlags::TYPE | StatxFlags::INO | StatxFlags::BTIME,
+    )?;
+    let available = StatxFlags::from_bits_retain(stat.stx_mask);
+    if !available.contains(StatxFlags::TYPE | StatxFlags::INO) {
+        return Err(io::Error::other(
+            "The filesystem did not provide an entry identity",
+        ));
+    }
     Ok(Identity {
-        device: stat.st_dev,
-        inode: stat.st_ino,
-        kind: FileType::from_raw_mode(stat.st_mode),
+        device: (stat.stx_dev_major, stat.stx_dev_minor),
+        inode: stat.stx_ino,
+        kind: FileType::from_raw_mode(u32::from(stat.stx_mode)),
+        created: available
+            .contains(StatxFlags::BTIME)
+            .then_some((stat.stx_btime.tv_sec, stat.stx_btime.tv_nsec)),
     })
 }
 
@@ -237,6 +320,7 @@ pub fn scan(
         if !matches!(components.next(), Some(Component::Normal(value)) if value == std::ffi::OsStr::new(name))
             || components.next().is_some()
             || !unique.insert(name)
+            || is_active_workspace(&parent.join(name))
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -275,12 +359,12 @@ pub fn scan(
  * * `Ok(())` if the entry has not changed.
  * * `Err` if the entry has changed since the scan.
  */
-fn verify_entry(parent: &OwnedFd, entry: &PlannedEntry) -> io::Result<()> {
+fn verify_entry(parent: &OwnedFd, entry: &PlannedEntry) -> io::Result<OwnedFd> {
     let current = open_child(parent, &entry.name, false)?;
     if identity(&current)? != entry.identity {
         return Err(io::Error::other("Entry changed since delete scan"));
     }
-    Ok(())
+    Ok(current)
 }
 
 /**
@@ -304,9 +388,10 @@ fn verify_entry(parent: &OwnedFd, entry: &PlannedEntry) -> io::Result<()> {
 fn remove_entry(
     parent: &OwnedFd,
     entry: &PlannedEntry,
+    workspace: &DeleteWorkspace<'_>,
     verify_ancestors: &dyn Fn() -> io::Result<()>,
     path: &Path,
-    check: &dyn Fn(&Path) -> io::Result<()>,
+    check: &dyn Fn(&Path, &Path, FileType) -> io::Result<()>,
     flag: &AtomicBool,
     removed: &mut usize,
     total: usize,
@@ -322,7 +407,7 @@ fn remove_entry(
         }
         let verify_current = || {
             verify_ancestors()?;
-            verify_entry(parent, entry)
+            verify_entry(parent, entry).map(drop)
         };
         for child in &entry.children {
             cancelled(flag)?;
@@ -330,6 +415,7 @@ fn remove_entry(
             remove_entry(
                 &directory,
                 child,
+                workspace,
                 &verify_current,
                 &path.join(std::ffi::OsStr::from_bytes(child.name.as_bytes())),
                 check,
@@ -339,21 +425,83 @@ fn remove_entry(
                 progress,
             )?;
         }
-        cancelled(flag)?;
-        verify_current()?;
-        unlinkat(parent, entry.name.as_c_str(), AtFlags::REMOVEDIR)?;
-    } else {
+    }
+    cancelled(flag)?;
+    verify_ancestors()?;
+    // Pin the verified inode across the rename. A concurrent replacement may
+    // be renamed into the workspace, but it must never be unlinked.
+    let original = verify_entry(parent, entry)?;
+    check(path, path, entry.identity.kind)?;
+    cancelled(flag)?;
+    verify_ancestors()?;
+    let name = entry.name.as_c_str();
+    if let Some(journal) = &workspace.journal {
+        recovery::record(journal, workspace, parent, name, entry.identity)?;
+    }
+    if let Err(error) = renameat_with(
+        parent,
+        name,
+        &workspace.directory,
+        name,
+        RenameFlags::NOREPLACE,
+    ) {
+        if let Some(journal) = &workspace.journal {
+            recovery::clear(journal, &workspace.directory, parent)?;
+        }
+        return Err(error.into());
+    }
+    #[cfg(test)]
+    super::copy_worker::crash_checkpoint("delete_isolated");
+    let outcome = (|| {
+        let staged = verify_entry(&workspace.directory, entry)?;
+        if identity(&original)? != identity(&staged)? {
+            return Err(io::Error::other(
+                "Entry changed while being isolated for deletion",
+            ));
+        }
+        verify_ancestors()?;
+        let staged_path = workspace
+            .fd_path()
+            .join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+        check(path, &staged_path, entry.identity.kind)?;
         cancelled(flag)?;
         verify_ancestors()?;
-        verify_entry(parent, entry)?;
-        check(path)?;
-        cancelled(flag)?;
-        verify_ancestors()?;
-        verify_entry(parent, entry)?;
-        unlinkat(parent, entry.name.as_c_str(), AtFlags::empty())?;
+        let flags = if entry.identity.kind == FileType::Directory {
+            AtFlags::REMOVEDIR
+        } else {
+            AtFlags::empty()
+        };
+        unlinkat(&workspace.directory, name, flags)?;
+        Ok::<(), io::Error>(())
+    })();
+    if let Err(error) = outcome {
+        if let Err(restore) = renameat_with(
+            &workspace.directory,
+            name,
+            parent,
+            name,
+            RenameFlags::NOREPLACE,
+        ) {
+            let workspace_path = std::fs::read_link(workspace.fd_path()).unwrap_or_else(|_| {
+                PathBuf::from(std::ffi::OsStr::from_bytes(workspace.name.as_bytes()))
+            });
+            let retained = workspace_path.join(std::ffi::OsStr::from_bytes(name.to_bytes()));
+            return Err(io::Error::other(format!(
+                "{error}. Could not restore {} ({restore}). Entry retained at {}",
+                path.display(),
+                retained.display()
+            )));
+        }
+        if let Some(journal) = &workspace.journal {
+            recovery::clear(journal, &workspace.directory, parent)?;
+        }
+        return Err(error);
     }
     *removed += 1;
     progress(*removed, total);
+    if let Some(journal) = &workspace.journal {
+        recovery::clear(journal, &workspace.directory, parent)?;
+    }
     Ok(())
 }
 
@@ -380,14 +528,14 @@ impl DeletePlan {
     }
 
     pub fn execute(self, flag: &AtomicBool, progress: impl FnMut(usize, usize)) -> DeleteResult {
-        self.execute_checked(flag, progress, &|_| Ok(()))
+        self.execute_checked(flag, progress, &|_, _, _| Ok(()))
     }
 
     pub fn execute_checked(
         self,
         flag: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
-        check: &dyn Fn(&Path) -> io::Result<()>,
+        check: &dyn Fn(&Path, &Path, FileType) -> io::Result<()>,
     ) -> DeleteResult {
         let mut result = DeleteResult {
             completed: Vec::new(),
@@ -396,25 +544,39 @@ impl DeletePlan {
             removed: 0,
             total: self.total,
         };
+        let workspace = if flag.load(Ordering::Acquire) {
+            result.cancelled = true;
+            return result;
+        } else {
+            self.verify_parent()
+                .and_then(|()| DeleteWorkspace::create(&self.parent))
+        };
         for entry in &self.entries {
             if flag.load(Ordering::Acquire) {
                 result.cancelled = true;
                 break;
             }
             let name = entry.name.to_string_lossy().into_owned();
-            match remove_entry(
-                &self.parent,
-                entry,
-                &|| self.verify_parent(),
-                &self
-                    .parent_path
-                    .join(std::ffi::OsStr::from_bytes(entry.name.as_bytes())),
-                check,
-                flag,
-                &mut result.removed,
-                self.total,
-                &mut progress,
-            ) {
+            let outcome = workspace
+                .as_ref()
+                .map_err(|error| io::Error::other(error.to_string()))
+                .and_then(|workspace| {
+                    remove_entry(
+                        &self.parent,
+                        entry,
+                        workspace,
+                        &|| self.verify_parent(),
+                        &self
+                            .parent_path
+                            .join(std::ffi::OsStr::from_bytes(entry.name.as_bytes())),
+                        check,
+                        flag,
+                        &mut result.removed,
+                        self.total,
+                        &mut progress,
+                    )
+                });
+            match outcome {
                 Ok(()) => result.completed.push(name),
                 Err(error)
                     if error.kind() == io::ErrorKind::Interrupted
@@ -442,6 +604,48 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn replacement_during_isolation_is_restored_or_retained_without_clobbering() {
+        let root =
+            std::env::temp_dir().join(format!("efm-tauri-delete-isolation-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let selected = root.join("selected");
+        let original = root.join("original");
+        fs::write(&selected, "original").unwrap();
+        let flag = AtomicBool::new(false);
+        let plan = scan(&root, &["selected".into()], &flag, |_| {}).unwrap();
+        let result = plan.execute_checked(&flag, |_, _| {}, &|path, isolated, _| {
+            assert_eq!(path, isolated);
+            fs::rename(path, &original)?;
+            fs::write(path, "replacement")
+        });
+        assert_eq!(result.removed, 0);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(fs::read(&original).unwrap(), b"original");
+        assert_eq!(fs::read(&selected).unwrap(), b"replacement");
+
+        let plan = scan(&root, &["selected".into()], &flag, |_| {}).unwrap();
+        let retained = std::cell::RefCell::new(None);
+        let result = plan.execute_checked(&flag, |_, _| {}, &|path, isolated, _| {
+            if path == isolated {
+                return Ok(());
+            }
+            let visible =
+                fs::read_link(isolated.parent().unwrap())?.join(isolated.file_name().unwrap());
+            retained.replace(Some(visible));
+            fs::write(path, "new occupant")?;
+            Err(std::io::Error::other("Stop after isolation"))
+        });
+        assert_eq!(result.removed, 0);
+        let retained = retained.into_inner().unwrap();
+        assert!(result.failures[0]
+            .message
+            .contains(retained.to_str().unwrap()));
+        assert_eq!(fs::read(retained).unwrap(), b"replacement");
+        assert_eq!(fs::read(&selected).unwrap(), b"new occupant");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn depth_and_entry_limits_fail_without_removing_files() {

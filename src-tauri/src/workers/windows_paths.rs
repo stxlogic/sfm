@@ -32,10 +32,12 @@ pub fn is_drive_path(path: &Path) -> bool {
 fn is_share_path(path: &Path) -> bool {
     matches!(path.components().next(),
         Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::UNC(host, share) | Prefix::VerbatimUNC(host, share)
-            if !host.is_empty() && !share.is_empty()))
+            if !host.is_empty() && !share.is_empty()
+                && !share.eq_ignore_ascii_case("pipe")
+                && !share.eq_ignore_ascii_case("mailslot")))
 }
 
-fn validate_directory_path(parent: &Path) -> io::Result<()> {
+pub fn validate_filesystem_path(parent: &Path) -> io::Result<()> {
     if !parent.is_absolute() || (!is_drive_path(parent) && !is_share_path(parent)) {
         return Err(io::Error::other(
             "Expected a Windows drive or SMB share path",
@@ -49,7 +51,7 @@ fn validate_directory_path(parent: &Path) -> io::Result<()> {
             }
             _ => {
                 return Err(io::Error::other(
-                    "Expected a normalized Windows folder path",
+                    "Expected a normalized Windows filesystem path",
                 ))
             }
         }
@@ -59,7 +61,7 @@ fn validate_directory_path(parent: &Path) -> io::Result<()> {
 }
 
 pub fn hold_directory(parent: &Path, cancelled: &AtomicBool) -> io::Result<Vec<File>> {
-    validate_directory_path(parent)?;
+    validate_filesystem_path(parent)?;
 
     // Hold each ancestor without delete sharing so path resolution stays anchored.
     let paths: Vec<_> = parent.ancestors().filter(|path| path.has_root()).collect();
@@ -137,15 +139,17 @@ mod tests {
             r"\\server-pi3\Projects\Folder",
             r"\\?\UNC\server-pi3\Projects\Folder",
         ] {
-            assert!(validate_directory_path(Path::new(path)).is_ok(), "{path}");
+            assert!(validate_filesystem_path(Path::new(path)).is_ok(), "{path}");
         }
         for path in [
             r"\\server-pi3",
             r"C:Folder",
             r"\\.\C:\Folder",
             r"\\server-pi3\Projects\..\Other",
+            r"\\server-pi3\PIPE\name",
+            r"\\server-pi3\mailslot\name",
         ] {
-            assert!(validate_directory_path(Path::new(path)).is_err(), "{path}");
+            assert!(validate_filesystem_path(Path::new(path)).is_err(), "{path}");
         }
     }
 }

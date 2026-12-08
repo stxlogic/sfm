@@ -66,7 +66,14 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOut
         if (!gesture.ghost) {
             gesture.ghost = document.createElement('div');
             gesture.ghost.className = 'tauri-file-drag-ghost';
-            gesture.ghost.style.width = `${gesture.card.getBoundingClientRect().width}px`;
+            const list = gesture.card.closest('.list_view')?.closest('.tauri-directory');
+            if (list) {
+                const { paddingLeft, paddingRight } = getComputedStyle(list);
+                const width = viewport.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
+                gesture.ghost.style.width = `calc(((${width}px + var(--grid3-gap)) / var(--grid3-columns) - var(--grid3-gap)) * var(--grid-card-scale))`;
+            } else {
+                gesture.ghost.style.width = `${gesture.card.getBoundingClientRect().width}px`;
+            }
             gesture.ghost.setAttribute('aria-hidden', 'true');
             const icon = gesture.card.querySelector('.tauri-entry-icon')?.cloneNode(true);
             if (icon) gesture.ghost.append(icon);

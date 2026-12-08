@@ -1,29 +1,27 @@
 @import 'toolbar.css';
 @import 'connect_dialog.css';
 
-/* Responsive grid columns for .grid_view */
-@media (min-width: 1200px) {
-    .grid_view.grid3 {
-        grid-template-columns: repeat(4, 1fr) !important;
-    }
+/* Grid cards and file drag previews share these dimensions. */
+:root {
+    --grid3-columns: 4;
+    --grid3-gap: 8px;
+    --grid-card-scale: 0.95;
 }
 
 @media (max-width: 1199px) {
-    .grid_view.grid3 {
-        grid-template-columns: repeat(3, 1fr) !important;
-    }
+    :root { --grid3-columns: 3; }
 }
 
 @media (max-width: 900px) {
-    .grid_view.grid3 {
-        grid-template-columns: repeat(2, 1fr) !important;
-    }
+    :root { --grid3-columns: 2; }
 }
 
 @media (max-width: 600px) {
-    .grid_view.grid3 {
-        grid-template-columns: 1fr !important;
-    }
+    :root { --grid3-columns: 1; }
+}
+
+.grid_view.grid3 {
+    grid-template-columns: repeat(var(--grid3-columns), 1fr) !important;
 }
 
 :root {
@@ -1778,7 +1776,7 @@ a.chart-title:hover {
 }
 
 .grid_view .card {
-    width: 95%;
+    width: calc(100% * var(--grid-card-scale));
     /* Remove padding-right, let grid gap handle spacing */
     /* border:1px solid red; */
     overflow: hidden;
@@ -1848,7 +1846,7 @@ a.chart-title:hover {
 .grid3 {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
-    gap: 8px 8px;
+    gap: var(--grid3-gap);
     width: 100%;
 }
 
@@ -2454,7 +2452,7 @@ span {
     color-scheme: dark;
 }
 
-/* Explicit light, regardless of system preference */
+:root.theme-light:not([data-theme]),
 :root[data-theme="light"] {
     color-scheme: light;
 }

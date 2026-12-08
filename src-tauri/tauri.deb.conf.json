@@ -7,7 +7,7 @@
         "depends": ["libarchive13 | libarchive13t64", "gvfs-backends"],
         "recommends": ["gvfs-fuse", "ffmpeg (>= 7:6.1)"],
         "files": {
-          "/usr/share/pixmaps/electron-file-manager-tauri.png": "icons/icon.png"
+          "/usr/share/pixmaps/sfm.png": "icons/icon.png"
         },
         "desktopTemplate": "packaging/x11.desktop"
       }

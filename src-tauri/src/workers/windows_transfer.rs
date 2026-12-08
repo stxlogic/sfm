@@ -1,5 +1,7 @@
 use crate::copy_result::{CopyConflict, CopyFailure, CopyResult};
-use crate::windows_paths::{hold_directory, move_without_replace, open_entry, staged_file};
+use crate::windows_paths::{
+    hold_directory, move_without_replace, open_entry, rename_open_without_replace, staged_file,
+};
 use crate::windows_replace;
 use std::fs::{self, FileTimes};
 use std::io::{self, Read, Write};
@@ -9,7 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use windows_sys::Win32::{
     Foundation::ERROR_NOT_SAME_DEVICE,
-    Storage::FileSystem::{FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES},
+    Storage::FileSystem::{
+        DELETE, FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_READ, FILE_READ_ATTRIBUTES,
+    },
 };
 
 pub fn run(
@@ -136,7 +140,13 @@ fn transfer(
     let _source_parent = hold_directory(parent, cancelled)?;
     let target = destination.join(name);
     if move_source {
-        let cleanup = match move_without_replace(source, &target) {
+        let entry = open_entry(source, DELETE | FILE_READ_ATTRIBUTES)?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let renamed = rename_open_without_replace(&entry, &target);
+        drop(entry);
+        let cleanup = match renamed {
             Ok(()) => None,
             Err(error) if error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {
                 copy_then_remove(source, &target, cancelled, &mut written)?
@@ -397,7 +407,9 @@ mod tests {
         let bytes = b"cross-volume test";
         fs::create_dir_all(source.join("Nested"))?;
         fs::write(source.join(relative), bytes)?;
-        let rename = move_without_replace(&source, &target).unwrap_err();
+        let entry = open_entry(&source, DELETE | FILE_READ_ATTRIBUTES)?;
+        let rename = rename_open_without_replace(&entry, &target).unwrap_err();
+        drop(entry);
         assert_eq!(rename.raw_os_error(), Some(ERROR_NOT_SAME_DEVICE as i32));
 
         let sources = [source.to_string_lossy().into_owned()];

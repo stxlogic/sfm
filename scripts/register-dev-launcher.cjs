@@ -21,11 +21,11 @@ function registerDevLauncher() {
     const entry = [
         '[Desktop Entry]',
         'Type=Application',
-        'Name=Electron File Manager (Dev)',
+        'Name=SFM (Dev)',
         `Exec=${command}`,
         `Path=${desktopValue(project)}`,
         `Icon=${desktopValue(join(project, 'src-tauri', 'icons', 'icon.png'))}`,
-        'StartupWMClass=Electron-file-manager-tauri',
+        'StartupWMClass=Sfm',
         'NoDisplay=true',
         'Terminal=false',
         ''
@@ -33,7 +33,7 @@ function registerDevLauncher() {
 
     try {
         mkdirSync(applications, { recursive: true });
-        writeFileSync(join(applications, 'electron-file-manager-tauri-dev.desktop'), entry, { flag: 'wx' });
+        writeFileSync(join(applications, 'sfm-dev.desktop'), entry, { flag: 'wx' });
     } catch (error) {
         if (error.code !== 'EEXIST') console.warn(`Could not register the dev launcher: ${error.message}`);
     }

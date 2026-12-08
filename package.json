@@ -1,7 +1,7 @@
 {
-  "name": "electron-file-manager-tauri",
+  "name": "sfm",
   "private": true,
-  "version": "2.2.0",
+  "version": "0.1.0",
   "scripts": {
     "build:bridge": "esbuild frontend/bridge.js --bundle --platform=browser --target=es2020 --outfile=frontend/renderer/tauri-bridge.js",
     "tauri": "node scripts/tauri.cjs",

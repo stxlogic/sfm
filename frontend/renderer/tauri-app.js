@@ -343,13 +343,35 @@ let listIconSize = readPreference(preferenceKeys.listSize, iconSizes, '24');
 let gridColumns = readColumns(preferenceKeys.gridColumns, defaultGridColumns);
 let listColumns = readColumns(preferenceKeys.listColumns, defaultListColumns);
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
+let desktopColorScheme = null;
+let stopWatchingSystemTheme;
+
+function applyTheme() {
+    const root = document.documentElement;
+    const dark = desktopColorScheme === null ? systemTheme.matches : desktopColorScheme === 'dark';
+    if (themePreference === 'system') delete root.dataset.theme;
+    else root.dataset.theme = themePreference;
+    root.classList.toggle('theme-dark', themePreference === 'system' && dark);
+    root.classList.toggle('theme-light', themePreference === 'system' && !dark);
+}
+
+async function watchSystemTheme() {
+    const update = scheme => {
+        desktopColorScheme = scheme === 'dark' || scheme === 'light' ? scheme : null;
+        if (themePreference === 'system') applyTheme();
+    };
+    let receivedChange = false;
+    stopWatchingSystemTheme = await window.sfmBridge.onSystemThemeChanged(scheme => {
+        receivedChange = true;
+        update(scheme);
+    });
+    const scheme = await invoke('system_color_scheme');
+    if (!receivedChange) update(scheme);
+}
 
 function applyViewPreferences() {
     const root = document.documentElement;
-    if (themePreference === 'system') delete root.dataset.theme;
-    else root.dataset.theme = themePreference;
-    root.classList.toggle('theme-dark', themePreference === 'system' && systemTheme.matches);
-    root.classList.toggle('theme-light', themePreference === 'system' && !systemTheme.matches);
+    applyTheme();
     root.style.setProperty('--grid-icon-size', `${gridIconSize}px`);
     root.style.setProperty('--list-icon-size', `${listIconSize}px`);
     const visible = listColumns.map(key => columns.find(column => column.key === key));
@@ -422,15 +444,21 @@ let conflictSession = null;
 const nativeIconCache = new Map();
 const nativeIconQueue = [];
 let nativeIconActive = 0;
+let nativeIconGeneration = 0;
+let stopWatchingIconTheme;
 const nativeIconTargets = new WeakMap();
-const nativeIconObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+function observeNativeIcons(entries, observer) {
     for (const observed of entries) {
         if (!observed.isIntersecting) continue;
-        nativeIconObserver.unobserve(observed.target);
+        observer.unobserve(observed.target);
         const request = nativeIconTargets.get(observed.target);
         if (request) loadNativeIcon(observed.target, request);
     }
-}, { root: main, rootMargin: '100px' }) : null;
+}
+const nativeIconObserver = typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver(observeNativeIcons, { root: main, rootMargin: '100px' }) : null;
+const workspaceIconObserver = typeof IntersectionObserver === 'function'
+    ? new IntersectionObserver(observeNativeIcons, { root: sidebar }) : null;
 
 function nativeIconFor(wrap, args) {
     const key = args.isDirectory ? 'inode/directory'
@@ -465,10 +493,10 @@ function drainNativeIcons() {
             .then(value => {
                 const valid = typeof value === 'string' && value.length <= 1_500_000
                     && /^data:image\/png;base64,[A-Za-z0-9+/]+={0,2}$/.test(value);
-                if (!valid) nativeIconCache.delete(request.key);
+                if (!valid && nativeIconCache.get(request.key) === request) nativeIconCache.delete(request.key);
                 request.resolve(valid ? value : null);
             }, () => {
-                nativeIconCache.delete(request.key);
+                if (nativeIconCache.get(request.key) === request) nativeIconCache.delete(request.key);
                 request.resolve(null);
             })
             .finally(() => {
@@ -480,22 +508,40 @@ function drainNativeIcons() {
     }
 }
 
-function loadNativeIcon(wrap, request) {
-    nativeIconFor(wrap, request).then(source => {
-        if (!source || !wrap.isConnected) return;
+function loadNativeIcon(wrap, { args }) {
+    const generation = nativeIconGeneration;
+    nativeIconFor(wrap, args).then(source => {
+        if (!source || !wrap.isConnected || generation !== nativeIconGeneration) return;
         const fallback = wrap.querySelector('.tauri-entry-icon');
         if (!fallback || fallback.classList.contains('tauri-image-preview')) return;
         const image = document.createElement('img');
         image.className = 'tauri-entry-icon';
         image.alt = '';
         image.onload = () => {
-            if (wrap.isConnected && fallback.parentNode === wrap) {
+            if (generation === nativeIconGeneration && wrap.isConnected && fallback.parentNode === wrap) {
                 fallback.replaceWith(image);
-                nativeIconTargets.delete(wrap);
             }
         };
         image.src = source;
     });
+}
+
+function refreshNativeIcons() {
+    nativeIconGeneration++;
+    nativeIconCache.clear();
+    for (const request of nativeIconQueue.splice(0)) {
+        request.targets.clear();
+        request.resolve(null);
+    }
+    for (const wrap of document.querySelectorAll('.tauri-icon-wrap')) {
+        const request = nativeIconTargets.get(wrap);
+        const icon = wrap.querySelector('.tauri-entry-icon');
+        if (!request || !icon || icon.classList.contains('tauri-image-preview')) continue;
+        if (icon !== request.fallback) icon.replaceWith(request.fallback);
+        const observer = sidebar.contains(wrap) ? workspaceIconObserver : nativeIconObserver;
+        if (observer) observer.observe(wrap);
+        else loadNativeIcon(wrap, request);
+    }
 }
 
 // The cache stores bounded thumbnail data, never original raster files.
@@ -1529,9 +1575,11 @@ function appendSidebarPlace(container, { label, path, icon, hint, mount, activat
     button.title = path || hint || 'Not available yet';
     button.disabled = !path && !mount;
     button.setAttribute('aria-current', path && activeTab()?.path === path ? 'page' : 'false');
-    const glyph = document.createElement('i');
-    glyph.className = `bi ${icon}`;
-    glyph.setAttribute('aria-hidden', 'true');
+    const glyph = typeof icon === 'string' ? document.createElement('i') : icon;
+    if (typeof icon === 'string') {
+        glyph.className = `bi ${icon}`;
+        glyph.setAttribute('aria-hidden', 'true');
+    }
     const text = document.createElement('span');
     text.className = 'tauri-place-label';
     text.textContent = label;
@@ -1597,7 +1645,6 @@ function renderDevices() {
         if (path) seen.add(path);
         const name = deviceDisplayName(device) || 'Unnamed device';
         const mounting = deviceMount && deviceMount.id === device.mountId;
-        const canUnmount = device.mounted && device.unmountId;
         const row = document.createElement('div');
         row.className = 'tauri-device-row';
         const place = appendSidebarPlace(row, {
@@ -1612,18 +1659,53 @@ function renderDevices() {
                 ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null
         });
         attachDeviceSpace(place, path, `tauri-device-space-${seen.size}`);
-        if (canUnmount) {
-            const unmount = document.createElement('button');
-            unmount.className = 'tauri-device-unmount';
-            unmount.type = 'button';
-            unmount.disabled = Boolean(deviceMount || deviceUnmount);
-            unmount.title = deviceUnmount === device.unmountId ? `Unmounting ${name}…` : `Unmount ${name}`;
-            unmount.setAttribute('aria-label', unmount.title);
-            unmount.textContent = '⏏';
-            unmount.addEventListener('click', () => void unmountSidebarDevice(device));
-            row.append(unmount);
+        for (const [action, id, icon] of [
+            ['Unmount', device.mounted && device.unmountId, 'bi-eject'],
+            ['Eject', device.ejectId, 'bi-eject-fill']
+        ]) {
+            if (!id) continue;
+            const button = document.createElement('button');
+            button.className = 'tauri-device-unmount';
+            button.type = 'button';
+            button.disabled = Boolean(deviceMount || deviceUnmount);
+            button.title = deviceUnmount?.id === id && deviceUnmount.action === action
+                ? `${action}ing ${name}…` : `${action} ${name}`;
+            button.setAttribute('aria-label', button.title);
+            const glyph = document.createElement('i');
+            glyph.className = `bi ${icon}`;
+            glyph.setAttribute('aria-hidden', 'true');
+            button.append(glyph);
+            button.addEventListener('click', () => void unmountSidebarDevice(device, action));
+            row.append(button);
         }
         (device.kind === 'network' ? remote : section).append(row);
+    }
+    for (const address of readNetworkProfiles().keys()) {
+        const endpoint = savedNetworkEndpoint(address);
+        if (!endpoint || mountedNetworkDevices(endpoint).length) continue;
+        const label = `${endpoint.host}${endpoint.pathname}`;
+        const pending = pendingSavedConnections.has(address);
+        appendSidebarPlace(remote, {
+            label: `${label} (${pending ? 'connecting…' : 'unmounted'})`,
+            icon: 'bi-hdd-network',
+            hint: pending ? 'Connecting…' : 'Connect to saved share',
+            mount: pending ? null : async event => {
+                const owner = activeTab();
+                const requestId = owner?.requestId;
+                const newTab = event.ctrlKey || event.metaKey;
+                showMessage(`Connecting to ${label}…`);
+                try {
+                    const path = await connectSavedProfile(address);
+                    if (activeTab() !== owner || owner?.requestId !== requestId) return;
+                    if (newTab) createTab(path);
+                    else navigate(path);
+                } catch (error) {
+                    if (activeTab() === owner && owner?.requestId === requestId) {
+                        showMessage(`Could not connect to ${label}: ${error?.message || String(error)}`, 'error');
+                    }
+                }
+            }
+        });
     }
     if (!section.children.length) {
         const status = document.createElement('p');
@@ -1674,16 +1756,18 @@ async function mountSidebarDevice(device, inNewTab) {
     }
 }
 
-async function unmountSidebarDevice(device) {
+async function unmountSidebarDevice(device, action = 'Unmount') {
     if (deviceMount || deviceUnmount) return;
-    deviceUnmount = device.unmountId;
-    showMessage(`Unmounting ${device.name}…`);
+    const eject = action === 'Eject';
+    const id = eject ? device.ejectId : device.unmountId;
+    deviceUnmount = { id, action };
+    showMessage(`${action}ing ${device.name}…`);
     renderDevices();
     try {
-        await invoke('unmount_device', { id: device.unmountId });
-        showMessage(`Unmounted ${device.name}.`, 'success');
+        await invoke(eject ? 'eject_device' : 'unmount_device', { id });
+        showMessage(`${action}ed ${device.name}.`, 'success');
     } catch (error) {
-        showMessage(`Could not unmount ${device.name}: ${error?.message || String(error)}`, 'error');
+        showMessage(`Could not ${action.toLowerCase()} ${device.name}: ${error?.message || String(error)}`, 'error');
     } finally {
         deviceUnmount = null;
         renderDevices();
@@ -1942,7 +2026,8 @@ function addToWorkspace(tab, entries = null, clearSourceSelection = true) {
         }];
     }
     const items = (entries || []).filter(item => !item.isLossy && validSessionPath(item.path)).map(item => ({
-        path: item.path, name: item.name, isDirectory: Boolean(item.isDirectory)
+        path: item.path, name: item.name, isDirectory: Boolean(item.isDirectory),
+        ...(item.contentType && { contentType: item.contentType })
     }));
     if (!items.length) return;
     if (saveWorkspace([...items.reverse(), ...workspaceItems]) && clearSourceSelection && activeTab() === tab) clearSelection();
@@ -1992,7 +2077,7 @@ function renameWorkspace(item, button) {
 
 function appendWorkspaceShortcut(container, item) {
     return appendSidebarPlace(container, {
-        label: item.name, path: item.path, icon: item.isDirectory ? 'bi-folder' : 'bi-file-earmark',
+        label: item.name, path: item.path, icon: makeFileIcon(item, true),
         activate: event => {
             if (item.isDirectory) {
                 if (event.ctrlKey || event.metaKey) createTab(item.path);
@@ -2009,6 +2094,7 @@ function appendWorkspaceShortcut(container, item) {
 function renderWorkspace() {
     const section = sidebar.querySelector('#tauri-sidebar-workspace');
     if (!section) return;
+    for (const wrap of section.querySelectorAll('.tauri-icon-wrap')) workspaceIconObserver?.unobserve(wrap);
     section.replaceChildren();
     if (!workspaceItems.length) {
         const empty = document.createElement('div');
@@ -2026,22 +2112,32 @@ function renderWorkspace() {
             draggedShortcut = item;
             event.dataTransfer.effectAllowed = 'move';
             event.dataTransfer.setData('application/x-sfm-workspace', String(index));
+            button.classList.add('tauri-workspace-drag-preview');
+            const bounds = button.getBoundingClientRect();
+            event.dataTransfer.setDragImage(button, event.clientX - bounds.left, event.clientY - bounds.top);
         });
         button.addEventListener('dragover', event => {
             if (!draggedShortcut || draggedShortcut === item) return;
             event.preventDefault();
             event.dataTransfer.dropEffect = 'move';
-            button.classList.add('tauri-drop-target');
+            button.classList.add('tauri-workspace-drop-before');
         });
-        button.addEventListener('dragleave', () => button.classList.remove('tauri-drop-target'));
-        button.addEventListener('dragend', () => { draggedShortcut = null; });
+        button.addEventListener('dragleave', event => {
+            if (!button.contains(event.relatedTarget)) button.classList.remove('tauri-workspace-drop-before');
+        });
+        button.addEventListener('dragend', () => {
+            button.classList.remove('tauri-workspace-drag-preview');
+            section.querySelector('.tauri-workspace-drop-before')?.classList.remove('tauri-workspace-drop-before');
+            draggedShortcut = null;
+        });
         button.addEventListener('drop', event => {
             const dragged = draggedShortcut;
             if (!dragged || !workspaceItems.includes(dragged)) return;
             event.preventDefault();
             event.stopPropagation();
             draggedShortcut = null;
-            button.classList.remove('tauri-drop-target');
+            section.querySelector('.tauri-workspace-drag-preview')?.classList.remove('tauri-workspace-drag-preview');
+            button.classList.remove('tauri-workspace-drop-before');
             if (dragged === item) return;
             const next = workspaceItems.filter(entry => entry !== dragged);
             next.splice(next.indexOf(item), 0, dragged);
@@ -2052,7 +2148,11 @@ function renderWorkspace() {
 }
 
 function renderSidebar() {
-    sidebar.replaceChildren();
+    const existingWorkspace = sidebar.querySelector('.tauri-workspace-shortcuts');
+    const workspace = existingWorkspace ?? document.createElement('div');
+    for (const child of [...sidebar.children]) {
+        if (child !== workspace) child.remove();
+    }
     const placeIcons = {
         Documents: 'bi-folder', Downloads: 'bi-file-earmark', Music: 'bi-music-note',
         Pictures: 'bi-image', Videos: 'bi-camera-video'
@@ -2064,9 +2164,11 @@ function renderSidebar() {
         { label: RECENT_LOCATION, icon: 'bi-clock-history', path: recentSupported ? RECENT_LOCATION : null,
             activate: event => openRecent(event.ctrlKey || event.metaKey) }
     ];
-    for (const place of places) appendSidebarPlace(sidebar, place);
-    appendSidebarPlace(sidebar, { label: 'File System', path: filesystemPath, icon: 'bi-hdd' })
+    const placesFragment = document.createDocumentFragment();
+    for (const place of places) appendSidebarPlace(placesFragment, place);
+    appendSidebarPlace(placesFragment, { label: 'File System', path: filesystemPath, icon: 'bi-hdd' })
         .classList.add('tauri-filesystem-place');
+    sidebar.insertBefore(placesFragment, existingWorkspace);
     const appendSection = (label, id, container = sidebar) => {
         const key = `sfm.view.${id}Expanded`;
         const heading = document.createElement('button');
@@ -2095,11 +2197,17 @@ function renderSidebar() {
         container.append(heading, group);
         return group;
     };
-    const workspace = document.createElement('div');
-    workspace.className = 'tauri-workspace-shortcuts';
-    sidebar.append(workspace);
-    appendSection('Workspace', 'workspace', workspace);
-    renderWorkspace();
+    if (existingWorkspace) {
+        const path = activeTab()?.path;
+        for (const shortcut of workspace.querySelectorAll('.tauri-workspace-place')) {
+            shortcut.setAttribute('aria-current', shortcut.dataset.path === path ? 'page' : 'false');
+        }
+    } else {
+        workspace.className = 'tauri-workspace-shortcuts';
+        sidebar.append(workspace);
+        appendSection('Workspace', 'workspace', workspace);
+        renderWorkspace();
+    }
     const remote = appendSection('Remote', 'remote');
     appendSidebarPlace(remote, {
         label: NETWORK_LOCATION, icon: 'bi-hdd-network', path: NETWORK_LOCATION, activate: openNetwork
@@ -2153,7 +2261,10 @@ function renderTabs() {
         close.type = 'button';
         close.title = 'Close tab';
         close.setAttribute('aria-label', `Close ${tab.path || 'folder'} tab`);
-        close.innerHTML = '<i class="bi bi-x" aria-hidden="true"></i>';
+        const closeIcon = document.createElement('i');
+        closeIcon.className = 'bi bi-x';
+        closeIcon.setAttribute('aria-hidden', 'true');
+        close.append(closeIcon);
         close.addEventListener('click', event => {
             event.stopPropagation();
             closeTab(tab.id);
@@ -2167,7 +2278,10 @@ function renderTabs() {
     add.type = 'button';
     add.title = 'New tab';
     add.setAttribute('aria-label', 'New tab');
-    add.innerHTML = '<i class="bi bi-plus-lg" aria-hidden="true"></i>';
+    const addIcon = document.createElement('i');
+    addIcon.className = 'bi bi-plus-lg';
+    addIcon.setAttribute('aria-hidden', 'true');
+    add.append(addIcon);
     add.addEventListener('click', () => createTab(activeTab()?.path || homePath));
     tabHeader.append(tabList, add);
     if (hadTabFocus) focusActiveTab();
@@ -2607,7 +2721,7 @@ function layoutVirtualRows(scrollTop) {
         view.rowCount += section.rowCount;
         section.rows.style.height = `${section.rowCount * view.stride - gap}px`;
         if (view.grid) {
-            section.rows.style.setProperty('--virtual-card-width', `calc(${95 / columns}% - ${0.95 * gap * (columns - 1) / columns}px)`);
+            section.rows.style.setProperty('--virtual-card-width', `calc((${100 / columns}% - ${gap * (columns - 1) / columns}px) * var(--grid-card-scale))`);
         }
     }
     for (const [index, card] of view.cards) {
@@ -2707,7 +2821,7 @@ function navigateVirtualView(tab, event) {
     renderVirtualRows();
 }
 
-function makeFileIcon(entry) {
+function makeFileIcon(entry, workspaceShortcut = false) {
     const wrap = document.createElement('span');
     wrap.className = 'tauri-icon-wrap';
     wrap.setAttribute('aria-hidden', 'true');
@@ -2743,25 +2857,27 @@ function makeFileIcon(entry) {
         emblem.title = label;
         wrap.append(emblem);
     }
-    if (!entry.isDirectory && !entry.isLossy && validSessionPath(entry.path)
+    if (!workspaceShortcut && !entry.isDirectory && !entry.isLossy && validSessionPath(entry.path)
         && (type.startsWith('image/') || type.startsWith('video/'))) {
         previewTargets.set(wrap, entry);
         if (previewObserver) previewObserver.observe(wrap);
         else queueMicrotask(() => loadImagePreview(wrap, entry));
     }
     const windowsPath = /^[A-Za-z]:[\\/]|^\\\\/.test(entry.path);
-    if (windowsPath || entry.isDirectory || (type && !type.startsWith('image/'))) {
+    if (workspaceShortcut || windowsPath || entry.isDirectory || (type && !type.startsWith('image/'))) {
         const request = {
             contentType: entry.isDirectory ? 'inode/directory' : type || 'application/octet-stream',
             isDirectory: !!entry.isDirectory
         };
-        if (windowsPath && !entry.isDirectory) {
-            const extension = (entry.name ?? '').match(/\.([\p{L}\p{N}_+-]+)$/u)?.[1]?.toLowerCase() ?? '';
+        if (!entry.isDirectory && (windowsPath || (workspaceShortcut && (!type || type === 'application/octet-stream')))) {
+            const extension = entry.path.split(/[\\/]/).at(-1).match(/\.([\p{L}\p{N}_+-]+)$/u)?.[1]?.toLowerCase() ?? '';
             request.extension = new TextEncoder().encode(extension).length <= 64 ? extension : '';
         }
-        nativeIconTargets.set(wrap, request);
-        if (nativeIconObserver) nativeIconObserver.observe(wrap);
-        else queueMicrotask(() => loadNativeIcon(wrap, request));
+        const target = { args: request, fallback: icon };
+        nativeIconTargets.set(wrap, target);
+        const observer = workspaceShortcut ? workspaceIconObserver : nativeIconObserver;
+        if (observer) observer.observe(wrap);
+        else queueMicrotask(() => loadNativeIcon(wrap, target));
     }
     return wrap;
 }
@@ -3258,34 +3374,56 @@ function makeListHeader() {
     const header = document.createElement('div');
     header.className = 'tauri-list-header';
     let draggedColumn;
+    const clearColumnDrop = () => header.querySelector('[data-column-drop]')?.removeAttribute('data-column-drop');
+    const columnInsertion = (target, before) => {
+        const sourceIndex = listColumns.indexOf(draggedColumn.dataset.column);
+        const targetIndex = listColumns.indexOf(target.dataset.column);
+        return targetIndex + Number(!before) - Number(sourceIndex < targetIndex);
+    };
     header.addEventListener('dragstart', event => {
         const heading = event.target.closest('[draggable="true"][data-column]');
         if (!heading) return;
         draggedColumn = heading;
+        heading.classList.add('tauri-column-drag-preview');
         event.dataTransfer.effectAllowed = 'move';
         event.dataTransfer.setData('application/x-sfm-list-column', heading.dataset.column);
+        const bounds = heading.getBoundingClientRect();
+        event.dataTransfer.setDragImage(heading, event.clientX - bounds.left, event.clientY - bounds.top);
     });
     header.addEventListener('dragend', () => {
-        header.querySelector('.tauri-column-drop-target')?.classList.remove('tauri-column-drop-target');
+        clearColumnDrop();
+        draggedColumn?.classList.remove('tauri-column-drag-preview');
         draggedColumn = null;
     });
     header.addEventListener('dragover', event => {
         const target = event.target.closest('[draggable="true"][data-column]');
+        clearColumnDrop();
         if (!draggedColumn || !target || target === draggedColumn) return;
+        const bounds = target.getBoundingClientRect();
+        const isLeftHalf = event.clientX < bounds.left + bounds.width / 2;
+        const before = isLeftHalf !== (getComputedStyle(header).direction === 'rtl');
+        if (columnInsertion(target, before) === listColumns.indexOf(draggedColumn.dataset.column)) return;
         event.preventDefault();
         event.dataTransfer.dropEffect = 'move';
-        target.classList.add('tauri-column-drop-target');
+        target.dataset.columnDrop = before ? 'before' : 'after';
     });
     header.addEventListener('dragleave', event => {
-        const target = event.target.closest('.tauri-column-drop-target');
-        if (target && !target.contains(event.relatedTarget)) target.classList.remove('tauri-column-drop-target');
+        const target = event.target.closest('[data-column-drop]');
+        if (target && !target.contains(event.relatedTarget)) target.removeAttribute('data-column-drop');
     });
     header.addEventListener('drop', event => {
-        const target = event.target.closest('.tauri-column-drop-target');
+        const target = event.target.closest('[data-column-drop]');
         if (!draggedColumn || !target) return;
         event.preventDefault();
-        target.classList.remove('tauri-column-drop-target');
-        moveListColumn(draggedColumn.dataset.column, listColumns.indexOf(target.dataset.column));
+        const field = draggedColumn.dataset.column;
+        const before = target.dataset.columnDrop === 'before';
+        const insertion = columnInsertion(target, before);
+        clearColumnDrop();
+        draggedColumn.classList.remove('tauri-column-drag-preview');
+        draggedColumn = null;
+        moveListColumn(field, insertion);
+        const label = key => columns.find(column => column.key === key).label;
+        showMessage(`Moved ${label(field)} ${before ? 'before' : 'after'} ${label(target.dataset.column)}.`, 'success');
     });
     header.addEventListener('contextmenu', event => openColumnMenu(event, header));
     header.addEventListener('keydown', event => {
@@ -3318,6 +3456,12 @@ function makeListHeader() {
         }
         column.addEventListener('click', () => setSortMode(field, sortBy === field && sortDirection === 'asc' ? 'desc' : 'asc'));
         header.append(column);
+    }
+    for (const heading of header.querySelectorAll('[draggable="true"]')) {
+        const grip = document.createElement('i');
+        grip.className = 'bi bi-grip-vertical tauri-column-grip';
+        grip.setAttribute('aria-hidden', 'true');
+        heading.append(grip);
     }
     return header;
 }
@@ -4271,12 +4415,18 @@ function positionRenameEditor() {
         visible.add(edit);
         if (!edit.editor) mountRenameEditor(session, edit);
         const { form } = edit.editor;
+        const cardBounds = card.getBoundingClientRect();
+        const detailsTop = viewMode === 'grid' ? name.nextElementSibling?.getBoundingClientRect().top : undefined;
+        const editorTop = Math.max(topEdge, cardBounds.top);
+        const editorBottom = Math.min(bounds.bottom, cardBounds.bottom, detailsTop ?? cardBounds.bottom);
+        const height = Math.min(editorBottom - editorTop, Math.max(28, label.height + 6));
+        const top = Math.max(editorTop, Math.min(editorBottom - height, label.top + (label.height - height) / 2));
         form.style.left = `${label.left}px`;
-        form.style.top = `${label.top}px`;
+        form.style.top = `${top}px`;
         form.style.width = `${label.width}px`;
-        form.style.height = `${label.height}px`;
+        form.style.height = `${height}px`;
         form.style.fontSize = getComputedStyle(name).fontSize;
-        form.toggleAttribute('data-error-above', bounds.bottom - label.bottom < 60);
+        form.toggleAttribute('data-error-above', bounds.bottom - top - height < 60);
     }
     for (const edit of session.mounted) {
         if (!visible.has(edit)) removeRenameEditor(session, edit);
@@ -4604,12 +4754,20 @@ let draggingOutsideApp = false;
 
 async function start() {
     try {
+        if (nativeConfig) {
+            void watchSystemTheme().catch(() => {});
+            window.sfmBridge.onIconThemeChanged(refreshNativeIcons)
+                .then(unlisten => { stopWatchingIconTheme = unlisten; }).catch(() => {});
+        }
         homePath = await invoke('home_directory');
         filesystemPath = await invoke('filesystem_root', { path: homePath });
         const isWindowsPath = path => /^(?:[A-Z]:[\\/]|\\\\)/i.test(path);
         const pollWindows = isWindowsPath(filesystemPath);
         const configError = await initializeConfig().then(() => null, error => error);
         if (configError) console.warn('Could not load settings', configError);
+        const recovery = nativeConfig && !secondaryWindow && !pollWindows
+            ? await invoke('recover_interrupted_deletes').catch(error => [`Could not check interrupted file operations: ${error?.message || String(error)}`])
+            : [];
         window.sfmBridge.onDevicesChanged(scheduleDeviceRefresh)
             .then(unlisten => { stopWatchingDevices = unlisten; })
             .catch(() => {});
@@ -4640,6 +4798,15 @@ async function start() {
         if (pollWindows) devicePollTimer = setInterval(scheduleDeviceRefresh, 10000);
         renderSidebar();
         restoreSession();
+        if (Array.isArray(recovery) && recovery.length) {
+            const list = document.getElementById('operation-recovery-messages');
+            for (const message of recovery) {
+                const item = document.createElement('li');
+                item.textContent = message;
+                list.append(item);
+            }
+            showHelpDialog('operation-recovery-dialog', document.activeElement);
+        }
         invoke('recent_supported').then(supported => {
             recentSupported = supported === true;
             renderSidebar();
@@ -5399,7 +5566,10 @@ function readNetworkProfiles() {
 
 function saveNetworkProfiles(profiles) {
     return new Promise((resolve, reject) => {
-        setConfigValue(networkProfilesKey, JSON.stringify(Object.fromEntries(profiles)), reject, resolve);
+        setConfigValue(networkProfilesKey, JSON.stringify(Object.fromEntries(profiles)), reject, () => {
+            renderDevices();
+            resolve();
+        });
     });
 }
 
@@ -5443,6 +5613,12 @@ function savedNetworkAddress(path) {
 
 const pendingSavedConnections = new Map();
 
+function savedNetworkEndpoint(address) {
+    const endpoint = providerURL(address);
+    return endpoint && endpoint.protocol !== 'mtp:' && (!windowsNetwork() || endpoint.protocol === 'smb:')
+        ? endpoint : null;
+}
+
 function connectSavedProfile(address) {
     if (pendingSavedConnections.has(address)) return pendingSavedConnections.get(address);
     const pending = invoke('connect_network', { address }).then(async path => {
@@ -5452,8 +5628,10 @@ function connectSavedProfile(address) {
     }).finally(() => {
         pendingSavedConnections.delete(address);
         renderSavedNetworkShares();
+        renderDevices();
     });
     pendingSavedConnections.set(address, pending);
+    renderDevices();
     return pending;
 }
 
@@ -5468,8 +5646,8 @@ function renderSavedNetworkShares() {
     const selected = list.contains(document.activeElement) ? document.activeElement.dataset.savedAddress : null;
     list.replaceChildren();
     for (const address of readNetworkProfiles().keys()) {
-        const endpoint = providerURL(address);
-        if (!endpoint || endpoint.protocol === 'mtp:' || (windowsNetwork() && endpoint.protocol !== 'smb:')) continue;
+        const endpoint = savedNetworkEndpoint(address);
+        if (!endpoint) continue;
         const row = document.createElement('li');
         const details = document.createElement('div');
         details.className = 'tauri-network-share-details';
@@ -5691,12 +5869,18 @@ async function loadNetworkBrowse() {
     }
 }
 
-function mountedNetworkLocation(endpoint) {
-    const mounted = devices.filter(device => {
-        if (device.kind !== 'network' || !device.mounted || !validBrowsePath(device.path)) return false;
-        const root = providerURL(windowsSmbInput(device.rootPath || '')) || providerURL(device.unmountId);
+function mountedNetworkDevices(endpoint) {
+    if (!endpoint) return [];
+    return devices.filter(device => {
+        if (device.kind !== 'network' || !device.mounted) return false;
+        const root = providerURL(windowsSmbInput(device.rootPath || '')) || providerURL(device.unmountId)
+            || providerURL(windowsSmbInput(device.path || ''));
         return root && networkEndpointMatches(root, endpoint);
     });
+}
+
+function mountedNetworkLocation(endpoint) {
+    const mounted = mountedNetworkDevices(endpoint).filter(device => validBrowsePath(device.path));
     return mounted.length === 1 || (windowsNetwork() && mounted.length > 0) ? mounted[0].path : null;
 }
 
@@ -5853,7 +6037,9 @@ settingsMenu.addEventListener('keydown', event => {
 });
 document.querySelector('.tauri-view-close').addEventListener('click', () => viewDialog.close());
 viewDialog.addEventListener('close', () => { updateActionButtons(); settingsButton.focus(); });
-systemTheme.addEventListener('change', () => { if (themePreference === 'system') applyViewPreferences(); });
+systemTheme.addEventListener('change', () => {
+    if (themePreference === 'system' && desktopColorScheme === null) applyTheme();
+});
 applyViewPreferences();
 
 main.addEventListener('scroll', () => {
@@ -5991,6 +6177,8 @@ window.addEventListener('pagehide', () => {
     clearInterval(devicePollTimer);
     void stopWatchingDevices?.().catch(() => {});
     void stopWatchingFileDrops?.().catch(() => {});
+    void stopWatchingSystemTheme?.().catch(() => {});
+    void stopWatchingIconTheme?.().catch(() => {});
     directoryWatch?.close();
 });
 applySidebarWidth();
@@ -6208,7 +6396,7 @@ for (const action of ['keyboard-shortcuts', 'about']) {
         showHelpDialog(action === 'about' ? 'about-dialog' : 'shortcuts-dialog', menu);
         if (action === 'about') {
             projectHomepageStatus.textContent = '';
-            document.getElementById('about-app-name').textContent = 'Electron File Manager';
+            document.getElementById('about-app-name').textContent = 'SFM';
             document.getElementById('about-app-version').textContent = 'Loading version…';
             document.getElementById('about-app-description').textContent = '';
             invoke('app_info').then(info => {

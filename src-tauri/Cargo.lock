@@ -769,35 +769,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d0881ea181b1df73ff77ffaaf9c7544ecc11e82fba9b5f27b262a3c73a332555"
 
 [[package]]
-name = "electron-file-manager-tauri"
-version = "2.2.0"
-dependencies = [
- "base64 0.23.1",
- "bzip2",
- "dirs",
- "flate2",
- "gdk-pixbuf",
- "gio",
- "gtk",
- "libc",
- "lzma-rust2",
- "percent-encoding",
- "png",
- "quick-xml",
- "rustix",
- "serde",
- "serde_json",
- "sevenz-rust2",
- "tar",
- "tauri",
- "tauri-build",
- "tempfile",
- "windows",
- "windows-sys 0.61.2",
- "zip",
-]
-
-[[package]]
 name = "embed-resource"
 version = "3.0.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3035,6 +3006,35 @@ dependencies = [
  "js-sys",
  "lzma-rust2",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "sfm"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "bzip2",
+ "dirs",
+ "flate2",
+ "gdk-pixbuf",
+ "gio",
+ "gtk",
+ "libc",
+ "lzma-rust2",
+ "percent-encoding",
+ "png",
+ "quick-xml",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sevenz-rust2",
+ "tar",
+ "tauri",
+ "tauri-build",
+ "tempfile",
+ "windows",
+ "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]

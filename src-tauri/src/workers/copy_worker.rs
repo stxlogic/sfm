@@ -19,6 +19,17 @@ static ACTIVE_WORKSPACES: Mutex<Vec<WorkspaceIdentity>> = Mutex::new(Vec::new())
 
 pub(super) struct ActiveWorkspace(WorkspaceIdentity);
 
+impl ActiveWorkspace {
+    pub(super) fn register(device: u64, inode: u64, name: OsString) -> Self {
+        let active = Self((device, inode, name));
+        ACTIVE_WORKSPACES
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(active.0.clone());
+        active
+    }
+}
+
 impl Drop for ActiveWorkspace {
     fn drop(&mut self) {
         ACTIVE_WORKSPACES
@@ -29,10 +40,10 @@ impl Drop for ActiveWorkspace {
 }
 
 pub(crate) fn is_active_workspace(path: &Path) -> bool {
-    let Some(name) = path
-        .file_name()
-        .filter(|name| name.as_encoded_bytes().starts_with(b".efm-copy-"))
-    else {
+    let Some(name) = path.file_name().filter(|name| {
+        let bytes = name.as_encoded_bytes();
+        bytes.starts_with(b".efm-copy-") || bytes.starts_with(b".efm-delete-")
+    }) else {
         return false;
     };
     let Some(parent) = path.parent().and_then(|parent| fs::metadata(parent).ok()) else {
@@ -95,7 +106,12 @@ pub(super) fn version(path: &Path) -> io::Result<String> {
     let stat = fs::symlink_metadata(path)?;
     Ok(format!(
         "{}:{}:{}:{}:{}:{}",
-        identity(path)?,
+        format_args!(
+            "{}:{}:{}",
+            stat.dev(),
+            stat.ino(),
+            stat.mode() & libc::S_IFMT
+        ),
         stat.len(),
         stat.mtime(),
         stat.mtime_nsec(),
@@ -125,7 +141,7 @@ fn exists(path: &Path) -> io::Result<bool> {
 
 // Fault injection belongs only to the test executable, never the application.
 #[cfg(test)]
-fn crash_checkpoint(stage: &str) {
+pub(super) fn crash_checkpoint(stage: &str) {
     if std::env::var("EFM_CRASH_STAGE").as_deref() == Ok(stage) {
         let root = std::env::var_os("EFM_CRASH_ROOT").expect("crash fixture root");
         fs::write(Path::new(&root).join("checkpoint"), stage).unwrap();
@@ -437,12 +453,8 @@ pub(super) fn create_workspace(destination: &Path) -> io::Result<(PathBuf, Activ
         let nonce = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
         let name = OsString::from(format!(".efm-copy-{}-{nonce}", std::process::id()));
         let workspace = destination.join(&name);
-        let active = ActiveWorkspace((parent.dev(), parent.ino(), name));
         // Register before creation so a concurrent refresh cannot see the staging folder.
-        ACTIVE_WORKSPACES
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .push(active.0.clone());
+        let active = ActiveWorkspace::register(parent.dev(), parent.ino(), name);
         match fs::DirBuilder::new().mode(0o700).create(&workspace) {
             Ok(()) => return Ok((workspace, active)),
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -1091,7 +1103,7 @@ fn copy_one(
                     #[cfg(test)]
                     crash_checkpoint("cleanup_entry_removed");
                 },
-                &|path| {
+                &|path, staged_source, kind| {
                     check_directories()?;
                     let relative = path.strip_prefix(&source).map_err(io::Error::other)?;
                     let item_target = if relative.as_os_str().is_empty() {
@@ -1100,20 +1112,36 @@ fn copy_one(
                         target.join(relative)
                     };
                     let expected_target = destination_versions.get(&item_target);
+                    let file = kind != rustix::fs::FileType::Directory;
+                    // Before isolation, a source file must still match its snapshot.
+                    // After isolation, compare the actual entry that will be removed.
+                    // Rename changes ctime, so capture a fresh version for that comparison.
                     if identity(&target)? != replacement_identity
-                        || versions.get(path) != Some(&version(path)?)
-                        || expected_target != Some(&version(&item_target)?)
-                        || !verify_entry(path, &item_target, flag)?
                         || expected_target != Some(&version(&item_target)?)
                     {
                         return Err(io::Error::other(
                             "Source or destination changed during move cleanup; source retained",
                         ));
                     }
+                    if file {
+                        let unchanged = if staged_source == path {
+                            versions.get(path) == Some(&version(path)?)
+                        } else {
+                            let source_version = version(staged_source)?;
+                            verify_entry(staged_source, &item_target, flag)?
+                                && source_version == version(staged_source)?
+                                && expected_target == Some(&version(&item_target)?)
+                        };
+                        if !unchanged {
+                            return Err(io::Error::other(
+                                "Source or destination changed during move cleanup; source retained",
+                            ));
+                        }
+                    }
                     Ok(())
                 },
             );
-            if removed.removed > 0 {
+            if removed.removed > 0 || !removed.failures.is_empty() {
                 review_sources.push(requested_source);
             }
             if removed.cancelled {
@@ -1707,7 +1735,37 @@ mod tests {
         };
         let root = std::path::PathBuf::from(root);
         let flag = AtomicBool::new(false);
-        if std::env::var("EFM_CRASH_ACTION").as_deref() == Ok("recover") {
+        let action = std::env::var("EFM_CRASH_ACTION").unwrap();
+        if matches!(action.as_str(), "isolate" | "recover-isolation") {
+            use super::super::delete_worker;
+            delete_worker::recovery::configure(&root.join("config"));
+            if action == "recover-isolation" {
+                let messages = delete_worker::recovery::recover().unwrap();
+                fs::write(
+                    root.join("recovered.json"),
+                    serde_json::to_vec(&messages).unwrap(),
+                )
+                .unwrap();
+                return;
+            }
+            let source = root.join("source");
+            if std::env::var("EFM_CRASH_MOVE").as_deref() == Ok("true") {
+                super::transfer(
+                    &[source.join("tree").to_str().unwrap().to_owned()],
+                    &root.join("destination"),
+                    &[],
+                    true,
+                    &flag,
+                    |_| {},
+                );
+            } else {
+                delete_worker::scan(&source, &["tree".into()], &flag, |_| {})
+                    .unwrap()
+                    .execute(&flag, |_, _| {});
+            }
+            return;
+        }
+        if action == "recover" {
             let messages = recover_directory(&root.join("destination"), &flag).unwrap();
             fs::write(
                 root.join("recovered.json"),
@@ -1749,6 +1807,15 @@ mod tests {
     }
 
     fn crash_process(root: &std::path::Path, stage: Option<&str>, recover: bool, moving: bool) {
+        run_crash_process(
+            root,
+            stage,
+            if recover { "recover" } else { "transfer" },
+            moving,
+        );
+    }
+
+    fn run_crash_process(root: &std::path::Path, stage: Option<&str>, action: &str, moving: bool) {
         use std::os::unix::process::ExitStatusExt;
         use std::process::{Command, Stdio};
         let marker = root.join("checkpoint");
@@ -1761,10 +1828,7 @@ mod tests {
                 "--nocapture",
             ])
             .env("EFM_CRASH_ROOT", root)
-            .env(
-                "EFM_CRASH_ACTION",
-                if recover { "recover" } else { "transfer" },
-            )
+            .env("EFM_CRASH_ACTION", action)
             .env("EFM_CRASH_MOVE", if moving { "true" } else { "false" })
             .env("EFM_CRASH_STAGE", stage.unwrap_or("none"))
             .stdout(Stdio::null())
@@ -1793,6 +1857,55 @@ mod tests {
                 panic!("Timed out waiting for crash checkpoint {stage:?}");
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn sigkill_after_isolation_recovers_nested_move_and_delete_entries() {
+        for moving in [false, true] {
+            for conflict in [false, true] {
+                let root = fixture("isolated-recovery");
+                let source = root.join("source/tree/nested");
+                fs::create_dir_all(&source).unwrap();
+                fs::create_dir_all(root.join("destination")).unwrap();
+                let original = source.join("selected");
+                fs::write(&original, b"selected contents").unwrap();
+                run_crash_process(&root, Some("delete_isolated"), "isolate", moving);
+                assert!(!original.exists());
+                if moving {
+                    assert_eq!(
+                        fs::read(root.join("destination/tree/nested/selected")).unwrap(),
+                        b"selected contents"
+                    );
+                }
+                if conflict {
+                    fs::write(&original, b"new occupant").unwrap();
+                    run_crash_process(&root, None, "recover-isolation", moving);
+                    assert_eq!(fs::read(&original).unwrap(), b"new occupant");
+                    let workspace = fs::read_dir(root.join("source"))
+                        .unwrap()
+                        .map(|entry| entry.unwrap().path())
+                        .find(|path| {
+                            path.file_name()
+                                .unwrap()
+                                .as_encoded_bytes()
+                                .starts_with(b".efm-delete-")
+                        })
+                        .unwrap();
+                    assert_eq!(
+                        fs::read(workspace.join("selected")).unwrap(),
+                        b"selected contents"
+                    );
+                    let report = fs::read_to_string(root.join("recovered.json")).unwrap();
+                    assert!(report.contains(workspace.to_str().unwrap()));
+                    fs::remove_file(&original).unwrap();
+                }
+                run_crash_process(&root, None, "recover-isolation", moving);
+                assert_eq!(fs::read(&original).unwrap(), b"selected contents");
+                run_crash_process(&root, None, "recover-isolation", moving);
+                assert_eq!(fs::read(root.join("recovered.json")).unwrap(), b"[]");
+                fs::remove_dir_all(root).unwrap();
+            }
         }
     }
 
@@ -1918,6 +2031,7 @@ mod tests {
             "destination",
             "destination-replaced",
             "destination-child-replaced",
+            "destination-replaced-after-last-file",
         ] {
             let root = fixture(mode);
             fs::create_dir_all(root.join("source/tree")).unwrap();
@@ -1932,7 +2046,14 @@ mod tests {
                 true,
                 &flag,
                 |count| {
-                    if count == 4 {
+                    if count == 5 && mode == "destination-replaced-after-last-file" {
+                        let target = root.join("destination/tree");
+                        fs::rename(&target, root.join("previous-tree")).unwrap();
+                        fs::create_dir(&target).unwrap();
+                        fs::write(target.join("a"), "a").unwrap();
+                        fs::write(target.join("b"), "b").unwrap();
+                    }
+                    if count == 4 && mode != "destination-replaced-after-last-file" {
                         if mode == "cancel" {
                             flag.store(true, Ordering::Release);
                         } else if mode == "destination-replaced" {
@@ -1970,7 +2091,10 @@ mod tests {
                 result.review_sources,
                 vec![root.join("source/tree").to_str().unwrap().to_owned()]
             );
-            assert_eq!(fs::read_dir(root.join("source/tree")).unwrap().count(), 1);
+            assert_eq!(
+                fs::read_dir(root.join("source/tree")).unwrap().count(),
+                usize::from(mode != "destination-replaced-after-last-file")
+            );
             assert_eq!(
                 fs::read_dir(root.join("destination/tree")).unwrap().count(),
                 2

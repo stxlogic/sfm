@@ -16,6 +16,8 @@ pub mod image_preview;
 #[cfg(target_os = "linux")]
 mod video_preview;
 pub mod search;
+#[cfg(target_os = "linux")]
+pub mod system_theme;
 
 pub mod config;
 

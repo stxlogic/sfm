@@ -10,6 +10,8 @@ pub struct Device {
     mounted: bool,
     mount_id: Option<String>,
     unmount_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eject_id: Option<String>,
 }
 
 #[cfg(windows)]
@@ -80,6 +82,7 @@ impl Device {
             mounted: true,
             mount_id: None,
             unmount_id,
+            eject_id: None,
         }
     }
 
@@ -272,10 +275,12 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
             mounted: true,
             mount_id: None,
             unmount_id: unmount_id(&mount),
+            eject_id: (kind == "disk").then(|| mount_eject_id(&mount)).flatten(),
         });
     }
     for volume in monitor.volumes().into_iter().take(128) {
-        if volume.get_mount().is_some() || !volume.can_mount() {
+        let eject_id = volume_eject_id(&volume);
+        if volume.get_mount().is_some() || (!volume.can_mount() && eject_id.is_none()) {
             continue;
         }
         let phone = volume
@@ -287,8 +292,12 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
             root_path: None,
             kind: if phone { "phone" } else { "disk" },
             mounted: false,
-            mount_id: local_volume_id(&volume),
+            mount_id: volume
+                .can_mount()
+                .then(|| local_volume_id(&volume))
+                .flatten(),
             unmount_id: None,
+            eject_id,
         });
     }
     devices.sort_by_key(|device| device.name.to_lowercase());
@@ -311,6 +320,122 @@ fn unmount_id(mount: &gio::Mount) -> Option<String> {
         && !mount.is_shadowed()
         && root.path().as_deref() != Some(std::path::Path::new("/")))
     .then(|| root.uri().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_eject_id(mount: &gio::Mount) -> Option<String> {
+    use gio::prelude::*;
+    let root = mount.root();
+    let path = root.path()?;
+    (root.has_uri_scheme("file")
+        && !mount.is_shadowed()
+        && path != std::path::Path::new("/")
+        && can_remove_device(mount.can_eject(), mount.drive().as_ref()))
+    .then(|| root.uri().to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn can_remove_device(can_eject: bool, drive: Option<&gio::Drive>) -> bool {
+    use gio::prelude::*;
+    if let Some(drive) = drive {
+        if drive.volumes().iter().any(|volume| {
+            volume.get_mount().is_some_and(|mount| {
+                mount.root().path().as_deref() == Some(std::path::Path::new("/"))
+            })
+        }) {
+            return false;
+        }
+        can_eject || drive.can_eject() || can_power_off(drive)
+    } else {
+        can_eject
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn can_power_off(drive: &gio::Drive) -> bool {
+    use gio::prelude::*;
+    drive.can_stop() && drive.start_stop_type() == gio::DriveStartStopType::Shutdown
+}
+
+#[cfg(target_os = "linux")]
+fn volume_eject_id(volume: &gio::Volume) -> Option<String> {
+    use gio::prelude::*;
+    if volume.get_mount().is_some()
+        || !can_remove_device(volume.can_eject(), volume.drive().as_ref())
+        || volume
+            .activation_root()
+            .is_some_and(|root| !root.has_uri_scheme("file"))
+    {
+        return None;
+    }
+    local_volume_id(volume)
+}
+
+#[cfg(target_os = "linux")]
+pub fn eject_device(
+    id: &str,
+    parent: &impl gtk::prelude::IsA<gtk::Window>,
+    finish: impl FnOnce(Result<(), String>) + 'static,
+) {
+    use gio::prelude::*;
+
+    let operation = gtk::MountOperation::new(Some(parent));
+    let done = move |result: Result<(), gio::glib::Error>| {
+        finish(result.map_err(|error| error.message().to_string()))
+    };
+    let (mounts, volumes) = VOLUME_MONITOR.with(|monitor| {
+        (
+            monitor
+                .mounts()
+                .into_iter()
+                .filter(|mount| mount_eject_id(mount).as_deref() == Some(id))
+                .collect::<Vec<_>>(),
+            monitor
+                .volumes()
+                .into_iter()
+                .filter(|volume| volume_eject_id(volume).as_deref() == Some(id))
+                .collect::<Vec<_>>(),
+        )
+    });
+    let drive = match (mounts.as_slice(), volumes.as_slice()) {
+        ([mount], []) if mount.can_eject() => {
+            return mount.eject_with_operation(
+                gio::MountUnmountFlags::NONE,
+                Some(&operation),
+                gio::Cancellable::NONE,
+                done,
+            )
+        }
+        ([], [volume]) if volume.can_eject() => {
+            return volume.eject_with_operation(
+                gio::MountUnmountFlags::NONE,
+                Some(&operation),
+                gio::Cancellable::NONE,
+                done,
+            )
+        }
+        ([mount], []) => mount.drive(),
+        ([], [volume]) => volume.drive(),
+        _ => None,
+    };
+    match drive {
+        Some(drive) if drive.can_eject() => drive.eject_with_operation(
+            gio::MountUnmountFlags::NONE,
+            Some(&operation),
+            gio::Cancellable::NONE,
+            done,
+        ),
+        Some(drive) if can_power_off(&drive) => drive.stop(
+            gio::MountUnmountFlags::NONE,
+            Some(&operation),
+            gio::Cancellable::NONE,
+            done,
+        ),
+        _ => done(Err(gio::glib::Error::new(
+            gio::IOErrorEnum::NotFound,
+            "This device is no longer available to eject.",
+        ))),
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -504,6 +629,7 @@ pub fn discover() -> Result<Vec<Device>, String> {
                     mounted: true,
                     mount_id: None,
                     unmount_id: None,
+                    eject_id: None,
                 })
             }),
     );

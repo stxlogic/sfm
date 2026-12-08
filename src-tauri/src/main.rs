@@ -127,6 +127,20 @@ fn validate_local_path(path: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+fn validate_launch_path(path: &str) -> Result<(), String> {
+    validate_local_path(path)?;
+    #[cfg(windows)]
+    windows_paths::validate_filesystem_path(Path::new(path)).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+fn validate_application_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 4096 || id.chars().any(char::is_control) {
+        return Err("Invalid application identifier".to_owned());
+    }
+    Ok(())
+}
 /**
  * Validates if the given entry name is a valid single file or folder name.
  *
@@ -148,17 +162,30 @@ fn validate_entry_name(name: &str) -> Result<(), String> {
     }
     #[cfg(windows)]
     {
-        let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
+        let stem = name
+            .split('.')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(' ')
+            .to_ascii_uppercase();
+        let serial_device = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"))
+            .is_some_and(|suffix| {
+                matches!(
+                    suffix,
+                    "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                )
+            });
         if name.ends_with(['.', ' '])
             || name
                 .chars()
                 .any(|character| character.is_control() || "<>:\"/\\|?*".contains(character))
-            || [
-                "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-                "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8",
-                "LPT9",
-            ]
-            .contains(&stem.as_str())
+            || matches!(
+                stem.as_str(),
+                "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+            )
+            || serial_device
         {
             return Err("Invalid Windows file or folder name".to_owned());
         }
@@ -1298,7 +1325,7 @@ async fn system_file_icon(
     extension: Option<String>,
 ) -> Result<Option<String>, String> {
     validate_caller(&window)?;
-    #[cfg(not(windows))]
+    #[cfg(not(any(target_os = "linux", windows)))]
     let _ = extension;
     #[cfg(any(target_os = "linux", windows))]
     if !common::icon_manager::valid_content_type(&content_type) {
@@ -1306,6 +1333,12 @@ async fn system_file_icon(
     }
     #[cfg(target_os = "linux")]
     {
+        let content_type = if !is_directory && content_type == "application/octet-stream" {
+            common::icon_manager::content_type_for_extension(extension.as_deref())
+                .unwrap_or(content_type)
+        } else {
+            content_type
+        };
         let Some(permit) = common::icon_manager::IconPermit::acquire() else {
             return Ok(None);
         };
@@ -1467,6 +1500,30 @@ async fn run_device_operation<T: Send + 'static>(
 }
 
 #[tauri::command]
+fn system_color_scheme(window: WebviewWindow) -> Result<Option<&'static str>, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    {
+        Ok(common::system_theme::preference())
+    }
+    #[cfg(not(target_os = "linux"))]
+    Ok(None)
+}
+
+#[tauri::command]
+async fn recover_interrupted_deletes(window: WebviewWindow) -> Result<Vec<String>, String> {
+    validate_caller(&window)?;
+    #[cfg(target_os = "linux")]
+    if window.label() == "main" {
+        return tauri::async_runtime::spawn_blocking(delete_worker::recovery::recover)
+            .await
+            .map_err(|error| error.to_string())?
+            .map_err(|error| error.to_string());
+    }
+    Ok(Vec::new())
+}
+
+#[tauri::command]
 async fn mount_device(window: WebviewWindow, id: String) -> Result<String, String> {
     validate_caller(&window)?;
     validate_device_id(&id)?;
@@ -1493,6 +1550,24 @@ fn validate_device_id(id: &str) -> Result<(), String> {
         return Err("Invalid device identity.".to_owned());
     }
     Ok(())
+}
+
+#[tauri::command]
+async fn eject_device(window: WebviewWindow, id: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_device_id(&id)?;
+    #[cfg(target_os = "linux")]
+    {
+        run_device_operation(window, move |parent, sender, permit| {
+            common::devices::eject_device(&id, &parent, move |result| {
+                let _permit = permit;
+                let _ = sender.try_send(result);
+            });
+        })
+        .await
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Ejecting devices from Tauri is currently available on Linux.".to_owned())
 }
 
 #[tauri::command]
@@ -1959,7 +2034,7 @@ async fn resolve_mounted_location(
 #[tauri::command]
 async fn open_entry(window: WebviewWindow, path: String) -> Result<(), String> {
     validate_caller(&window)?;
-    validate_local_path(&path)?;
+    validate_launch_path(&path)?;
     #[cfg(target_os = "linux")]
     {
         tauri::async_runtime::spawn_blocking(move || {
@@ -2043,7 +2118,10 @@ async fn open_with(
     app_id: Option<String>,
 ) -> Result<Option<Vec<AssociatedApp>>, String> {
     validate_caller(&window)?;
-    validate_local_path(&path)?;
+    validate_launch_path(&path)?;
+    if let Some(id) = app_id.as_deref() {
+        validate_application_id(id)?;
+    }
     #[cfg(target_os = "linux")]
     {
         tauri::async_runtime::spawn_blocking(move || {
@@ -2055,7 +2133,8 @@ async fn open_with(
             let mut choices = Vec::new();
             for app in gio::AppInfo::all_for_type(&content_type) {
                 let Some(id) = app.id() else { continue };
-                if !app.should_show()
+                if validate_application_id(&id).is_err()
+                    || !app.should_show()
                     || !(app.supports_files() || app.supports_uris())
                     || !seen.insert(id.to_string())
                 {
@@ -2097,7 +2176,7 @@ async fn open_with(
 #[tauri::command]
 async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), String> {
     validate_caller(&window)?;
-    validate_local_path(&path)?;
+    validate_launch_path(&path)?;
     #[cfg(target_os = "linux")]
     {
         let target = path.clone();
@@ -2238,7 +2317,7 @@ async fn launch_folder_tool(
     analyze: bool,
 ) -> Result<(), String> {
     validate_caller(&window)?;
-    validate_local_path(&path)?;
+    validate_launch_path(&path)?;
     #[cfg(target_os = "linux")]
     {
         tauri::async_runtime::spawn_blocking(move || {
@@ -2342,15 +2421,18 @@ async fn launch_folder_tool(
             return Err("Disk Usage Analyzer is unavailable on Windows".into());
         }
         tauri::async_runtime::spawn_blocking(move || {
-            use std::os::windows::process::CommandExt;
+            use std::os::windows::{ffi::OsStringExt, process::CommandExt};
+            use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
-            let system = std::env::var_os("SystemRoot")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute())
-                .ok_or("Windows system folder unavailable")?;
-            let mut terminal = std::process::Command::new(
-                system.join("System32/WindowsPowerShell/v1.0/powershell.exe"),
-            );
+            let mut system = vec![0; 32_768];
+            let length =
+                unsafe { GetSystemDirectoryW(system.as_mut_ptr(), system.len() as u32) } as usize;
+            if length == 0 || length >= system.len() {
+                return Err("Windows system folder unavailable".into());
+            }
+            let system = PathBuf::from(std::ffi::OsString::from_wide(&system[..length]));
+            let mut terminal =
+                std::process::Command::new(system.join("WindowsPowerShell/v1.0/powershell.exe"));
             terminal
                 .args(["-NoLogo", "-NoProfile"])
                 .current_dir(&path)
@@ -2938,6 +3020,8 @@ fn save_config(
 struct WindowSize {
     width: u32,
     height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    position: Option<(i32, i32)>,
 }
 
 impl WindowSize {
@@ -2946,7 +3030,11 @@ impl WindowSize {
     }
 
     fn from_dimensions(width: u32, height: u32) -> Option<Self> {
-        let size = Self { width, height };
+        let size = Self {
+            width,
+            height,
+            position: None,
+        };
         size.valid().then_some(size)
     }
 
@@ -2958,8 +3046,14 @@ impl WindowSize {
         {
             return None;
         }
-        let size = physical.to_logical::<u32>(window.scale_factor().ok()?);
-        Self::from_dimensions(size.width, size.height)
+        let scale = window.scale_factor().ok()?;
+        let size = physical.to_logical::<u32>(scale);
+        let mut geometry = Self::from_dimensions(size.width, size.height)?;
+        geometry.position = window.outer_position().ok().map(|position| {
+            let position = position.to_logical::<i32>(scale);
+            (position.x, position.y)
+        });
+        Some(geometry)
     }
 
     #[cfg(target_os = "linux")]
@@ -2981,7 +3075,11 @@ impl WindowSize {
         } else {
             (native.width(), native.height())
         };
-        Self::from_dimensions(width.try_into().ok()?, height.try_into().ok()?)
+        let mut geometry = Self::from_dimensions(width.try_into().ok()?, height.try_into().ok()?)?;
+        if native.display().type_().name() == "GdkX11Display" {
+            geometry.position = Some(window.position());
+        }
+        Some(geometry)
     }
 
     fn read(path: &Path) -> Option<Self> {
@@ -2993,8 +3091,12 @@ impl WindowSize {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
+        let geometry = Self {
+            position: self.position.or_else(|| Self::read(path)?.position),
+            ..self
+        };
         let temporary = path.with_extension(format!("{}.tmp", std::process::id()));
-        let result = std::fs::write(&temporary, serde_json::to_vec(&self)?)
+        let result = std::fs::write(&temporary, serde_json::to_vec(&geometry)?)
             .and_then(|()| std::fs::rename(&temporary, path));
         if result.is_err() {
             let _ = std::fs::remove_file(temporary);
@@ -3021,32 +3123,47 @@ fn build_file_window(
         .cloned()
         .ok_or_else(|| std::io::Error::other("Missing main window configuration"))?;
     config.label = label.to_owned();
-    let monitor = source
-        .and_then(|(window, _)| window.current_monitor().ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten());
-    if let Some(saved) = app
+    let saved = app
         .path()
         .app_config_dir()
         .ok()
-        .and_then(|dir| WindowSize::read(&dir.join("window-size.json")))
-    {
+        .and_then(|dir| WindowSize::read(&dir.join("window-size.json")));
+    if let Some(saved) = saved {
         config.width = f64::from(saved.width);
         config.height = f64::from(saved.height);
     }
+    let saved_position = saved
+        .and_then(|geometry| geometry.position)
+        .filter(|_| source.is_none());
+    let saved_monitor = saved_position.and_then(|(x, y)| {
+        app.available_monitors().ok()?.into_iter().find(|monitor| {
+            let area = monitor.work_area();
+            let start = area.position.to_logical::<f64>(monitor.scale_factor());
+            let size = area.size.to_logical::<f64>(monitor.scale_factor());
+            (start.x..start.x + size.width).contains(&f64::from(x))
+                && (start.y..start.y + size.height).contains(&f64::from(y))
+        })
+    });
+    let monitor = saved_monitor
+        .or_else(|| source.and_then(|(window, _)| window.current_monitor().ok().flatten()))
+        .or_else(|| app.primary_monitor().ok().flatten());
     if let Some(monitor) = monitor {
         let work_area = monitor.work_area();
         let scale = monitor.scale_factor();
         let available = work_area.size.to_logical::<f64>(scale);
         config.width = config.width.min(available.width);
         config.height = config.height.min(available.height);
-        if let Some(position) = source.and_then(|(window, _)| window.outer_position().ok()) {
-            let position = position.to_logical::<f64>(scale);
+        let position = source
+            .and_then(|(window, _)| window.outer_position().ok())
+            .map(|position| {
+                let position = position.to_logical::<f64>(scale);
+                (position.x + 30.0, position.y + 30.0)
+            })
+            .or_else(|| saved_position.map(|(x, y)| (f64::from(x), f64::from(y))));
+        if let Some((x, y)) = position {
             let start = work_area.position.to_logical::<f64>(scale);
-            config.x = Some(
-                (position.x + 30.0)
-                    .clamp(start.x, start.x + (available.width - config.width).max(0.0)),
-            );
-            config.y = Some((position.y + 30.0).clamp(
+            config.x = Some(x.clamp(start.x, start.x + (available.width - config.width).max(0.0)));
+            config.y = Some(y.clamp(
                 start.y,
                 start.y + (available.height - config.height).max(0.0),
             ));
@@ -3237,6 +3354,16 @@ fn file_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
     };
     match event {
         #[cfg(not(target_os = "linux"))]
+        tauri::WindowEvent::Moved(_) if window.label() == "main" => {
+            if let Some(size) = window
+                .inner_size()
+                .ok()
+                .and_then(|physical| WindowSize::from_resize(window, physical))
+            {
+                *state.normal_size.lock().unwrap() = Some(size);
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         tauri::WindowEvent::Resized(physical) => {
             if let Some(size) = WindowSize::from_resize(window, *physical) {
                 *state.normal_size.lock().unwrap() = Some(size);
@@ -3273,7 +3400,7 @@ fn file_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 let size = size.or(*state.normal_size.lock().unwrap());
                 if let (Some(size), Ok(config_dir)) = (size, window.path().app_config_dir()) {
                     if let Err(error) = size.save(&config_dir.join("window-size.json")) {
-                        eprintln!("Could not save window size: {error}");
+                        eprintln!("Could not save window geometry: {error}");
                     }
                 }
             }
@@ -3298,6 +3425,13 @@ fn file_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
 fn main() {
     #[cfg(target_os = "linux")]
     {
+        // Match the desktop launcher when the binary is run directly.
+        // Native Wayland does not let applications position top-level windows.
+        if std::env::var_os("GDK_BACKEND").is_none()
+            && std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+        {
+            std::env::set_var("GDK_BACKEND", "x11");
+        }
         let x11 = std::env::var_os("GDK_BACKEND").map_or_else(
             || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|session| session == "x11"),
             |backend| backend == "x11",
@@ -3324,13 +3458,21 @@ fn main() {
         .manage(FileWindows::default())
         .on_window_event(file_window_event)
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            delete_worker::recovery::configure(&app.path().app_config_dir()?);
+            #[cfg(target_os = "linux")]
+            common::system_theme::watch(app.handle());
             create_file_window(app.handle(), "main", None).map_err(std::io::Error::other)?;
             #[cfg(target_os = "linux")]
-            common::devices::watch_changes(app.handle());
+            {
+                common::devices::watch_changes(app.handle());
+                common::icon_manager::watch_theme(app.handle());
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
+            system_color_scheme,
             open_project_homepage,
             drag_files_out,
             load_config,
@@ -3342,6 +3484,8 @@ fn main() {
             device_disk_space,
             mount_device,
             unmount_device,
+            eject_device,
+            recover_interrupted_deletes,
             list_directory,
             list_recent,
             load_recent_entry,
@@ -3464,6 +3608,27 @@ mod security_tests {
     };
 
     #[test]
+    fn window_geometry_reads_existing_size_only_profiles() {
+        let mut geometry: super::WindowSize =
+            serde_json::from_str(r#"{"width":1200,"height":800}"#).unwrap();
+        assert!(geometry.valid());
+        assert_eq!(geometry.position, None);
+        geometry.position = Some((-120, 80));
+        let saved = serde_json::to_vec(&geometry).unwrap();
+        let restored: super::WindowSize = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.position, Some((-120, 80)));
+
+        let path =
+            std::env::temp_dir().join(format!("sfm-window-geometry-{}.json", std::process::id()));
+        restored.save(&path).unwrap();
+        super::WindowSize::from_dimensions(900, 650).unwrap().save(&path).unwrap();
+        let resized = super::WindowSize::read(&path).unwrap();
+        assert_eq!((resized.width, resized.height), (900, 650));
+        assert_eq!(resized.position, Some((-120, 80)));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn close_requests_cancel_and_wait_for_the_active_delete() {
         use super::{Arc, AtomicBool, DeleteJobs, Ordering};
         let jobs = DeleteJobs::default();
@@ -3571,6 +3736,20 @@ mod security_tests {
     }
 
     #[test]
+    fn launch_ids_are_bounded_and_remain_literal() {
+        for id in [
+            "example.desktop",
+            "app name;$(literal)",
+            r"C:\Program Files\App\app.exe",
+        ] {
+            assert!(super::validate_application_id(id).is_ok());
+        }
+        for id in ["", "app\0.exe", "app\n.exe", &"x".repeat(4097)] {
+            assert!(super::validate_application_id(id).is_err());
+        }
+    }
+
+    #[test]
     fn entry_names_cannot_escape_their_parent() {
         for value in ["", ".", "..", "a/b", "a/", "/absolute", "\0"] {
             assert!(validate_entry_name(value).is_err(), "{value:?}");
@@ -3579,7 +3758,17 @@ mod security_tests {
             assert!(validate_entry_name(value).is_ok(), "{value:?}");
         }
         #[cfg(windows)]
-        for value in ["a\\b", "CON", "nul.txt", "name:stream", "name.", "name "] {
+        for value in [
+            "a\\b",
+            "CON",
+            "nul.txt",
+            "name:stream",
+            "name.",
+            "name ",
+            "CONOUT$",
+            "COM¹.txt",
+            "LPT2 .txt",
+        ] {
             assert!(validate_entry_name(value).is_err(), "{value:?}");
         }
     }

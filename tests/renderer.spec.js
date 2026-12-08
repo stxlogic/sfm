@@ -414,7 +414,7 @@ test('delete completion does not change a newer navigation', async ({ page }) =>
     await expect(page.locator('.location')).toHaveValue('/new');
 });
 
-test('bridge rejects unsupported commands and CSP blocks inline scripts', async ({ page }) => {
+test('bridge rejects unsupported commands and CSP blocks inline scripts and blob images', async ({ page }) => {
     await page.addInitScript(() => {
         window.__TAURI__ = { core: { invoke: async command => {
             if (command === 'home_directory') return '/home/test';
@@ -438,8 +438,14 @@ test('bridge rejects unsupported commands and CSP blocks inline scripts', async 
         const script = document.createElement('script');
         script.textContent = 'window.inlineScriptRan = true';
         document.body.append(script);
+        const image = new Image();
+        const url = URL.createObjectURL(new Blob(['image'], { type: 'image/png' }));
+        image.addEventListener('error', () => URL.revokeObjectURL(url), { once: true });
+        image.src = url;
+        document.body.append(image);
     });
     await expect.poll(() => page.evaluate(() => window.policyViolations)).toContain('script-src-elem');
+    await expect.poll(() => page.evaluate(() => window.policyViolations)).toContain('img-src');
     expect(await page.evaluate(() => window.inlineScriptRan)).toBeUndefined();
 });
 
@@ -741,6 +747,69 @@ test('native icons are deduplicated and detached cards ignore late replies', asy
     await expect(page.locator('.tauri-entry-name')).toHaveText('Current');
     await expect(page.locator('.tauri-entry-icon')).toHaveAttribute('src', 'icons/file.png');
     expect(await page.evaluate(() => window.iconCalls.length)).toBe(1);
+});
+
+test('icon theme changes refresh visible icons and ignore previous theme replies', async ({ page }) => {
+    const origin = 'http://127.0.0.1:4173';
+    const oldIcon = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lO8AAAAASUVORK5CYII=';
+    await page.route(`${origin}/**`, route => route.fulfill({
+        path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
+    }));
+    await page.addInitScript(() => {
+        const callbacks = new Map();
+        window.iconRequests = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'load_config') return {
+                'sfm.workspace.v1': JSON.stringify([
+                    { name: 'Pinned folder', path: '/home/test/folder', isDirectory: true },
+                    { name: 'Pinned song', path: '/home/test/song', isDirectory: false, contentType: 'audio/mpeg' },
+                    { name: 'Quarterly report', path: '/home/test/report.pdf', isDirectory: false }
+                ])
+            };
+            if (command === 'list_directory') return { entries: [
+                { name: 'Folder', path: '/home/test/folder', isDirectory: true },
+                { name: 'Song', path: '/home/test/song', contentType: 'audio/mpeg' }
+            ], failures: [] };
+            if (command === 'system_file_icon' && args.extension === 'pdf') {
+                return window.legacyPdfIcon;
+            }
+            if (command === 'system_file_icon') return new Promise(resolve => {
+                window.iconRequests.push({ type: args.contentType, resolve });
+            });
+            if (command === 'plugin:event|listen' && args.event === 'icon-theme-changed') {
+                window.changeIconTheme = () => callbacks.get(args.handler)({ payload: null });
+            }
+            return [];
+        } } };
+        window.__TAURI_INTERNALS__.transformCallback = callback => {
+            const id = callbacks.size + 1;
+            callbacks.set(id, callback);
+            return id;
+        };
+    });
+    await page.addInitScript(icon => { window.legacyPdfIcon = icon; }, previewPng);
+    await page.goto(`${origin}/renderer/index.html`);
+    const folder = page.getByRole('button', { name: 'Folder', exact: true });
+    const song = page.getByRole('button', { name: 'Song', exact: true });
+    await folder.click();
+    await expect.poll(() => page.evaluate(() => window.iconRequests.length)).toBe(2);
+    await page.evaluate(icon => window.iconRequests.find(request => request.type === 'audio/mpeg').resolve(icon), oldIcon);
+    await expect(song.locator('.tauri-entry-icon')).toHaveAttribute('src', oldIcon);
+    await page.evaluate(() => window.changeIconTheme());
+    await expect.poll(() => page.evaluate(() => window.iconRequests.length)).toBe(4);
+    await page.evaluate(icon => window.iconRequests.slice(2).forEach(request => request.resolve(icon)), previewPng);
+    await page.evaluate(icon => window.iconRequests.find(request => request.type === 'inode/directory').resolve(icon), oldIcon);
+    await expect(folder.locator('.tauri-entry-icon')).toHaveAttribute('src', previewPng);
+    await expect(song.locator('.tauri-entry-icon')).toHaveAttribute('src', previewPng);
+    await expect(page.getByRole('button', { name: 'Pinned folder' }).locator('.tauri-entry-icon'))
+        .toHaveAttribute('src', previewPng);
+    await expect(page.getByRole('button', { name: 'Pinned song' }).locator('.tauri-entry-icon'))
+        .toHaveAttribute('src', previewPng);
+    await expect(page.getByRole('button', { name: 'Quarterly report' }).locator('.tauri-entry-icon'))
+        .toHaveAttribute('src', previewPng);
+    await expect(folder).toHaveAttribute('aria-pressed', 'true');
 });
 
 test('sidebar uses platform folder paths and marks unported views unavailable', async ({ page }) => {
@@ -1133,6 +1202,14 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await expect(network).toContainText('No connected shares');
     const type = network.getByLabel('Connection Type');
     const server = network.getByLabel('Server Address');
+    for (const colorScheme of ['light', 'dark']) {
+        await page.emulateMedia({ colorScheme });
+        await expect(page.locator('html')).toHaveClass(new RegExp(`theme-${colorScheme}`));
+        const background = await server.evaluate(field => getComputedStyle(field).backgroundColor);
+        await expect(type).toHaveCSS('background-color', background);
+        await expect(network.getByLabel('Username (optional)')).toHaveCSS('background-color', background);
+        await expect(network.getByLabel('Password (optional)')).toHaveCSS('background-color', background);
+    }
     await page.setViewportSize({ width: 1440, height: 800 });
     expect((await network.boundingBox()).width).toBeGreaterThan(1000);
     const wideType = await type.boundingBox();
@@ -1346,78 +1423,82 @@ test('disk-usage bars follow the Electron color thresholds', async ({ page }) =>
     await expect(page.getByRole('button', { name: 'File System' }).locator('progress')).toBeHidden();
 });
 
-test('unmounting a device invalidates mounted tabs and drops a delayed subfolder listing', async ({ page }) => {
-    await page.addInitScript(() => {
-        window.deviceRows = [
-            { name: 'USB', path: '/media/usb', mounted: true, unmountId: 'file:///media/usb' },
-            { name: 'Other USB', path: '/media/usb2', mounted: true }
-        ];
-        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
-            if (command === 'home_directory') return '/home/test';
-            if (command === 'filesystem_root') return '/';
-            if (command === 'list_devices') return window.deviceRows;
-            if (command === 'unmount_device') {
-                if (args.id !== 'file:///media/usb') throw new Error('Wrong device identity.');
-                return new Promise((resolve, reject) => {
-                    window.failUnmount = () => reject(new Error('Device is busy.'));
-                    window.finishUnmount = () => {
-                        window.deviceRows = window.deviceRows.filter(device => device.name !== 'USB');
-                        resolve();
+for (const action of ['Unmount', 'Eject']) {
+    test(`${action} invalidates mounted tabs and drops a delayed subfolder listing`, async ({ page }) => {
+        await page.addInitScript(action => {
+            window.deviceRows = [
+                { name: 'USB', path: '/media/usb', mounted: true, unmountId: 'file:///media/usb', ejectId: 'file:///media/usb' },
+                { name: 'Other USB', path: '/media/usb2', mounted: true },
+                { name: 'Optical', kind: 'disk', mounted: false, ejectId: '/dev/sr0:media' }
+            ];
+            window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+                if (command === 'home_directory') return '/home/test';
+                if (command === 'filesystem_root') return '/';
+                if (command === 'list_devices') return window.deviceRows;
+                if (command === `${action.toLowerCase()}_device`) {
+                    if (args.id !== 'file:///media/usb') throw new Error('Wrong device identity.');
+                    return new Promise((resolve, reject) => {
+                        window.failUnmount = () => reject(new Error('Device is busy.'));
+                        window.finishUnmount = () => {
+                            window.deviceRows = window.deviceRows.filter(device => device.name !== 'USB');
+                            resolve();
+                        };
+                    });
+                }
+                if (command === 'list_directory') {
+                    if (args.path === '/media/usb') return {
+                        entries: [{ name: 'Sub', path: '/media/usb/sub', isDirectory: true }], failures: []
                     };
-                });
-            }
-            if (command === 'list_directory') {
-                if (args.path === '/media/usb') return {
-                    entries: [{ name: 'Sub', path: '/media/usb/sub', isDirectory: true }], failures: []
-                };
-                if (args.path === '/media/usb/sub') return new Promise(resolve => { window.finishUsbList = resolve; });
-                return { entries: [], failures: [] };
-            }
-            return null;
-        } } };
+                    if (args.path === '/media/usb/sub') return new Promise(resolve => { window.finishUsbList = resolve; });
+                    return { entries: [], failures: [] };
+                }
+                return null;
+            } } };
+        }, action);
+        await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+        const devices = page.getByRole('group', { name: 'Devices' });
+        await devices.getByRole('button', { name: 'USB', exact: true }).click();
+        await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
+        await page.keyboard.press('Control+t');
+        await page.locator('.tauri-entry-name').click();
+        await expect.poll(() => page.evaluate(() => typeof window.finishUsbList)).toBe('function');
+        await page.keyboard.press('Control+Shift+Tab');
+        await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
+        const unmount = devices.getByRole('button', { name: `${action} USB`, exact: true });
+        await expect(devices.getByRole('button', { name: `${action} Other USB` })).toHaveCount(0);
+        await expect(devices.getByRole('button', { name: 'Eject Optical' })).toBeEnabled();
+        await unmount.focus();
+        await unmount.press('Enter');
+        await expect(devices.getByRole('button', { name: `${action}ing USB…` })).toBeDisabled();
+        await page.evaluate(() => window.failUnmount());
+        await expect(page.locator('.footer .msg')).toHaveText(`Could not ${action.toLowerCase()} USB: Device is busy.`);
+        await unmount.click();
+        await expect(devices.getByRole('button', { name: `${action}ing USB…` })).toBeDisabled();
+        await page.evaluate(() => window.finishUnmount());
+        await expect(unmount).toHaveCount(0);
+        const unavailable = page.getByRole('heading', { name: 'Device unavailable' });
+        await expect(unavailable).toBeVisible();
+        await expect(page.locator('.tauri-entry')).toHaveCount(0);
+        await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled();
+        await page.evaluate(() => window.finishUsbList({
+            entries: [{ name: 'Stale.txt', path: '/media/usb/sub/Stale.txt' }], failures: []
+        }));
+        await page.keyboard.press('Control+Tab');
+        await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/media/usb/sub');
+        await expect(unavailable).toBeVisible();
+        await expect(page.locator('.tauri-entry')).toHaveCount(0);
+        await devices.getByRole('button', { name: 'Other USB', exact: true }).click();
+        await expect(page.getByRole('heading', { name: 'This folder is empty' })).toBeVisible();
+        await page.evaluate(() => {
+            window.deviceRows = [...window.deviceRows, { name: 'USB', path: '/media/usb', mounted: true }];
+            window.dispatchEvent(new Event('focus'));
+        });
+        await expect(devices.getByRole('button', { name: 'USB', exact: true })).toBeVisible();
+        await page.keyboard.press('Control+Shift+Tab');
+        await page.getByRole('button', { name: 'Retry', exact: true }).click();
+        await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
     });
-    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
-    const devices = page.getByRole('group', { name: 'Devices' });
-    await devices.getByRole('button', { name: 'USB', exact: true }).click();
-    await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
-    await page.keyboard.press('Control+t');
-    await page.locator('.tauri-entry-name').click();
-    await expect.poll(() => page.evaluate(() => typeof window.finishUsbList)).toBe('function');
-    await page.keyboard.press('Control+Shift+Tab');
-    await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
-    const unmount = devices.getByRole('button', { name: 'Unmount USB', exact: true });
-    await expect(devices.getByRole('button', { name: 'Unmount Other USB' })).toHaveCount(0);
-    await unmount.focus();
-    await unmount.press('Enter');
-    await expect(devices.getByRole('button', { name: 'Unmounting USB…' })).toBeDisabled();
-    await page.evaluate(() => window.failUnmount());
-    await expect(page.locator('.footer .msg')).toHaveText('Could not unmount USB: Device is busy.');
-    await unmount.click();
-    await expect(devices.getByRole('button', { name: 'Unmounting USB…' })).toBeDisabled();
-    await page.evaluate(() => window.finishUnmount());
-    await expect(unmount).toHaveCount(0);
-    const unavailable = page.getByRole('heading', { name: 'Device unavailable' });
-    await expect(unavailable).toBeVisible();
-    await expect(page.locator('.tauri-entry')).toHaveCount(0);
-    await expect(page.getByRole('button', { name: 'Copy', exact: true })).toBeDisabled();
-    await page.evaluate(() => window.finishUsbList({
-        entries: [{ name: 'Stale.txt', path: '/media/usb/sub/Stale.txt' }], failures: []
-    }));
-    await page.keyboard.press('Control+Tab');
-    await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/media/usb/sub');
-    await expect(unavailable).toBeVisible();
-    await expect(page.locator('.tauri-entry')).toHaveCount(0);
-    await devices.getByRole('button', { name: 'Other USB', exact: true }).click();
-    await expect(page.getByRole('heading', { name: 'This folder is empty' })).toBeVisible();
-    await page.evaluate(() => {
-        window.deviceRows = [...window.deviceRows, { name: 'USB', path: '/media/usb', mounted: true }];
-        window.dispatchEvent(new Event('focus'));
-    });
-    await expect(devices.getByRole('button', { name: 'USB', exact: true })).toBeVisible();
-    await page.keyboard.press('Control+Shift+Tab');
-    await page.getByRole('button', { name: 'Retry', exact: true }).click();
-    await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
-});
+}
 
 test('a saved phone name labels the Devices list and breadcrumbs', async ({ page }) => {
     const rendererOrigin = 'http://127.0.0.1:4173';
@@ -1439,6 +1520,32 @@ test('a saved phone name labels the Devices list and breadcrumbs', async ({ page
     await page.getByRole('group', { name: 'Devices' }).getByRole('button', { name: 'Samsung S21', exact: true }).click();
     const crumb = page.locator('.breadcrumbs').getByRole('button', { name: 'Samsung S21', exact: true });
     await expect(crumb).toHaveAttribute('title', phonePath);
+});
+
+test('startup shows the full interrupted operation recovery paths as literal text', async ({ page }) => {
+    const origin = 'http://127.0.0.1:4173';
+    const report = 'Could not restore /home/test/<selected>. Review /home/test/.efm-delete-1-0/<selected>.';
+    await page.route(`${origin}/**`, route => route.fulfill({
+        path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
+    }));
+    await page.addInitScript(report => {
+        window.__TAURI__ = { core: { invoke: async command => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'load_config') return {};
+            if (command === 'recover_interrupted_deletes') return [report];
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            return [];
+        } } };
+    }, report);
+    await page.goto(`${origin}/renderer/index.html`);
+    const dialog = page.getByRole('dialog', { name: 'Interrupted File Operations' });
+    await expect(dialog.getByRole('listitem')).toHaveText(report);
+    await expect(dialog.locator('selected')).toHaveCount(0);
+    await expect(dialog.getByRole('button', { name: 'Close' })).toBeFocused();
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+    await expect(page.getByRole('heading', { name: 'This folder is empty' })).toBeVisible();
 });
 
 test('an initially empty Android root retries storage without blocking navigation', async ({ page }) => {
@@ -1653,6 +1760,7 @@ test('sorting retains folder and hidden partitions in grouped and plain views', 
         };
         window.__TAURI__ = { core: { invoke: async (command, args) => {
             if (command === 'load_config') return config;
+            if (command === 'recover_interrupted_deletes') return [];
             if (command === 'save_config') {
                 config[args.key] = args.value;
                 sessionStorage.setItem(configKey, JSON.stringify(config));
@@ -2165,6 +2273,34 @@ for (const [length, name] of [
         await page.keyboard.up('Control');
     });
 }
+
+test('list files and folders use the same drag preview as grid cards', async ({ page }) => {
+    await installFileDragFixture(page);
+    const place = page.getByRole('button', { name: 'Drop place', exact: true });
+    const ghost = page.locator('.tauri-file-drag-ghost');
+    for (const [width, name] of [[1280, 'Alpha'], [800, 'Folder']]) {
+        await page.setViewportSize({ width, height: 720 });
+        const entry = page.getByRole('button', { name, exact: true });
+        await dragFileTo(page, entry, place);
+        const grid = await ghost.boundingBox();
+        await page.keyboard.press('Escape');
+        await page.mouse.up();
+
+        await page.getByRole('button', { name: 'List View', exact: true }).click();
+        expect((await entry.boundingBox()).width).toBeGreaterThan(grid.width);
+        await dragFileTo(page, entry, place);
+        await expect(ghost.locator('.tauri-file-drag-name')).toHaveText(name);
+        await expect(ghost.locator('.tauri-file-drag-mode')).toHaveText('Move');
+        await expect(ghost.locator('.tauri-entry-icon')).toBeVisible();
+        const list = await ghost.boundingBox();
+        expect(list.width).toBeCloseTo(grid.width, 0);
+        expect(list.height).toBe(grid.height);
+        await expect(place).toHaveClass(/tauri-drop-target/);
+        await page.keyboard.press('Escape');
+        await page.mouse.up();
+        await page.getByRole('button', { name: 'Grid View', exact: true }).click();
+    }
+});
 
 for (const [platform, scale] of [['Linux x86_64', 1], ['Win32', 2]]) {
     test(`native file drops copy files and resolve coordinates on ${platform}`, async ({ page }) => {
@@ -2968,7 +3104,9 @@ test('Rename can update an unrelated destination sibling while Copy runs', async
     const labelBounds = await label.boundingBox();
     const detailBounds = await detail.boundingBox();
     const inputBounds = await name.boundingBox();
-    expect(inputBounds).toEqual(labelBounds);
+    expect(inputBounds.x).toBe(labelBounds.x);
+    expect(inputBounds.width).toBe(labelBounds.width);
+    expect(inputBounds.height).toBeGreaterThan(labelBounds.height);
     expect(inputBounds.y + inputBounds.height).toBeLessThanOrEqual(detailBounds.y);
     await name.fill('Abandoned');
     await name.press('Escape');
@@ -3011,6 +3149,11 @@ test('multiple selected names edit in listing order and save one at a time', asy
     await expect(first).toHaveAttribute('title', 'Enter to save · Esc to cancel');
     await expect(second).toHaveAttribute('title', 'Enter to save · Esc to cancel');
     await expect(first).toBeFocused();
+    await expect(first).toHaveCSS('outline-style', 'none');
+    const field = await first.boundingBox();
+    expect(field.height).toBeGreaterThan((await alpha.locator('.tauri-entry-name').boundingBox()).height);
+    const detail = await alpha.locator('.tauri-entry-detail').first().boundingBox();
+    expect(field.y + field.height).toBeLessThanOrEqual(detail.y);
     expect(await first.evaluate(el => [el.selectionStart, el.selectionEnd])).toEqual([0, 5]);
     await first.fill('Discarded');
     await first.press('Tab');
@@ -3437,8 +3580,12 @@ test('list header column menu updates visible columns and persists them', async 
     const typeHeading = page.getByRole('button', { name: /^Sort by Type/ });
     await sizeHeading.dragTo(nameHeading);
     await expect(headerColumns).toHaveText(['Name', 'Size', 'Type']);
-    await sizeHeading.dragTo(typeHeading);
+    const typeBounds = await typeHeading.boundingBox();
+    await sizeHeading.dragTo(typeHeading, { targetPosition: { x: 8, y: typeBounds.height / 2 } });
+    await expect(headerColumns).toHaveText(['Name', 'Size', 'Type']);
+    await sizeHeading.dragTo(typeHeading, { targetPosition: { x: typeBounds.width - 8, y: typeBounds.height / 2 } });
     await expect(headerColumns).toHaveText(['Name', 'Type', 'Size']);
+    await expect(page.locator('.footer .msg')).toHaveText('Moved Size after Type.');
     const detailColumns = page.locator('.tauri-entry').first().locator('[data-column]');
     await expect(detailColumns.first()).toHaveAttribute('data-column', 'type');
     await page.reload();
@@ -3500,6 +3647,7 @@ test('Import restores saved profiles without mounting, including a saved network
     await page.addInitScript(() => {
         window.connectionCalls = [];
         window.directoryCalls = [];
+        window.shareMounted = false;
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
@@ -3511,7 +3659,9 @@ test('Import restores saved profiles without mounting, including a saved network
                     { path: 'smb://test/docs/sub', history: ['smb://test/docs/sub'], historyIndex: 0 }
                 ] })
             };
-            if (command === 'list_devices') return [];
+            if (command === 'list_devices') return window.shareMounted ? [{
+                name: 'Mounted docs', kind: 'network', mounted: true, path: 'smb://test/docs', unmountId: 'smb://test/docs'
+            }] : [];
             if (command === 'list_directory') {
                 window.directoryCalls.push(args.path);
                 return { entries: [], failures: [] };
@@ -3519,6 +3669,7 @@ test('Import restores saved profiles without mounting, including a saved network
             if (command === 'connect_network') {
                 window.connectionCalls.push(args);
                 if (window.connectionCalls.length === 1) throw new Error('Authentication cancelled');
+                window.shareMounted = true;
                 return args.address;
             }
             return null;
@@ -3531,20 +3682,34 @@ test('Import restores saved profiles without mounting, including a saved network
     expect(await page.evaluate(() => ({ connects: window.connectionCalls, directories: window.directoryCalls })))
         .toEqual({ connects: [], directories: [] });
 
-    await page.getByRole('region', { name: 'Folder contents' }).getByRole('button', { name: 'Connect', exact: true }).click();
-    await expect(page.getByText('Could not connect: Authentication cancelled', { exact: true })).toBeVisible();
+    const remote = page.getByRole('group', { name: 'Remote', exact: true });
+    const unmounted = remote.getByRole('button', { name: 'test/docs (unmounted)', exact: true });
+    await expect(unmounted).toBeVisible();
+    await expect(remote.getByRole('button', { name: 'test/manual (unmounted)', exact: true })).toBeVisible();
+    await unmounted.click();
+    await expect(page.getByText('Could not connect to test/docs: Authentication cancelled', { exact: true })).toBeVisible();
+    await expect(unmounted).toBeEnabled();
     await page.getByRole('region', { name: 'Folder contents' }).getByRole('button', { name: 'Connect', exact: true }).click();
     await expect(page.getByText('This folder is empty')).toBeVisible();
+    await expect(unmounted).toHaveCount(0);
+    await expect(remote.getByRole('button', { name: 'Mounted docs', exact: true })).toBeVisible();
     expect(await page.evaluate(() => ({ connects: window.connectionCalls, directories: window.directoryCalls })))
         .toEqual({ connects: [{ address: 'smb://test/docs' }, { address: 'smb://test/docs' }], directories: ['smb://test/docs/sub'] });
 
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Saved network connection' })).toBeVisible();
+    await expect(unmounted).toBeVisible();
     await page.getByRole('button', { name: 'Network', exact: true }).click();
     const saved = page.getByRole('region', { name: 'Saved Connections' });
     await expect(saved.getByRole('button', { name: 'Open saved connection test/docs' })).toBeVisible();
     await expect(saved.getByRole('button', { name: 'Open saved connection test/manual' })).toBeVisible();
     expect(await page.evaluate(() => window.connectionCalls)).toEqual([]);
+    await unmounted.click();
+    await expect(page.getByText('Could not connect to test/docs: Authentication cancelled', { exact: true })).toBeVisible();
+    await unmounted.click();
+    await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('smb://test/docs');
+    await expect(unmounted).toHaveCount(0);
+    await expect(remote.getByRole('button', { name: 'Mounted docs', exact: true })).toHaveCount(1);
 });
 
 test('File Settings opens one tab and persists view preferences', async ({ page }) => {
@@ -3644,6 +3809,49 @@ test('system theme follows media changes and explicit palettes keep their chosen
     await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
     await page.emulateMedia({ colorScheme: 'dark' });
     await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(34, 34, 34)');
+});
+
+test('native desktop theme overrides the webview preference and follows live changes', async ({ page }) => {
+    const origin = 'http://127.0.0.1:4173';
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await page.route(`${origin}/**`, route => route.fulfill({
+        path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
+    }));
+    await page.addInitScript(() => {
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'load_config') return {};
+            if (command === 'system_color_scheme') return 'light';
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            if (command === 'plugin:event|listen' && args.event === 'system-theme-changed') {
+                window.changeDesktopTheme = scheme => callbacks.get(args.handler)({ payload: scheme });
+            }
+            return [];
+        } } };
+        const callbacks = new Map();
+        window.__TAURI_INTERNALS__.transformCallback = callback => {
+            const id = callbacks.size + 1;
+            callbacks.set(id, callback);
+            return id;
+        };
+    });
+    await page.goto(`${origin}/renderer/index.html`);
+    const main = page.locator('.main');
+    await expect(main).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await page.evaluate(() => window.changeDesktopTheme('dark'));
+    await expect(main).toHaveCSS('background-color', 'rgb(34, 34, 34)');
+    await openQuickViewPreferences(page);
+    const preference = page.getByLabel('Theme', { exact: true });
+    await preference.selectOption('modern-dark');
+    await page.evaluate(() => window.changeDesktopTheme('light'));
+    await expect(main).toHaveCSS('background-color', 'rgb(34, 34, 34)');
+    await preference.selectOption('system');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(main).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    await page.evaluate(() => window.changeDesktopTheme(null));
+    await expect(main).toHaveCSS('background-color', 'rgb(34, 34, 34)');
 });
 
 test('invalid preference values fall back safely, Name stays visible and wide columns scroll at minimum size', async ({ page }) => {
@@ -4592,6 +4800,7 @@ test('Workspace adds shortcuts, reorders them, and keeps sources in place', asyn
     await expect(page.locator('.tauri-file-drag-ghost')).toHaveText('Add File 0.txt');
     await page.mouse.up();
     await expect(shortcut('File 0.txt')).toBeVisible();
+    await expect(shortcut('File 0.txt').locator('.tauri-entry-icon')).toBeVisible();
     await expect(file).toBeVisible();
     expect(await page.evaluate(() => window.copiedSources)).toEqual([]);
     await shortcut('Folder A').dragTo(shortcut('File 0.txt'));
@@ -4604,11 +4813,15 @@ test('Workspace adds shortcuts, reorders them, and keeps sources in place', asyn
     await expect(shortcut('Folder A')).not.toBeFocused();
     await page.keyboard.press('F2');
     const label = section.getByRole('textbox', { name: 'Workspace name' });
-    await expect(label.locator('..').locator('.bi-folder')).toBeVisible();
+    await expect(label.locator('..').locator('.tauri-entry-icon')).toHaveAttribute('src', 'icons/folder.svg');
     await label.fill('Project');
     await label.press('Enter');
+    const projectIcon = shortcut('Project').locator('.tauri-entry-icon');
+    const previouslyRenderedIcon = await projectIcon.elementHandle();
     await shortcut('Project').click();
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/home/test/Folder A');
+    await expect(shortcut('Project')).toHaveAttribute('aria-current', 'page');
+    expect(await projectIcon.evaluate((icon, previous) => icon === previous, previouslyRenderedIcon)).toBe(true);
     await shortcut('Project').click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Remove From Workspace', exact: true }).click();
     await expect(shortcut('Project')).toHaveCount(0);
@@ -4740,7 +4953,7 @@ test('About uses Tauri package data literally and handles unavailable version in
             }
             if (command === 'app_info') {
                 if (window.failAppInfo) throw new Error('unavailable');
-                return { name: '<App>', version: '2.2.0', description: '<Tauri conversion>' };
+                return { name: '<App>', version: '2.3.0', description: '<Tauri conversion>' };
             }
             if (command === 'home_directory') return '/home/test';
             if (command === 'user_places') return [];
@@ -4757,7 +4970,7 @@ test('About uses Tauri package data literally and handles unavailable version in
     await expect(dialog).toBeVisible();
     await expect(dialog.locator('#about-app-name')).toHaveText('<App>');
     await expect(dialog.locator('#about-app-description')).toHaveText('<Tauri conversion>');
-    await expect(dialog.locator('#about-app-version')).toHaveText('Version 2.2.0');
+    await expect(dialog.locator('#about-app-version')).toHaveText('Version 2.3.0');
     await expect(dialog).toContainText('Powered by Tauri');
     const homepage = dialog.getByRole('link', { name: 'Project Homepage' });
     await page.keyboard.press('Tab');

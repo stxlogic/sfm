@@ -15,6 +15,43 @@ const MAX_ACTIVE: usize = 4;
 const MAX_ICON_BYTES: usize = 1024 * 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
+#[cfg(target_os = "linux")]
+thread_local! {
+    static DESKTOP_SETTINGS: Option<gio::Settings> = super::system_theme::desktop_settings("icon-theme");
+    static ICON_THEME: Option<gtk::IconTheme> = DESKTOP_SETTINGS.with(|settings| {
+        if settings.is_none() {
+            return gtk::IconTheme::default();
+        }
+        let theme = gtk::IconTheme::new();
+        theme.set_screen(&gtk::gdk::Screen::default()?);
+        Some(theme)
+    });
+}
+
+#[cfg(target_os = "linux")]
+pub fn watch_theme(app: &tauri::AppHandle) {
+    use tauri::Emitter;
+
+    ICON_THEME.with(|theme| {
+        let Some(theme) = theme else { return };
+        let app = app.clone();
+        DESKTOP_SETTINGS.with(|settings| {
+            if let Some(settings) = settings {
+                let watched_theme = theme.clone();
+                settings.connect_changed(Some("icon-theme"), move |settings, key| {
+                    watched_theme.set_custom_theme(Some(settings.string(key).as_str()));
+                    let _ = app.emit("icon-theme-changed", ());
+                });
+                theme.set_custom_theme(Some(settings.string("icon-theme").as_str()));
+            } else {
+                theme.connect_changed(move |_| {
+                    let _ = app.emit("icon-theme-changed", ());
+                });
+            }
+        });
+    });
+}
+
 /**
  * A permit that allows an icon request to proceed.
  * The permit is released when it is dropped.
@@ -74,6 +111,19 @@ pub fn valid_content_type(value: &str) -> bool {
     value.len() <= 255 && valid_token(major) && valid_token(subtype)
 }
 
+#[cfg(target_os = "linux")]
+pub fn content_type_for_extension(extension: Option<&str>) -> Option<String> {
+    let extension = extension.filter(|value| {
+        !value.is_empty()
+            && value.len() <= 64
+            && value
+                .chars()
+                .all(|character| character.is_alphanumeric() || "_+-".contains(character))
+    })?;
+    let filename = format!("item.{extension}");
+    Some(gio::content_type_guess(Some(filename), &[]).0.to_string())
+}
+
 /**
  * Requests an icon for the given content type and directory status.
  *
@@ -94,7 +144,7 @@ pub fn request_icon(
         let _ = sender.send(None);
         return;
     }
-    let Some(theme) = gtk::IconTheme::default() else {
+    let Some(theme) = ICON_THEME.with(Clone::clone) else {
         let _ = sender.send(None);
         return;
     };
@@ -124,6 +174,16 @@ pub fn request_icon(
 #[cfg(test)]
 mod tests {
     use super::{valid_content_type, IconPermit, MAX_ACTIVE};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn guesses_icon_content_type_from_a_safe_extension() {
+        assert_eq!(
+            super::content_type_for_extension(Some("pdf")).as_deref(),
+            Some("application/pdf")
+        );
+        assert_eq!(super::content_type_for_extension(Some("../pdf")), None);
+    }
 
     #[test]
     fn accepts_only_bounded_literal_mime_types() {
