@@ -133,7 +133,7 @@ fn copy_destination(source: &Path, destination: &Path, move_source: bool) -> io:
     }
 
     let name_path = Path::new(name);
-    let stem = name_path.file_stem().unwrap_or(name);
+    let stem = name_path.file_stem().unwrap_or(name_path.as_os_str());
     let extension = name_path.extension();
     for index in 1..100_000 {
         let mut duplicate = stem.to_os_string();
