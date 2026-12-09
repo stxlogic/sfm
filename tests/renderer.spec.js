@@ -1,6 +1,36 @@
 const { test, expect } = require('@playwright/test');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const fs = require('node:fs');
+
+test('renderer source has no executable HTML sinks or blob preview URLs', async () => {
+    const renderer = path.resolve(__dirname, '../frontend/renderer');
+    const files = [];
+    const visit = directory => {
+        for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+            const target = path.join(directory, entry.name);
+            if (entry.isDirectory()) visit(target);
+            else if (entry.name.endsWith('.js') || entry.name.endsWith('.html')) files.push(target);
+        }
+    };
+    visit(renderer);
+
+    const forbidden = [
+        /\.innerHTML\b/,
+        /\.outerHTML\b/,
+        /\.insertAdjacentHTML\b/,
+        /\bdocument\.write(?:ln)?\s*\(/,
+        /\beval\s*\(/,
+        /\bnew\s+Function\s*\(/,
+        /blob:/,
+    ];
+    for (const file of files) {
+        const source = fs.readFileSync(file, 'utf8');
+        for (const pattern of forbidden) {
+            expect(source, `${path.relative(process.cwd(), file)} matched ${pattern}`).not.toMatch(pattern);
+        }
+    }
+});
 
 async function chooseToolbarViewOption(page, name, value) {
     await page.getByRole('button', { name, exact: true }).click();

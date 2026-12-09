@@ -73,12 +73,7 @@ pub(super) fn record(
     };
     let directory = journal.parent().unwrap();
     fs::create_dir_all(directory)?;
-    let temporary = journal.with_extension("tmp");
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .mode(0o600)
-        .open(&temporary)?;
+    let (temporary, mut file) = reserve_temporary(journal)?;
     let result = (|| {
         file.write_all(&serde_json::to_vec(&record)?)?;
         file.sync_all()?;
@@ -89,6 +84,33 @@ pub(super) fn record(
         let _ = fs::remove_file(temporary);
     }
     result
+}
+
+fn reserve_temporary(journal: &Path) -> io::Result<(PathBuf, File)> {
+    let mut temporary = None;
+    let mut file = None;
+    for _ in 0..1000 {
+        let nonce = super::NEXT_WORKSPACE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let candidate = journal.with_extension(format!("{}-{nonce}.tmp", std::process::id()));
+        match OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&candidate)
+        {
+            Ok(candidate_file) => {
+                temporary = Some(candidate);
+                file = Some(candidate_file);
+                break;
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok((
+        temporary.ok_or_else(|| io::Error::other("Could not reserve recovery journal"))?,
+        file.ok_or_else(|| io::Error::other("Could not open recovery journal"))?,
+    ))
 }
 
 pub(super) fn clear(journal: &Path, workspace: &OwnedFd, parent: &OwnedFd) -> io::Result<()> {
@@ -238,4 +260,34 @@ fn recover_record(journal: &Path) -> io::Result<Option<String>> {
         let _ = unlinkat(&base, workspace_name.as_c_str(), AtFlags::REMOVEDIR);
     }
     Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reserve_temporary;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn recovery_temporary_names_are_unique_after_an_interrupted_writer() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!(
+            "sfm-recovery-journal-{nonce}-{}",
+            std::process::id()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let journal = directory.join("recovery.json");
+        let (first, first_file) = reserve_temporary(&journal).unwrap();
+        drop(first_file);
+        let (second, second_file) = reserve_temporary(&journal).unwrap();
+        drop(second_file);
+
+        assert_ne!(first, second);
+        assert!(first.exists());
+        assert!(second.exists());
+        fs::remove_dir_all(directory).unwrap();
+    }
 }
