@@ -7,6 +7,10 @@ on:
         description: Existing release tag (for example, sfm-0.1.0)
         required: true
         type: string
+      create_draft:
+        description: Attach installers to a new draft release
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -86,6 +90,7 @@ jobs:
           if-no-files-found: error
 
   draft:
+    if: inputs.create_draft
     needs: build
     runs-on: ubuntu-24.04
     permissions:
