@@ -3701,7 +3701,7 @@ test('list header column menu updates visible columns and persists them', async 
     await expect(page.getByRole('button', { name: /^Sort by Modified/ })).toHaveCount(0);
 });
 
-test('view preferences preserve selection, persist per-view columns/sizes and synchronize other pages', async ({ page, context }) => {
+test('view preferences preserve selection, persist per-view columns/sizes and respond to storage changes', async ({ page }) => {
     await statusFixture(page);
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
     await openQuickViewPreferences(page);
@@ -3734,11 +3734,16 @@ test('view preferences preserve selection, persist per-view columns/sizes and sy
     await openQuickViewPreferences(page);
     await expect(dialog.getByLabel('Grid icon size')).toHaveValue('96');
     await expect(grid.getByRole('checkbox', { name: 'Size', exact: true })).not.toBeChecked();
-    const other = await context.newPage();
-    await statusFixture(other);
-    await openQuickViewPreferences(other);
-    await other.getByLabel('Theme', { exact: true }).selectOption('modern-dark');
-    await other.getByLabel('List icon size').selectOption('32');
+    // Cross-page storage events for file URLs are browser-dependent.
+    await page.evaluate(() => {
+        for (const [key, newValue] of [
+            ['sfm.view.theme', 'modern-dark'],
+            ['sfm.view.listIconSize', '32'],
+        ]) {
+            localStorage.setItem(key, newValue);
+            window.dispatchEvent(new StorageEvent('storage', { key, newValue, storageArea: localStorage }));
+        }
+    });
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'modern-dark');
     await expect(dialog.getByLabel('Theme', { exact: true })).toHaveValue('modern-dark');
     await expect(dialog.getByLabel('List icon size')).toHaveValue('32');
