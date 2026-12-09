@@ -142,20 +142,22 @@ acceptance runs. Details and known limits are recorded in
 
 The GitHub Actions draft-release workflow builds:
 
-- A `.deb` package on Ubuntu
+- DEB, RPM, and AppImage packages on Ubuntu
 - MSI and NSIS installers on Windows
 
 The workflow validates that the package, Cargo, npm, lockfile, and release-tag
 versions match before building. Trigger it manually with an existing tag such
 as `sfm-0.1.0` or `v0.1.0`.
 
-Linux packages:
+Build all Linux package formats with:
 
 ```bash
-npm run build:deb
+APPIMAGE_EXTRACT_AND_RUN=1 npm run build:linux
 ```
 
-The package is written under `src-tauri/target/release/bundle/deb/`.
+Use `npm run build:deb`, `npm run build:rpm`, or
+`APPIMAGE_EXTRACT_AND_RUN=1 npm run build:appimage` for an individual format.
+Packages are written under `src-tauri/target/release/bundle/`.
 
 ## Project layout
 

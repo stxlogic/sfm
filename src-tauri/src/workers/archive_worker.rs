@@ -1,4 +1,5 @@
 use super::copy_worker::{self, CopyConflict, CopyResult};
+use crate::copy_result::CopyFailure;
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Seek, Write},
@@ -73,6 +74,24 @@ fn canonical_input(source: &Path) -> Result<PathBuf, String> {
         .join(name))
 }
 
+fn unique_extraction_target(directory: &Path, name: &str) -> Result<PathBuf, String> {
+    for index in 0..100_000 {
+        let candidate = if index == 0 {
+            name.to_owned()
+        } else {
+            format!("{name} ({index})")
+        };
+        crate::validate_entry_name(&candidate)?;
+        let target = directory.join(candidate);
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Ok(_) => {}
+            Err(error) => return Err(error.to_string()),
+        }
+    }
+    Err("No available extraction folder name".into())
+}
+
 pub fn destination(
     mode: ArchiveMode,
     sources: &[String],
@@ -95,8 +114,16 @@ pub fn destination(
         ArchiveMode::Extract => return Err("Select one archive per extraction job".into()),
     };
     crate::validate_entry_name(&name)?;
-    let target = directory.join(name);
-    let existing = fs::symlink_metadata(&target).ok();
+    let target = if matches!(mode, ArchiveMode::Extract) {
+        unique_extraction_target(directory, &name)?
+    } else {
+        directory.join(name)
+    };
+    let existing = match fs::symlink_metadata(&target) {
+        Ok(existing) => Some(existing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.to_string()),
+    };
     for source in sources {
         let actual = canonical_input(Path::new(source))?;
         if matches!(mode, ArchiveMode::Extract) && actual.parent() != Some(directory) {
@@ -168,7 +195,7 @@ pub fn run(
     target: &Path,
     overwrites: &[CopyConflict],
     flag: &AtomicBool,
-    progress: impl FnMut([u64; 4]),
+    progress: impl FnMut(ArchiveProgress),
 ) -> Result<CopyResult, String> {
     let original = &sources[0];
     // Pin the output selected while the operation held its path reservation.
@@ -194,11 +221,27 @@ pub fn run(
             ..Default::default()
         });
     }
-    let workspace = Workspace::new(directory).map_err(|e| e.to_string())?;
-    crate::common::devices::check_write_space(&workspace.directory, 1)
+    let smb = matches!(
+        crate::common::devices::filesystem_type(directory).as_deref(),
+        Some("cifs" | "smb3")
+    );
+    let direct = smb && overwrites.is_empty();
+    let parent_lock = direct
+        .then(|| copy_worker::lock_destination(directory))
+        .transpose()
         .map_err(|error| error.to_string())?;
+    let parent = parent_lock.as_ref().map(|lock| &lock.0);
+    let anchored_parent = parent.map(fd_path);
+    let workspace = Workspace::new(anchored_parent.as_deref().unwrap_or(directory))
+        .map_err(|e| e.to_string())?;
+    if !matches!(mode, ArchiveMode::Extract) {
+        crate::common::devices::check_write_space(&workspace.directory, 1)
+            .map_err(|error| error.to_string())?;
+    }
     let name = target.file_name().ok_or("Invalid Archive destination")?;
-    let output = workspace.path.join(name);
+    let output = directory
+        .join(workspace.path.file_name().unwrap())
+        .join(name);
     let staged = output
         .to_str()
         .ok_or("Unsupported archive output path")?
@@ -215,17 +258,99 @@ pub fn run(
     let _locale = native::Utf8Locale::enter()?;
     let anchored_output = fd_path(&workspace.directory).join(name);
     let mut meter = Meter::new(flag, progress);
+    #[cfg(test)]
+    let started = std::time::Instant::now();
     match mode {
         ArchiveMode::Extract => {
             let source = Path::new(&canonical_sources[0]);
             let (_, format, filter) = extraction(source.file_name().unwrap().to_str().unwrap())?;
-            unpack(source, &anchored_output, format, filter, &mut meter)?;
+            unpack(source, &anchored_output, format, filter, direct, &mut meter)?;
         }
-        _ => pack(mode, &canonical_sources, &anchored_output, &mut meter)?,
+        _ => pack(
+            mode,
+            &canonical_sources,
+            &anchored_output,
+            direct,
+            &mut meter,
+        )?,
     }
     meter.check()?;
     if !workspace.is_current() {
         return Err("Archive workspace changed before commit".into());
+    }
+    (meter.progress)(ArchiveProgress::Finalizing { smb });
+    meter.check()?;
+    if let Some(parent) = parent {
+        let mut result = CopyResult::default();
+        let names = std::collections::HashSet::from([name]);
+        result.recovery = copy_worker::recover_directory(
+            directory,
+            parent,
+            flag,
+            Some(&names),
+            &mut result.changed_destinations,
+        )
+        .map_err(|error| error.to_string())?;
+        workspace
+            .directory
+            .sync_all()
+            .map_err(|error| error.to_string())?;
+        if matches!(mode, ArchiveMode::Extract) {
+            // Freshly synced SMB directories can spend about 35 seconds in
+            // rename. A short delay lets the client settle before publication.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while let Some(remaining) = deadline.checked_duration_since(std::time::Instant::now()) {
+                meter.check()?;
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(100)));
+            }
+        }
+        let metadata = parent.metadata().map_err(|error| error.to_string())?;
+        let current = fs::symlink_metadata(directory).map_err(|error| error.to_string())?;
+        if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino())
+            || !workspace.is_current()
+        {
+            return Err("Archive destination or workspace changed before commit".into());
+        }
+        meter.check()?;
+        #[cfg(test)]
+        let publish_started = std::time::Instant::now();
+        let publication =
+            crate::common::libfs::rename_noreplace(&anchored_output, &fd_path(parent).join(name));
+        #[cfg(test)]
+        eprintln!(
+            "SMB archive staging and validation: {:?}; publication: {:?}",
+            publish_started.duration_since(started),
+            publish_started.elapsed(),
+        );
+        match publication {
+            Ok(()) => {
+                result.changed_destinations.push(target.to_owned());
+                result.completed.push(target.to_string_lossy().into_owned());
+                if let Err(error) = parent.sync_all() {
+                    result.failures.push(CopyFailure {
+                        source: original.clone(),
+                        message: format!(
+                            "Archive published, but the destination could not be synced: {error}"
+                        ),
+                    });
+                }
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::AlreadyExists
+                    && !matches!(mode, ArchiveMode::Extract) =>
+            {
+                result.conflicts.push(CopyConflict {
+                    source: original.clone(),
+                    destination: target.to_string_lossy().into_owned(),
+                    expected: copy_worker::version(target).map_err(|error| error.to_string())?,
+                });
+            }
+            Err(error) => result.failures.push(CopyFailure {
+                source: original.clone(),
+                message: format!("Could not publish archive output: {error}"),
+            }),
+        }
+        return Ok(result);
     }
     let choices: Vec<_> = overwrites
         .iter()
@@ -276,6 +401,12 @@ fn output_file(path: &Path) -> Result<File, String> {
         .map_err(|error| error.to_string())
 }
 
+#[derive(Debug, PartialEq)]
+pub enum ArchiveProgress {
+    Processing([u64; 4]),
+    Finalizing { smb: bool },
+}
+
 struct Meter<'a, F> {
     flag: &'a AtomicBool,
     progress: F,
@@ -285,7 +416,7 @@ struct Meter<'a, F> {
     last: Option<std::time::Instant>,
 }
 
-impl<'a, F: FnMut([u64; 4])> Meter<'a, F> {
+impl<'a, F: FnMut(ArchiveProgress)> Meter<'a, F> {
     fn new(flag: &'a AtomicBool, progress: F) -> Self {
         Self {
             flag,
@@ -311,12 +442,12 @@ impl<'a, F: FnMut([u64; 4])> Meter<'a, F> {
                 .last
                 .is_none_or(|last| last.elapsed().as_millis() >= 100)
         {
-            (self.progress)([
+            (self.progress)(ArchiveProgress::Processing([
                 self.entries,
                 bytes.min(self.total),
                 self.total,
                 self.total_entries,
-            ]);
+            ]));
             self.last = Some(std::time::Instant::now());
         }
     }
@@ -330,6 +461,16 @@ fn safe_name(name: &str) -> Result<&str, String> {
     {
         return Err(format!("Unsafe archive path {name:?}"));
     }
+    Ok(name)
+}
+
+fn archive_input_name(path: &Path) -> Result<String, String> {
+    let name = path
+        .file_name()
+        .ok_or_else(|| "Archive input has no file name".to_owned())?
+        .to_string_lossy()
+        .into_owned();
+    safe_name(&name)?;
     Ok(name)
 }
 
@@ -356,9 +497,9 @@ fn visit(
             if filename.as_bytes().starts_with(b".efm-copy-") {
                 return Err("Copy recovery folders cannot be archived".into());
             }
-            let child_name = filename
-                .to_str()
-                .ok_or("Archive input name is unavailable as UTF-8")?;
+            let child_name = filename.to_string_lossy();
+            safe_name(&child_name)
+                .map_err(|error| format!("Unsafe archive input name: {error}"))?;
             visit(&child.path(), &format!("{name}/{child_name}"), flag, apply)?;
         }
     }
@@ -369,7 +510,8 @@ fn pack(
     mode: ArchiveMode,
     sources: &[String],
     target: &Path,
-    meter: &mut Meter<'_, impl FnMut([u64; 4])>,
+    sync_output: bool,
+    meter: &mut Meter<'_, impl FnMut(ArchiveProgress)>,
 ) -> Result<(), String> {
     let (format, filter) = match mode {
         ArchiveMode::Compress => (Format::Zip, Filter::None),
@@ -407,12 +549,8 @@ fn pack(
     let flag = meter.flag;
     for source in sources {
         let path = Path::new(source);
-        visit(
-            path,
-            path.file_name().unwrap().to_str().unwrap(),
-            flag,
-            &mut scan,
-        )?;
+        let name = archive_input_name(path)?;
+        visit(path, &name, flag, &mut scan)?;
     }
     meter.total_entries = entries.len() as u64;
     meter.report(0, true);
@@ -466,18 +604,17 @@ fn pack(
     };
     for source in sources {
         let path = Path::new(source);
-        visit(
-            path,
-            path.file_name().unwrap().to_str().unwrap(),
-            flag,
-            &mut write,
-        )?;
+        let name = archive_input_name(path)?;
+        visit(path, &name, flag, &mut write)?;
     }
     if !entries.is_empty() {
         return Err("Archive inputs changed during compression".into());
     }
     meter.check()?;
     writer.close()?;
+    if sync_output {
+        output.sync_all().map_err(|error| error.to_string())?;
+    }
     meter.report(bytes, true);
     Ok(())
 }
@@ -487,7 +624,8 @@ fn unpack(
     target: &Path,
     format: Format,
     filter: Filter,
-    meter: &mut Meter<'_, impl FnMut([u64; 4])>,
+    sync_output: bool,
+    meter: &mut Meter<'_, impl FnMut(ArchiveProgress)>,
 ) -> Result<(), String> {
     use std::collections::{hash_map::Entry, HashMap};
     meter.check()?;
@@ -502,6 +640,7 @@ fn unpack(
     let raw = matches!(format, Format::Raw);
     fs::create_dir(target).map_err(|e| e.to_string())?;
     let directory = File::open(target).map_err(|e| e.to_string())?;
+    let available_space = crate::common::devices::available_write_space(&directory);
     let mut raw_file = if raw {
         let name = target.file_name().ok_or("Missing extraction folder name")?;
         Some(output_file(&target.join(name))?)
@@ -511,6 +650,7 @@ fn unpack(
     let mut paths = HashMap::new();
     let mut root_seen = false;
     let mut bytes = 0u64;
+    let mut planned_bytes = 0u64;
     let mut buffer = [0; BLOCK];
     loop {
         meter.check()?;
@@ -525,7 +665,8 @@ fn unpack(
         }
         if kind == libc::S_IFREG {
             if let Some(size) = size {
-                crate::common::devices::check_write_space(&directory, size)
+                let required = planned_bytes.saturating_add(size);
+                crate::common::devices::check_available_space(available_space, required)
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -596,6 +737,11 @@ fn unpack(
             if bytes > MAX_BYTES {
                 return Err("Archive expanded size limit exceeded".into());
             }
+            if size.is_none() {
+                let required = planned_bytes.saturating_add(bytes - start);
+                crate::common::devices::check_available_space(available_space, required)
+                    .map_err(|error| error.to_string())?;
+            }
             file.write_all(&buffer[..length])
                 .map_err(|e| e.to_string())?;
             meter.report(reader.input_bytes(), false);
@@ -603,6 +749,10 @@ fn unpack(
         if size.is_some_and(|size| size != bytes - start) {
             return Err("Archive entry size does not match its header".into());
         }
+        if sync_output {
+            file.sync_all().map_err(|error| error.to_string())?;
+        }
+        planned_bytes = planned_bytes.saturating_add(bytes - start);
         meter.entries += 1;
     }
     reader.close()?;
@@ -642,6 +792,20 @@ fn unpack(
     ) {
         return Err("Archive input changed during extraction".into());
     }
+    if sync_output {
+        let mut folders: Vec<_> = paths
+            .iter()
+            .filter_map(|(path, (is_directory, _))| is_directory.then_some(path))
+            .collect();
+        folders.sort_unstable_by_key(|path| std::cmp::Reverse(path.components().count()));
+        for folder in folders {
+            meter.check()?;
+            File::open(target.join(folder))
+                .and_then(|file| file.sync_all())
+                .map_err(|error| error.to_string())?;
+        }
+        directory.sync_all().map_err(|error| error.to_string())?;
+    }
     meter.report(meter.total, true);
     Ok(())
 }
@@ -650,12 +814,37 @@ fn unpack(
 mod tests {
     use super::*;
 
+    struct SmbArchiveFixture(PathBuf);
+
+    impl Drop for SmbArchiveFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn fixture() -> Workspace {
         Workspace::new(&std::env::temp_dir().canonicalize().unwrap()).unwrap()
     }
 
     fn paths(path: &Path) -> Vec<String> {
         vec![path.to_str().unwrap().to_owned()]
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn archive_input_names_are_safe_for_non_utf8_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let root = fixture();
+        let invalid = root.path.join(OsString::from_vec(b"report-\xff".to_vec()));
+        fs::write(&invalid, b"data").unwrap();
+
+        let name = archive_input_name(&invalid).unwrap();
+        assert_eq!(name, "report-\u{fffd}");
+        assert!(safe_name(&name).is_ok());
+
+        fs::remove_dir_all(root.path.clone()).unwrap();
     }
 
     #[test]
@@ -730,7 +919,11 @@ mod tests {
                 .unwrap_or_default()
         );
         assert_eq!(result.changed_destinations, [target.clone()]);
-        assert_eq!(events.last(), Some(&[4, 6, 6, 4]));
+        assert!(events.contains(&ArchiveProgress::Processing([4, 6, 6, 4])));
+        assert_eq!(
+            events.last(),
+            Some(&ArchiveProgress::Finalizing { smb: false })
+        );
         assert_eq!(fs::read(nested.join(".café")).unwrap(), b"budget");
 
         let renamed = root.path.join("unpacked.zip");
@@ -753,6 +946,166 @@ mod tests {
             b"budget"
         );
         assert!(extracted.join("reports/nested/empty").is_dir());
+    }
+
+    #[test]
+    fn extraction_chooses_a_new_name_for_directories_files_and_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let root = fixture();
+        let archive = root.path.join("bundle.tar");
+        let file = output_file(&archive).unwrap();
+        let mut writer =
+            native::Handle::writer(file.as_raw_fd(), Format::Tar, Filter::None).unwrap();
+        writer
+            .header("created.txt", libc::S_IFREG | 0o600, 7, 0)
+            .unwrap();
+        writer.write(b"created").unwrap();
+        writer.finish_entry().unwrap();
+        writer.close().unwrap();
+
+        fs::create_dir(root.path.join("bundle")).unwrap();
+        fs::write(root.path.join("bundle/existing.txt"), b"keep").unwrap();
+        fs::write(root.path.join("bundle (1)"), b"keep").unwrap();
+        symlink("bundle", root.path.join("bundle (2)")).unwrap();
+
+        let sources = paths(&archive);
+        let output = destination(ArchiveMode::Extract, &sources, &root.path).unwrap();
+        assert_eq!(output, root.path.join("bundle (3)"));
+        let result = run(
+            ArchiveMode::Extract,
+            &sources,
+            &root.path,
+            &output,
+            &[],
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(result.changed_destinations, [output.clone()]);
+        assert_eq!(fs::read(output.join("created.txt")).unwrap(), b"created");
+        assert_eq!(
+            fs::read(root.path.join("bundle/existing.txt")).unwrap(),
+            b"keep"
+        );
+        assert_eq!(fs::read(root.path.join("bundle (1)")).unwrap(), b"keep");
+        assert!(fs::symlink_metadata(root.path.join("bundle (2)"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+    }
+
+    #[test]
+    #[ignore = "requires a writable mounted SMB share; set SFM_SMB_TEST_DIR"]
+    fn mounted_smb_extracts_tar_gz_without_replacing_existing_output() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let share = PathBuf::from(std::env::var_os("SFM_SMB_TEST_DIR").unwrap())
+            .canonicalize()
+            .unwrap();
+        let filesystem = crate::common::devices::filesystem_type(&share).unwrap();
+        assert!(crate::common::devices::network_filesystem(&filesystem));
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = SmbArchiveFixture(share.join(format!(
+            ".sfm-smb-archive-test-{}-{nonce}",
+            std::process::id()
+        )));
+        fs::create_dir(&root.0).unwrap();
+        let archive = root.0.join("bundle.tar.gz");
+        let file = output_file(&archive).unwrap();
+        let mut writer =
+            native::Handle::writer(file.as_raw_fd(), Format::Tar, Filter::Gzip).unwrap();
+        let mut expected = Vec::new();
+        for index in 0..80 {
+            let mut state = index as u32 + 1;
+            let contents: Vec<_> = (0..1024)
+                .map(|_| {
+                    state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    (state >> 24) as u8
+                })
+                .collect();
+            let name = format!("entry-{index:03}.dat");
+            writer
+                .header(&name, libc::S_IFREG | 0o600, contents.len() as u64, 0)
+                .unwrap();
+            writer.write(&contents).unwrap();
+            writer.finish_entry().unwrap();
+            expected.push(contents);
+        }
+        writer.close().unwrap();
+        fs::create_dir(root.0.join("bundle")).unwrap();
+        fs::write(root.0.join("bundle/keep.txt"), b"keep").unwrap();
+
+        let sources = paths(&archive);
+        let output = destination(ArchiveMode::Extract, &sources, &root.0).unwrap();
+        assert_eq!(output, root.0.join("bundle (1)"));
+        let started = std::time::Instant::now();
+        let result = run(
+            ArchiveMode::Extract,
+            &sources,
+            &root.0,
+            &output,
+            &[],
+            &AtomicBool::new(false),
+            |_| {},
+        )
+        .unwrap();
+        eprintln!(
+            "SMB tar.gz extraction ({} bytes, 80 files): {:?}",
+            fs::metadata(&archive).unwrap().len(),
+            started.elapsed()
+        );
+
+        assert_eq!(result.changed_destinations, [output.clone()]);
+        assert_eq!(fs::read(root.0.join("bundle/keep.txt")).unwrap(), b"keep");
+        for (index, contents) in expected.iter().enumerate() {
+            assert_eq!(
+                fs::read(output.join(format!("entry-{index:03}.dat"))).unwrap(),
+                *contents
+            );
+        }
+
+        let sources = paths(&archive);
+        let compressed = destination(ArchiveMode::Compress, &sources, &root.0).unwrap();
+        let flag = AtomicBool::new(false);
+        let mut finalizing = false;
+        let started = std::time::Instant::now();
+        let result = run(
+            ArchiveMode::Compress,
+            &sources,
+            &root.0,
+            &compressed,
+            &[],
+            &flag,
+            |event| finalizing |= event == (ArchiveProgress::Finalizing { smb: true }),
+        )
+        .unwrap();
+        eprintln!("SMB ZIP compression: {:?}", started.elapsed());
+        assert!(finalizing && result.failures.is_empty());
+        assert_eq!(result.changed_destinations, [compressed.clone()]);
+        assert_eq!(&fs::read(&compressed).unwrap()[..4], b"PK\x03\x04");
+
+        fs::remove_file(&compressed).unwrap();
+        let result = run(
+            ArchiveMode::Compress,
+            &sources,
+            &root.0,
+            &compressed,
+            &[],
+            &flag,
+            |event| {
+                if event == (ArchiveProgress::Finalizing { smb: true }) {
+                    fs::write(&compressed, b"concurrent output").unwrap();
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(result.conflicts.len(), 1);
+        assert_eq!(fs::read(&compressed).unwrap(), b"concurrent output");
     }
 
     #[test]

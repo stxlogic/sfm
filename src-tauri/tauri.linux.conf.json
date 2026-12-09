@@ -1,0 +1,39 @@
+{
+  "bundle": {
+    "active": true,
+    "targets": [
+      "deb",
+      "rpm",
+      "appimage"
+    ],
+    "linux": {
+      "deb": {
+        "depends": [
+          "libarchive13 | libarchive13t64",
+          "gvfs-backends"
+        ],
+        "recommends": [
+          "gvfs-fuse",
+          "ffmpeg (>= 7:6.1)"
+        ],
+        "files": {
+          "/usr/share/pixmaps/sfm.png": "icons/icon.png"
+        },
+        "desktopTemplate": "packaging/x11.desktop"
+      },
+      "rpm": {
+        "depends": [
+          "libarchive",
+          "gvfs"
+        ],
+        "files": {
+          "/usr/share/pixmaps/sfm.png": "icons/icon.png"
+        },
+        "desktopTemplate": "packaging/x11.desktop"
+      }
+    },
+    "icon": [
+      "icons/icon.png"
+    ]
+  }
+}

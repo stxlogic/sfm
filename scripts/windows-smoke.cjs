@@ -35,10 +35,17 @@ async function smoke() {
     const [executable, openFile] = process.argv.slice(2);
     assert(executable, 'Pass the executable from the isolated Windows smoke build');
     await fs.access(executable);
+    const uncPath = /^\\\\[^\\]+\\[^\\]+/;
+    const drivePath = /^[A-Za-z]:[\\/]/;
+    const legacyRoot = process.env.SFM_SMOKE_SMB_ROOT;
+    const uncRoot = process.env.SFM_SMOKE_SMB_UNC || (uncPath.test(legacyRoot) ? legacyRoot : undefined);
+    const mappedRoot = process.env.SFM_SMOKE_SMB_MAPPED || (drivePath.test(legacyRoot) ? legacyRoot : undefined);
+    if (legacyRoot) assert(uncPath.test(legacyRoot) || drivePath.test(legacyRoot), 'Use an absolute UNC or mapped-drive path');
+    if (uncRoot) assert(uncPath.test(uncRoot), 'SFM_SMOKE_SMB_UNC must be a UNC path');
+    if (mappedRoot) assert(drivePath.test(mappedRoot), 'SFM_SMOKE_SMB_MAPPED must be an absolute mapped-drive path');
     const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'sfm-smoke-'));
     const sample = path.join(fixture, 'Hello Windows.txt');
-    const shareRoot = process.env.SFM_SMOKE_SMB_ROOT;
-    let shareFixture;
+    const shareFixtures = [];
     let app;
     let browser;
     const startup = new AbortController();
@@ -71,7 +78,7 @@ async function smoke() {
         await fs.writeFile(sample, 'SFM Windows smoke test\n');
         await fs.mkdir(path.join(fixture, 'Templates'));
         await fs.writeFile(path.join(fixture, 'Templates', 'Note.txt'), 'Sample template');
-        const timeout = delay(120000, undefined, { signal: startup.signal }).then(() => {
+        const timeout = delay(uncRoot && mappedRoot ? 240000 : 120000, undefined, { signal: startup.signal }).then(() => {
             throw new Error('Windows smoke test timed out');
         });
         await Promise.race([timeout, (async () => {
@@ -112,16 +119,42 @@ async function smoke() {
                 assert.deepEqual(listing.entries, []);
                 const conflictPath = path.join(destination, path.basename(sample));
                 await fs.writeFile(conflictPath, 'Original destination');
+                const staleConflict = await transfer({ sources: [sample], destination });
+                assert.equal(staleConflict.conflicts.length, 1);
+                await fs.writeFile(conflictPath, 'Changed original destination');
+                const stale = await transfer({ sources: [sample], destination, overwrites: staleConflict.conflicts });
+                assert.equal(stale.completed.length, 0);
+                assert.equal(await fs.readFile(conflictPath, 'utf8'), 'Changed original destination');
                 const conflicts = await transfer({ sources: [sample], destination });
                 assert.equal(conflicts.conflicts.length, 1);
                 const overwrite = await transfer({ sources: [sample], destination, overwrites: conflicts.conflicts });
                 assert.deepEqual(overwrite.failures, []);
                 assert.equal(await fs.readFile(conflictPath, 'utf8'), 'SFM Windows smoke test\n');
                 const backup = (await fs.readdir(destination)).find(name => name.startsWith('.sfm-overwrite-'));
-                assert.equal(await fs.readFile(path.join(destination, backup, 'original'), 'utf8'), 'Original destination');
+                assert.equal(await fs.readFile(path.join(destination, backup, 'original'), 'utf8'), 'Changed original destination');
                 const copy = await transfer({ sources: [renamed.path], destination });
                 assert.deepEqual(copy.failures, []);
                 assert.equal(await fs.readFile(path.join(destination, 'Renamed folder', 'Note.txt'), 'utf8'), 'Sample template');
+                const copyPath = path.join(destination, 'Renamed folder');
+                await fs.writeFile(path.join(copyPath, 'Destination only.txt'), 'Keep this child');
+                for (const moveSources of [false, true]) {
+                    const conflict = await transfer({ sources: [renamed.path], destination, moveSources });
+                    assert.deepEqual(conflict.completed, []);
+                    assert(conflict.conflicts.length || conflict.failures.length);
+                    assert.equal(await fs.readFile(path.join(copyPath, 'Destination only.txt'), 'utf8'), 'Keep this child');
+                    assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
+                }
+
+                const renamedCopy = await invoke('rename_entry', {
+                    parent: destination, sourceName: 'Renamed folder', newName: 'Copied folder'
+                });
+                assert.equal(renamedCopy.path, path.join(destination, 'Copied folder'));
+                await assert.rejects(fs.stat(copyPath), { code: 'ENOENT' });
+                await assert.rejects(invoke('rename_entry', {
+                    parent: destination, sourceName: 'Copied folder', newName: path.basename(sample)
+                }));
+                assert.equal(await fs.readFile(conflictPath, 'utf8'), 'SFM Windows smoke test\n');
+                assert.equal(await fs.readFile(path.join(renamedCopy.path, 'Note.txt'), 'utf8'), 'Sample template');
                 const zip = await transfer({ sources: [sample], destination, archive: 'compress' });
                 assert.deepEqual(zip.failures, []);
                 const extraction = await transfer({ sources: zip.completed, destination, archive: 'extract' });
@@ -137,11 +170,11 @@ async function smoke() {
                 const untar = await transfer({ sources: tar.completed, destination: tarDestination, archive: 'extract' });
                 assert.deepEqual(untar.failures, []);
                 assert.equal(await fs.readFile(path.join(untar.completed[0], path.basename(sample)), 'utf8'), 'SFM Windows smoke test\n');
-                const removed = await runJob('start_delete', { parent: destination, names: ['Renamed folder'] });
+                const removed = await runJob('start_delete', { parent: destination, names: ['Copied folder'] });
                 assert.deepEqual(removed.failures, []);
-                assert.deepEqual(removed.completed, ['Renamed folder']);
-                assert.equal(removed.removed, 4);
-                await assert.rejects(fs.stat(path.join(destination, 'Renamed folder')), { code: 'ENOENT' });
+                assert.deepEqual(removed.completed, ['Copied folder']);
+                assert.equal(removed.removed, 5);
+                await assert.rejects(fs.stat(renamedCopy.path), { code: 'ENOENT' });
                 assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
             }
             const destination = path.join(fixture, 'Destination');
@@ -154,17 +187,37 @@ async function smoke() {
             assert.equal(guarded.removed, 0);
             assert.match(guarded.failures[0].message, /reparse points/);
             assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
-            if (shareRoot) {
-                assert(/^(?:[A-Za-z]:[\\/]|\\\\[^\\]+\\[^\\]+)/.test(shareRoot), 'Use an absolute UNC or mapped-drive path');
-                shareFixture = await fs.mkdtemp(path.join(shareRoot, 'sfm-smoke-'));
-                await exerciseTransfers(shareFixture);
-                const moveSource = path.join(fixture, 'Move to share.txt');
-                await fs.writeFile(moveSource, 'Move fixture');
-                const moved = await transfer({ sources: [moveSource], destination: shareFixture, moveSources: true });
+            async function exerciseMove(source, destination) {
+                const name = 'Move fixture.txt';
+                const entry = path.join(source, name);
+                const target = path.join(destination, name);
+                await fs.writeFile(entry, 'Move fixture');
+                await fs.writeFile(target, 'Keep this destination');
+                const conflict = await transfer({ sources: [entry], destination, moveSources: true });
+                assert.equal(conflict.conflicts.length, 1);
+                assert.equal(await fs.readFile(entry, 'utf8'), 'Move fixture');
+                assert.equal(await fs.readFile(target, 'utf8'), 'Keep this destination');
+                await fs.unlink(target);
+                const moved = await transfer({ sources: [entry], destination, moveSources: true });
                 assert.deepEqual(moved.failures, []);
-                assert.deepEqual(moved.movedSources, [moveSource]);
-                assert.equal(await fs.readFile(path.join(shareFixture, path.basename(moveSource)), 'utf8'), 'Move fixture');
-                await assert.rejects(fs.stat(moveSource), { code: 'ENOENT' });
+                assert.equal(moved.movedSources.length, 1);
+                assert.equal(await fs.readFile(target, 'utf8'), 'Move fixture');
+                await assert.rejects(fs.stat(entry), { code: 'ENOENT' });
+                await fs.unlink(target);
+            }
+            await exerciseMove(fixture, destination);
+            console.log('Local file-operation cases passed');
+            for (const [kind, root] of [['UNC', uncRoot], ['mapped drive', mappedRoot]]) {
+                if (!root) {
+                    console.log(`SMB ${kind} cases skipped (fixture root omitted)`);
+                    continue;
+                }
+                const shareFixture = await fs.mkdtemp(path.join(root, 'sfm-smoke-'));
+                shareFixtures.push(shareFixture);
+                await exerciseTransfers(shareFixture);
+                await exerciseMove(fixture, shareFixture);
+                await exerciseMove(shareFixture, fixture);
+                console.log(`SMB ${kind} file-operation cases passed`);
             }
             const properties = await invoke('entry_properties', { path: sample });
             assert.equal(properties.windowsAccess.read, true);
@@ -268,7 +321,7 @@ async function smoke() {
             await closed;
         }
         await fs.rm(fixture, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-        if (shareFixture) await fs.rm(shareFixture, { recursive: true, force: true });
+        await Promise.all(shareFixtures.map(directory => fs.rm(directory, { recursive: true, force: true })));
     }
 }
 

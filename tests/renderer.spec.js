@@ -73,7 +73,7 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
             if (command === 'open_entry') throw new Error('<strong>Access denied</strong>');
             if (command === 'list_directory') return { entries: [
                 { name: '<literal>', path: '/home/test/<literal>', size: 32, mtime: 1735408550 },
-                { name: 'Beta', path: '/home/test/Beta' }
+                { name: 'Beta', path: '/home/test/Beta', isDirectory: true }
             ], failures: [] };
             if (command === 'start_copy') {
                 window.copyCalls.push({ sources: args.sources, overwrites: args.overwrites, destination: args.destination });
@@ -103,7 +103,9 @@ test('copy conflicts collect Keep and Overwrite choices without changing the cli
     await expect(dialog.locator('literal')).toHaveCount(0);
     await dialog.locator('.tauri-conflict-row').first().getByRole('button', { name: 'Overwrite', exact: true }).click();
     expect(await page.evaluate(() => window.copyCalls.length)).toBe(1);
-    await dialog.getByRole('button', { name: 'Keep', exact: true }).click();
+    const folderConflict = dialog.locator('.tauri-conflict-row').filter({ hasText: '/home/test/Beta' });
+    await expect(folderConflict.locator('.bi-folder')).toHaveCount(1);
+    await folderConflict.getByRole('button', { name: 'Keep', exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(page.locator('.footer .msg')).toHaveText('Copied “<literal>” to “Home”');
     const calls = await page.evaluate(() => window.copyCalls);
@@ -223,7 +225,7 @@ test('copy and paste retain sources and refresh the destination', async ({ page 
     await expect(bar).toHaveAttribute('value', '2');
     await expect(page.locator('#tauri-progress-status')).toHaveText('Copying: 2 Bytes of 5 Bytes');
     await page.clock.fastForward(3500);
-    await expect(status).toHaveText('Copied 1 item.');
+    await expect(status).toBeEmpty();
     await expect(bar).toHaveAttribute('value', '2');
     await page.evaluate(() => window.updateCopy(5));
     await expect(page.locator('#tauri-progress-status')).toHaveText('Finishing: 5 Bytes of 5 Bytes');
@@ -2936,6 +2938,8 @@ test('listing counts expire without reserving a footer and operation status stay
     expect(workspaceBox.y + workspaceBox.height - statusBox.y - statusBox.height).toBe(8);
     await page.clock.fastForward(5000);
     await expect(status).toBeEmpty();
+    await expect(panel).toBeHidden();
+    expect(await panel.boundingBox()).toBeNull();
     expect(await main.boundingBox()).toEqual(mainBox);
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
     await expect(status).toHaveText('“Alpha” selected (5 bytes)');
@@ -2946,10 +2950,13 @@ test('listing counts expire without reserving a footer and operation status stay
     await page.keyboard.press('Control+c');
     await page.keyboard.press('Control+v');
     await expect(panel.getByRole('progressbar')).toBeVisible();
-    await expect(status).toHaveText('Copied 1 item.');
+    await expect(status).toBeEmpty();
+    await expect(status).toHaveAttribute('title', '');
+    await expect(panel.getByRole('group')).toHaveCount(1);
     await page.evaluate(event => window.operationProgress.onmessage(event), successfulTransfer);
     await expect(status).toHaveText('Copied “Alpha” to “Home”');
     await expect(status).toHaveAttribute('data-state', 'success');
+    await expect(panel.getByRole('group')).toHaveCount(0);
     await expect(status).toHaveAttribute('role', 'status');
     await expect(status).toHaveAttribute('aria-atomic', 'true');
     await page.clock.fastForward(5000);
@@ -3241,6 +3248,7 @@ test('Paste waits on overlapping paths and starts after the running copy release
     await expect(waiting).toBeHidden();
     const running = page.getByRole('group', { name: 'Copy to /home/test', exact: true });
     await expect(running.getByRole('progressbar')).toBeVisible();
+    await expect(page.locator('.footer .msg')).toBeEmpty();
     expect(await page.evaluate(() => window.operations.map(operation => operation.sources)))
         .toEqual([['/home/test/Alpha'], ['/home/test/Beta']]);
     await page.evaluate(event => window.operationChannels[1].onmessage(event), successfulTransfer);
@@ -5163,6 +5171,7 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
                     const name = { compress: 'notes.zip', 'compress-tar-gz': 'notes.tar.gz', extract: 'notes' }[args.archive];
                     const path = args.destination + '/' + name;
                     args.progress.onmessage({ phase: 'copying', bytes: 512, totalBytes: 1024, count: 1 });
+                    window.finalizeArchive = () => args.progress.onmessage({ phase: 'finalizing', smb: true });
                     window.finishArchive = () => {
                         result.completed.push(path);
                         args.progress.onmessage({
@@ -5188,6 +5197,8 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
         { mode: 'compress', sources: ['/home/test/notes.txt', '/home/test/report.txt'] },
         { mode: 'compress', sources: ['/home/test/notes.txt', '/home/test/report.txt'] }
     ]);
+    await page.evaluate(() => window.finalizeArchive());
+    await expect(page.locator('#tauri-progress-status')).toHaveText('Finalizing on SMB…');
     await page.evaluate(() => window.finishArchive());
     await expect(page.getByText('Compressed 2 items into “notes.zip”', { exact: true })).toBeVisible();
     await expect(entry('notes.zip')).toHaveCount(1);

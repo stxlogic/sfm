@@ -28,9 +28,35 @@ struct DeleteWorkspace<'a> {
     _active: ActiveWorkspace,
 }
 
+#[cfg(target_os = "linux")]
+fn mounted_provider(path: &Path) -> bool {
+    let path_text = path.to_string_lossy();
+    if path_text.contains("/gvfs/")
+        || path_text.contains("/.gvfs/")
+        || path_text.contains("/.cache/gvfs/")
+        || path_text.starts_with("smb://")
+        || path_text.starts_with("sftp://")
+        || path_text.starts_with("dav://")
+        || path_text.starts_with("davs://")
+        || path_text.starts_with("ftp://")
+    {
+        return true;
+    }
+
+    crate::common::devices::filesystem_type(path)
+        .as_deref()
+        .is_some_and(crate::common::devices::network_filesystem)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mounted_provider(_path: &Path) -> bool {
+    false
+}
+
 impl<'a> DeleteWorkspace<'a> {
-    fn create(parent: &'a OwnedFd) -> io::Result<Self> {
+    fn create(parent: &'a OwnedFd, parent_path: &Path) -> io::Result<Self> {
         let parent_stat = fstat(parent)?;
+        let provider_managed = mounted_provider(parent_path);
         for _ in 0..1000 {
             let nonce = NEXT_WORKSPACE.fetch_add(1, Ordering::Relaxed);
             let name = format!(".efm-delete-{}-{nonce}", std::process::id());
@@ -44,10 +70,14 @@ impl<'a> DeleteWorkspace<'a> {
                 Ok(()) => {
                     let directory = open_child(parent, &name, true)?;
                     let stat = fstat(&directory)?;
-                    if stat.st_uid != unsafe { libc::geteuid() } || stat.st_mode & 0o077 != 0 {
+                    if !provider_managed
+                        && (stat.st_uid != unsafe { libc::geteuid() } || stat.st_mode & 0o077 != 0)
+                    {
                         return Err(io::Error::other("Delete workspace is not private"));
                     }
-                    rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)?;
+                    if !provider_managed {
+                        rustix::fs::flock(&directory, rustix::fs::FlockOperation::LockExclusive)?;
+                    }
                     return Ok(Self {
                         parent,
                         name,
@@ -549,7 +579,7 @@ impl DeletePlan {
             return result;
         } else {
             self.verify_parent()
-                .and_then(|()| DeleteWorkspace::create(&self.parent))
+                .and_then(|()| DeleteWorkspace::create(&self.parent, &self.parent_path))
         };
         for entry in &self.entries {
             if flag.load(Ordering::Acquire) {

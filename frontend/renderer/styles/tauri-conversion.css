@@ -506,6 +506,7 @@ html.window-maximized {
     padding: 0;
     background: transparent;
     border: 0;
+    transition: none;
     pointer-events: none;
 }
 
@@ -1175,12 +1176,9 @@ html.window-maximized {
     pointer-events: auto;
 }
 
-.tauri-operation-progress:not(:has(> .msg:not(:empty), > .progress)) {
-    position: absolute;
-    padding: 0;
-    border: 0;
-    background: transparent;
-    pointer-events: none;
+.tauri-operation-progress[data-empty] {
+    /* Keep the live region mounted without painting an empty panel. */
+    display: contents;
 }
 
 .tauri-operation-progress .msg {
@@ -1190,13 +1188,18 @@ html.window-maximized {
     white-space: nowrap;
 }
 
-.tauri-operation-progress .msg:empty {
+.tauri-operation-progress .msg[data-empty] {
     position: absolute;
-    opacity: 0;
+    inline-size: 0;
+    block-size: 0;
     pointer-events: none;
 }
 
-.tauri-operation-progress .msg:not(:empty) + .progress {
+.tauri-operation-progress > .progress {
+    background: transparent;
+}
+
+.tauri-operation-progress .msg:not([data-empty]) + .progress {
     margin-block-start: 4px;
 }
 

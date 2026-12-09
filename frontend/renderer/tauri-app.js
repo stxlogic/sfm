@@ -801,12 +801,19 @@ function showListingStatus(tab, showCount = true) {
     showMessage(text, state, state === 'listing' && !tab.selected.size);
 }
 
+function updateStatusPanel() {
+    const emptyMessage = !message.textContent;
+    message.toggleAttribute('data-empty', emptyMessage);
+    operationProgress.toggleAttribute('data-empty', emptyMessage && operationProgress.childElementCount === 1);
+}
+
 function showMessage(text, state = 'info', transient = false) {
     clearTimeout(statusDismissTimer);
     message.dataset.state = state;
     if (message.textContent !== text) {
         message.textContent = text;
         message.title = text;
+        updateStatusPanel();
     }
     if (transient && text) {
         statusDismissTimer = setTimeout(() => showListingStatus(activeTab(), false), STATUS_DISMISS_MS);
@@ -875,6 +882,7 @@ function operationConflicts({ reads, writes, transferDirectory }) {
 }
 
 function mountOperationProgress(session, label, status, determinate, waiting = false) {
+    showMessage('');
     const row = operationProgressTemplate.content.firstElementChild.cloneNode(true);
     session.row = row;
     session.progress = {
@@ -895,6 +903,7 @@ function mountOperationProgress(session, label, status, determinate, waiting = f
     bar.hidden = waiting;
     if (!waiting) activeOperations.add(session);
     operationProgress.append(row);
+    updateStatusPanel();
     updateActionButtons();
 }
 
@@ -909,6 +918,7 @@ function unmountOperationProgress(session) {
     session.finished = true;
     releaseOperation(session);
     session.row.remove();
+    updateStatusPanel();
 }
 
 async function cancelOperation(session) {
@@ -1390,6 +1400,8 @@ function setCopyProgress(session, event) {
             const copied = event.bytes > 0 ? `, ${formatSize(event.bytes)} written` : '';
             progressStatus.textContent = `${action}: ${event.count} items${copied}`;
         }
+    } else if (event.phase === 'finalizing' && !session.cancelRequested) {
+        progressStatus.textContent = event.smb ? 'Finalizing on SMB…' : 'Finalizing archive…';
     } else if (event.phase === 'finished' || event.phase === 'failed') {
         finishCopy(session, event);
     }
@@ -1460,6 +1472,7 @@ async function runCopy(session) {
     const action = archiveActions[mode]?.label.toLowerCase() || mode;
     const status = archiveActions[mode] ? 'Preparing archive…' : `Preparing ${action}...`;
     if (session.row) {
+        if (message.dataset.state === 'success') showMessage('');
         session.progress.status.textContent = status;
         session.progress.bar.value = 0;
         session.progress.bar.hidden = false;

@@ -99,14 +99,22 @@ pub struct DiskSpace {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn check_write_space(directory: &std::fs::File, required: u64) -> std::io::Result<()> {
-    let Ok(space) = rustix::fs::fstatvfs(directory) else {
+    check_available_space(available_write_space(directory), required)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn available_write_space(directory: &std::fs::File) -> Option<u64> {
+    let space = rustix::fs::fstatvfs(directory).ok()?;
+    // Some providers report no usable capacity information.
+    (space.f_blocks > 0 && space.f_frsize > 0)
+        .then(|| space.f_bavail.saturating_mul(space.f_frsize))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn check_available_space(available: Option<u64>, required: u64) -> std::io::Result<()> {
+    let Some(available) = available else {
         return Ok(());
     };
-    // Some providers report no usable capacity information.
-    if space.f_blocks == 0 || space.f_frsize == 0 {
-        return Ok(());
-    }
-    let available = space.f_bavail.saturating_mul(space.f_frsize);
     if required > available {
         return Err(std::io::Error::new(
             std::io::ErrorKind::StorageFull,
@@ -305,11 +313,55 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
 }
 
 #[cfg(target_os = "linux")]
-fn network_filesystem(filesystem: &str) -> bool {
+pub(crate) fn network_filesystem(filesystem: &str) -> bool {
     matches!(
         filesystem,
-        "cifs" | "smb3" | "nfs" | "nfs4" | "sshfs" | "fuse.sshfs" | "davfs" | "fuse.davfs"
+        "cifs"
+            | "smb3"
+            | "nfs"
+            | "nfs4"
+            | "sshfs"
+            | "fuse.sshfs"
+            | "davfs"
+            | "fuse.davfs"
+            | "9p"
+            | "ceph"
+            | "afs"
     )
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn filesystem_type(path: &std::path::Path) -> Option<String> {
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
+    filesystem_type_from_mountinfo(path, &mountinfo)
+}
+
+#[cfg(target_os = "linux")]
+fn filesystem_type_from_mountinfo(path: &std::path::Path, mountinfo: &str) -> Option<String> {
+    use std::os::unix::ffi::OsStringExt;
+
+    mountinfo
+        .lines()
+        .filter_map(|line| {
+            let (mount_fields, filesystem_fields) = line.split_once(" - ")?;
+            let mount = mount_fields.split_whitespace().nth(4)?;
+            let filesystem = filesystem_fields.split_whitespace().next()?;
+            let mut decoded = Vec::new();
+            let mut bytes = mount.as_bytes().iter().copied();
+            while let Some(byte) = bytes.next() {
+                if byte == b'\\' {
+                    let digits = [bytes.next()?, bytes.next()?, bytes.next()?];
+                    decoded.push(u8::from_str_radix(std::str::from_utf8(&digits).ok()?, 8).ok()?);
+                } else {
+                    decoded.push(byte);
+                }
+            }
+            let mount = std::path::PathBuf::from(std::ffi::OsString::from_vec(decoded));
+            path.starts_with(&mount)
+                .then_some((mount.as_os_str().len(), filesystem.to_owned()))
+        })
+        .max_by_key(|(length, _)| *length)
+        .map(|(_, filesystem)| filesystem)
 }
 
 #[cfg(target_os = "linux")]
@@ -646,6 +698,45 @@ mod tests {
     use super::*;
     use gio::prelude::CancellableExt;
     use std::{sync::mpsc::sync_channel, time::Duration};
+
+    #[test]
+    fn available_space_checks_handle_unknown_and_insufficient_capacity() {
+        assert!(check_available_space(None, u64::MAX).is_ok());
+        assert!(check_available_space(Some(10), 10).is_ok());
+        let error = check_available_space(Some(9), 10).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::StorageFull);
+        assert!(error.to_string().contains("1 bytes short"));
+    }
+
+    #[test]
+    fn mountinfo_filesystem_type_handles_optional_fields_and_nested_mounts() {
+        let mountinfo = concat!(
+            "41 30 0:38 / /mnt/share rw,relatime shared:700 - cifs server/share rw\n",
+            "42 30 0:39 / /mnt/share/local rw,relatime - ext4 /dev/local rw\n",
+            "43 30 0:40 / /mnt/network\\040share rw - nfs server:/share rw\n",
+        );
+        assert_eq!(
+            filesystem_type_from_mountinfo(std::path::Path::new("/mnt/share/folder"), mountinfo)
+                .as_deref(),
+            Some("cifs")
+        );
+        assert_eq!(
+            filesystem_type_from_mountinfo(
+                std::path::Path::new("/mnt/share/local/folder"),
+                mountinfo
+            )
+            .as_deref(),
+            Some("ext4")
+        );
+        assert_eq!(
+            filesystem_type_from_mountinfo(
+                std::path::Path::new("/mnt/network share/folder"),
+                mountinfo
+            )
+            .as_deref(),
+            Some("nfs")
+        );
+    }
 
     #[test]
     fn stalled_disk_space_probe_cancels_and_a_new_probe_can_succeed() {

@@ -103,21 +103,34 @@ fn identity(path: &Path) -> io::Result<String> {
  * * `Err` if the metadata could not be retrieved.
  */
 pub(super) fn version(path: &Path) -> io::Result<String> {
+    version_with_policy(path, false)
+}
+
+fn version_with_policy(path: &Path, ignore_timestamps: bool) -> io::Result<String> {
     let stat = fs::symlink_metadata(path)?;
-    Ok(format!(
-        "{}:{}:{}:{}:{}:{}",
-        format_args!(
-            "{}:{}:{}",
-            stat.dev(),
-            stat.ino(),
-            stat.mode() & libc::S_IFMT
-        ),
-        stat.len(),
-        stat.mtime(),
-        stat.mtime_nsec(),
-        stat.ctime(),
-        stat.ctime_nsec()
-    ))
+    let identity = format!(
+        "{}:{}:{}:{}",
+        stat.dev(),
+        stat.ino(),
+        stat.mode() & libc::S_IFMT,
+        if ignore_timestamps && stat.is_dir() {
+            0
+        } else {
+            stat.len()
+        }
+    );
+    if ignore_timestamps {
+        Ok(identity)
+    } else {
+        Ok(format!(
+            "{}:{}:{}:{}:{}",
+            identity,
+            stat.mtime(),
+            stat.mtime_nsec(),
+            stat.ctime(),
+            stat.ctime_nsec()
+        ))
+    }
 }
 
 /**
@@ -312,7 +325,7 @@ fn recover_workspace(
  * * `Ok(Vec<String>)` containing messages about the recovery process.
  * * `Err` if there was an error during the recovery process.
  */
-fn recover_directory(
+pub(super) fn recover_directory(
     parent: &Path,
     directory: &File,
     flag: &AtomicBool,
@@ -594,10 +607,8 @@ fn copy_entry(
             copy_user_xattrs(&input, &output);
             output.set_times(FileTimes::new().set_modified(input_metadata.modified()?))?;
         }
-        if let Err(error) = output.set_permissions(input.metadata()?.permissions()) {
-            if error.kind() != io::ErrorKind::Unsupported || !is_mtp_path(destination) {
-                return Err(error);
-            }
+        if directory_modes.is_some() {
+            output.set_permissions(input.metadata()?.permissions())?;
         }
         output.sync_all()?;
     } else {
@@ -647,6 +658,16 @@ fn is_mtp_path(path: &Path) -> bool {
                 .as_encoded_bytes()
                 .starts_with(b"mtp:host=")
         })
+}
+
+fn preserve_local_metadata(path: &Path) -> bool {
+    !path.starts_with(gio::glib::user_runtime_dir().join("gvfs")) && !is_network_path(path)
+}
+
+fn is_network_path(path: &Path) -> bool {
+    crate::common::devices::filesystem_type(path)
+        .as_deref()
+        .is_some_and(crate::common::devices::network_filesystem)
 }
 
 fn copy_to_mtp(
@@ -804,31 +825,39 @@ fn verify_entry(source: &Path, staged: &Path, flag: &AtomicBool) -> io::Result<b
  * * `Ok(Vec<(PathBuf, String)>)` containing the paths and versions of the entries.
  * * `Err` if there was an error during snapshot generation.
  */
-fn tree_snapshot(path: &Path, flag: &AtomicBool) -> io::Result<Vec<(PathBuf, String)>> {
+fn tree_snapshot(
+    path: &Path,
+    flag: &AtomicBool,
+    ignore_remote_timestamps: bool,
+) -> io::Result<Vec<(PathBuf, String)>> {
     fn visit(
         path: &Path,
         depth: usize,
         result: &mut Vec<(PathBuf, String)>,
         flag: &AtomicBool,
+        ignore_remote_timestamps: bool,
     ) -> io::Result<()> {
         cancelled(flag)?;
         if depth > MAX_DEPTH || result.len() >= MAX_ENTRIES {
             return Err(io::Error::other("Move scan limit exceeded"));
         }
-        result.push((path.to_owned(), version(path)?));
+        result.push((
+            path.to_owned(),
+            version_with_policy(path, ignore_remote_timestamps)?,
+        ));
         if fs::symlink_metadata(path)?.is_dir() {
             let mut children = fs::read_dir(path)?
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<io::Result<Vec<_>>>()?;
             children.sort();
             for child in children {
-                visit(&child, depth + 1, result, flag)?;
+                visit(&child, depth + 1, result, flag, ignore_remote_timestamps)?;
             }
         }
         Ok(())
     }
     let mut result = Vec::new();
-    visit(path, 0, &mut result, flag)?;
+    visit(path, 0, &mut result, flag, ignore_remote_timestamps)?;
     Ok(result)
 }
 
@@ -902,13 +931,14 @@ fn copy_one(
             "Source is already in the destination directory",
         ));
     }
+    let source_is_network = is_network_path(&source);
     let destination = match planned {
         Some(path) if path.parent() == Some(destination_directory.as_path()) => path.to_owned(),
         Some(_) => return Err(io::Error::other("Copy destination directory changed")),
         None => unique_copy_destination(&source, &destination_directory)?,
     };
     let snapshot = if move_sources {
-        Some(tree_snapshot(&source, flag)?)
+        Some(tree_snapshot(&source, flag, source_is_network)?)
     } else {
         None
     };
@@ -990,10 +1020,7 @@ fn copy_one(
         Ok(())
     };
     let staged = workspace.join("replacement");
-    // GVFS providers differ in their support for local metadata.
-    let mut directory_modes = (!destination_directory
-        .starts_with(gio::glib::user_runtime_dir().join("gvfs")))
-    .then(Vec::new);
+    let mut directory_modes = preserve_local_metadata(&destination_directory).then(Vec::new);
     let mut applied_modes = 0;
     let mut published = false;
     let result = (|| {
@@ -1086,13 +1113,20 @@ fn copy_one(
             cancelled(flag)?;
             check_directories()?;
             let destination_versions: std::collections::HashMap<_, _> =
-                tree_snapshot(&target, flag)?.into_iter().collect();
-            if identity(&target)? != replacement_identity
-                || snapshot.as_ref() != Some(&tree_snapshot(&source, flag)?)
-                || !verify_entry(&source, &target, flag)?
-            {
+                tree_snapshot(&target, flag, false)?.into_iter().collect();
+            if identity(&target)? != replacement_identity {
                 return Err(io::Error::other(
-                    "Destination committed; source changed, so source retained",
+                    "Destination changed after Move copy; source retained",
+                ));
+            }
+            if snapshot.as_ref() != Some(&tree_snapshot(&source, flag, source_is_network)?) {
+                return Err(io::Error::other(
+                    "Source changed after Move copy; source retained",
+                ));
+            }
+            if !verify_entry(&source, &target, flag)? {
+                return Err(io::Error::other(
+                    "Destination verification failed after Move copy; source retained",
                 ));
             }
             let versions: std::collections::HashMap<_, _> = snapshot.unwrap().into_iter().collect();
@@ -1125,11 +1159,14 @@ fn copy_one(
                     }
                     if file {
                         let unchanged = if staged_source == path {
-                            versions.get(path) == Some(&version(path)?)
+                            versions.get(path)
+                                == Some(&version_with_policy(path, source_is_network)?)
                         } else {
-                            let source_version = version(staged_source)?;
+                            let source_version =
+                                version_with_policy(staged_source, source_is_network)?;
                             verify_entry(staged_source, &item_target, flag)?
-                                && source_version == version(staged_source)?
+                                && source_version
+                                    == version_with_policy(staged_source, source_is_network)?
                                 && expected_target == Some(&version(&item_target)?)
                         };
                         if !unchanged {
@@ -1310,6 +1347,27 @@ pub fn transfer(
 
 // ponytail: use verified copy then guarded cleanup on every filesystem; a rename
 // fast path can be added once it offers the same verification/recovery contract.
+pub(super) struct DestinationLock(pub(super) File);
+
+impl Drop for DestinationLock {
+    fn drop(&mut self) {
+        // A forked child can retain the open file description until exec.
+        // Release the flock explicitly so closing our fd is enough to proceed.
+        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
+    }
+}
+
+pub(super) fn lock_destination(destination: &Path) -> io::Result<DestinationLock> {
+    // Share the destination lock with copy and recovery.
+    let directory = File::open(destination)?;
+    if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err(io::Error::other(
+            "Destination is busy with another copy or recovery",
+        ));
+    }
+    Ok(DestinationLock(directory))
+}
+
 /**
  * Transfers multiple files or directories to the specified destination directory, with support for handling overwrites and moving sources.
  *
@@ -1337,12 +1395,7 @@ pub fn transfer_with_progress(
     // ponytail: one advisory lock per destination directory; per-entry locking
     // can replace this if concurrent transfers into one directory are needed.
     let guard = (|| {
-        let directory = File::open(destination)?;
-        if unsafe { libc::flock(directory.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::other(
-                "Destination is busy with another copy or recovery",
-            ));
-        }
+        let lock = lock_destination(destination)?;
         if let Some(paths) = destinations {
             let actual = destination.canonicalize()?;
             if paths.len() != sources.len()
@@ -1357,14 +1410,14 @@ pub fn transfer_with_progress(
             destinations.map(|paths| paths.iter().filter_map(|path| path.file_name()).collect());
         result.recovery = recover_directory(
             destination,
-            &directory,
+            &lock.0,
             flag,
             target_names.as_ref(),
             &mut result.changed_destinations,
         )?;
-        Ok::<_, io::Error>(directory)
+        Ok::<_, io::Error>(lock)
     })();
-    let directory = match guard {
+    let lock = match guard {
         Ok(guard) => guard,
         Err(error) => {
             result.cancelled =
@@ -1380,7 +1433,7 @@ pub fn transfer_with_progress(
     if let Some(bytes) = sizes.iter().try_fold(0u64, |total, size| {
         size.map(|bytes| total.saturating_add(bytes))
     }) {
-        if let Err(error) = crate::common::devices::check_write_space(&directory, bytes) {
+        if let Err(error) = crate::common::devices::check_write_space(&lock.0, bytes) {
             result.failures.push(CopyFailure {
                 source: destination.to_string_lossy().into_owned(),
                 message: error.to_string(),
@@ -1398,7 +1451,7 @@ pub fn transfer_with_progress(
         match copy_one(
             Path::new(source),
             destination,
-            &directory,
+            &lock.0,
             destinations.map(|paths| paths[index].as_path()),
             overwrite,
             sizes[index],
@@ -1448,12 +1501,164 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    struct CleanupPath(std::path::PathBuf);
+
+    impl Drop for CleanupPath {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     fn fixture(name: &str) -> std::path::PathBuf {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         std::env::temp_dir().join(format!("efm-tauri-copy-{name}-{nonce}"))
+    }
+
+    #[test]
+    #[ignore = "requires a writable mounted SMB share; set SFM_SMB_TEST_DIR"]
+    fn mounted_smb_copy_and_move_avoid_local_permission_metadata() {
+        let share = std::path::PathBuf::from(std::env::var_os("SFM_SMB_TEST_DIR").unwrap());
+        let filesystem = crate::common::devices::filesystem_type(&share).unwrap();
+        assert!(crate::common::devices::network_filesystem(&filesystem));
+        assert!(!super::preserve_local_metadata(&share));
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let remote = CleanupPath(share.join(format!(
+            ".sfm-smb-transfer-test-{}-{nonce}",
+            std::process::id()
+        )));
+        fs::create_dir(&remote.0).unwrap();
+        let local = CleanupPath(fixture("smb-transfer"));
+        fs::create_dir(&local.0).unwrap();
+        let flag = AtomicBool::new(false);
+
+        let copy_source = local.0.join("copy.txt");
+        fs::write(&copy_source, b"copy to SMB").unwrap();
+        let copied = super::transfer(
+            &[copy_source.to_string_lossy().into_owned()],
+            &remote.0,
+            &[],
+            false,
+            &flag,
+            |_| {},
+        );
+        assert!(
+            copied.failures.is_empty(),
+            "{:?}",
+            copied
+                .failures
+                .iter()
+                .map(|failure| &failure.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(fs::read(remote.0.join("copy.txt")).unwrap(), b"copy to SMB");
+        assert_eq!(fs::read(&copy_source).unwrap(), b"copy to SMB");
+
+        let cancelled_source = local.0.join("cancelled.txt");
+        fs::write(&cancelled_source, vec![42; 128 * 1024]).unwrap();
+        let cancelled = super::transfer_with_progress(
+            &[cancelled_source.to_string_lossy().into_owned()],
+            &remote.0,
+            None,
+            &[],
+            false,
+            &flag,
+            |event| {
+                if matches!(event, super::TransferProgress::Written(_)) {
+                    flag.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(cancelled.cancelled);
+        assert!(cancelled.completed.is_empty());
+        assert_eq!(fs::read(&cancelled_source).unwrap(), vec![42; 128 * 1024]);
+        assert_eq!(fs::read_dir(&remote.0).unwrap().count(), 1);
+        flag.store(false, Ordering::Release);
+
+        let move_source = local.0.join("move-to-smb.txt");
+        fs::write(&move_source, b"move to SMB").unwrap();
+        let moved_to_share = super::transfer(
+            &[move_source.to_string_lossy().into_owned()],
+            &remote.0,
+            &[],
+            true,
+            &flag,
+            |_| {},
+        );
+        assert!(
+            moved_to_share.failures.is_empty(),
+            "{:?}",
+            moved_to_share
+                .failures
+                .iter()
+                .map(|failure| &failure.message)
+                .collect::<Vec<_>>()
+        );
+        assert!(!move_source.exists());
+        let moved = remote.0.join("move-to-smb.txt");
+        assert_eq!(fs::read(&moved).unwrap(), b"move to SMB");
+        let existing = remote.0.join("copy.txt");
+        let error = crate::common::libfs::rename_noreplace(&moved, &existing).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"copy to SMB");
+        assert_eq!(fs::read(&moved).unwrap(), b"move to SMB");
+        let renamed = remote.0.join("renamed.txt");
+        crate::common::libfs::rename_noreplace(&moved, &renamed).unwrap();
+        assert!(!moved.exists());
+        assert_eq!(fs::read(&renamed).unwrap(), b"move to SMB");
+
+        let move_from_share = remote.0.join("move-from-smb.txt");
+        fs::write(&move_from_share, b"move from SMB").unwrap();
+        let moved_from_share = super::transfer(
+            &[move_from_share.to_string_lossy().into_owned()],
+            &local.0,
+            &[],
+            true,
+            &flag,
+            |_| {},
+        );
+        assert!(
+            moved_from_share.failures.is_empty(),
+            "{:?}",
+            moved_from_share
+                .failures
+                .iter()
+                .map(|failure| &failure.message)
+                .collect::<Vec<_>>()
+        );
+        assert!(!move_from_share.exists());
+        assert_eq!(
+            fs::read(local.0.join("move-from-smb.txt")).unwrap(),
+            b"move from SMB"
+        );
+
+        let delete_source = remote.0.join("delete-from-smb.txt");
+        fs::write(&delete_source, b"delete from SMB").unwrap();
+        let deleted = crate::workers::delete_worker::scan(
+            &remote.0,
+            &["delete-from-smb.txt".to_owned()],
+            &flag,
+            |_| {},
+        )
+        .unwrap()
+        .execute(&flag, |_, _| {});
+        assert_eq!(deleted.removed, 1);
+        assert!(
+            deleted.failures.is_empty(),
+            "{:?}",
+            deleted
+                .failures
+                .iter()
+                .map(|failure| &failure.message)
+                .collect::<Vec<_>>()
+        );
+        assert!(!delete_source.exists());
     }
 
     #[test]
@@ -2272,6 +2477,84 @@ mod tests {
     }
 
     #[test]
+    fn releasing_destination_lock_allows_retry_even_with_an_inherited_fd() {
+        let root = CleanupPath(fixture("inherited-lock"));
+        fs::create_dir(&root.0).unwrap();
+        let lock = super::lock_destination(&root.0).unwrap();
+        let inherited = lock.0.try_clone().unwrap();
+        assert!(super::lock_destination(&root.0).is_err());
+        drop(lock);
+        let retry = super::lock_destination(&root.0).unwrap();
+        assert!(inherited.metadata().unwrap().is_dir());
+        drop(retry);
+    }
+
+    #[test]
+    fn directory_overwrite_retains_nested_conflicts_and_destination_only_children_in_backup() {
+        for moving in [false, true] {
+            let root = CleanupPath(crash_fixture());
+            let source = root.0.join("source/tree");
+            let destination = root.0.join("destination");
+            let target = destination.join("tree");
+            fs::create_dir(source.join("nested")).unwrap();
+            fs::create_dir(target.join("nested")).unwrap();
+            fs::write(source.join("nested/shared"), b"incoming").unwrap();
+            fs::write(target.join("nested/shared"), b"original").unwrap();
+            fs::write(target.join("nested/unique"), b"destination only").unwrap();
+            let sources = [source.to_string_lossy().into_owned()];
+            let flag = AtomicBool::new(false);
+
+            let conflict = super::transfer(&sources, &destination, &[], moving, &flag, |_| {});
+            assert!(conflict.completed.is_empty());
+            assert_eq!(conflict.conflicts.len(), 1);
+            assert_eq!(fs::read(source.join("nested/shared")).unwrap(), b"incoming");
+            assert_eq!(fs::read(target.join("nested/shared")).unwrap(), b"original");
+            assert_eq!(
+                fs::read(target.join("nested/unique")).unwrap(),
+                b"destination only"
+            );
+
+            let overwritten = super::transfer(
+                &sources,
+                &destination,
+                &conflict.conflicts,
+                moving,
+                &flag,
+                |_| {},
+            );
+            assert!(
+                overwritten.failures.is_empty(),
+                "moving={moving}: {:?}",
+                overwritten
+                    .failures
+                    .iter()
+                    .map(|failure| &failure.message)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(overwritten.changed_destinations, [target.clone()]);
+            assert!(overwritten.conflicts.is_empty());
+            assert_eq!(fs::read(target.join("nested/shared")).unwrap(), b"incoming");
+            assert_eq!(source.exists(), !moving);
+            if !moving {
+                assert_eq!(fs::read(source.join("nested/shared")).unwrap(), b"incoming");
+            }
+            assert!(!target.join("nested/unique").exists());
+
+            let backup = fs::read_dir(&destination)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .map(|path| path.join("original"))
+                .find(|path| path.is_dir())
+                .unwrap();
+            assert_eq!(fs::read(backup.join("nested/shared")).unwrap(), b"original");
+            assert_eq!(
+                fs::read(backup.join("nested/unique")).unwrap(),
+                b"destination only"
+            );
+        }
+    }
+
+    #[test]
     fn changed_conflict_requires_review_and_preserves_new_destination() {
         let root = fixture("stale");
         fs::create_dir_all(root.join("source")).unwrap();
@@ -2315,7 +2598,15 @@ mod tests {
             &flag,
             |_| flag.store(true, Ordering::Release),
         );
-        assert!(result.cancelled);
+        assert!(
+            result.cancelled,
+            "{:?}",
+            result
+                .failures
+                .iter()
+                .map(|failure| &failure.message)
+                .collect::<Vec<_>>()
+        );
         assert!(result.completed.is_empty());
         assert_eq!(
             fs::read(root.join("destination/file")).unwrap(),

@@ -134,6 +134,24 @@ fn entry_name(path: &Path) -> io::Result<&str> {
     Ok(name)
 }
 
+pub(super) fn unique_extraction_target(destination: &Path, stem: &str) -> io::Result<PathBuf> {
+    for index in 0..100_000 {
+        let name = if index == 0 {
+            stem.to_owned()
+        } else {
+            format!("{stem} ({index})")
+        };
+        crate::validate_entry_name(&name).map_err(io::Error::other)?;
+        let target = destination.join(name);
+        match fs::symlink_metadata(&target) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(target),
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("No available extraction folder name"))
+}
+
 fn add_entries(
     path: PathBuf,
     name: String,
@@ -299,8 +317,8 @@ pub fn extract(
         return Err(io::Error::other("Windows extraction supports ZIP files"));
     }
     crate::validate_entry_name(stem).map_err(io::Error::other)?;
-    let target = destination.join(stem);
     let _destination = hold_directory(destination, cancelled)?;
+    let target = unique_extraction_target(destination, stem)?;
     let _parent = hold_directory(source.parent().unwrap(), cancelled)?;
     let file = open_entry(source, FILE_GENERIC_READ)?;
     let metadata = file.metadata()?;
@@ -383,6 +401,9 @@ mod tests {
     #[test]
     fn extracts_a_zip_and_rejects_parent_paths_without_publication() -> io::Result<()> {
         let root = tempfile::tempdir()?;
+        fs::create_dir(root.path().join("Valid"))?;
+        fs::write(root.path().join("Valid/keep.txt"), b"keep")?;
+        fs::write(root.path().join("Valid (1)"), b"keep")?;
         let cancelled = AtomicBool::new(false);
         for (name, archive_path) in [("Valid", "Folder/Report.txt"), ("Invalid", "../Escape.txt")] {
             let path = root.path().join(format!("{name}.zip"));
@@ -392,14 +413,18 @@ mod tests {
             writer.finish()?;
             let result = extract(&path, root.path(), &cancelled, |_, _, _, _| {});
             if name == "Valid" {
-                assert_eq!(fs::read(result?.join("Folder/Report.txt"))?, b"report");
+                let extracted = result?;
+                assert_eq!(extracted, root.path().join("Valid (2)"));
+                assert_eq!(fs::read(extracted.join("Folder/Report.txt"))?, b"report");
+                assert_eq!(fs::read(root.path().join("Valid/keep.txt"))?, b"keep");
+                assert_eq!(fs::read(root.path().join("Valid (1)"))?, b"keep");
             } else {
                 assert!(result.is_err());
                 assert!(!root.path().join(name).exists());
                 assert!(!root.path().join("Escape.txt").exists());
             }
         }
-        assert_eq!(fs::read_dir(root.path())?.count(), 3);
+        assert_eq!(fs::read_dir(root.path())?.count(), 5);
         Ok(())
     }
 

@@ -129,8 +129,8 @@ pub fn extract_other(
     .ok_or_else(|| io::Error::other("Unsupported archive format"))?;
     let stem = &name[..name.len() - suffix.len()];
     crate::validate_entry_name(stem).map_err(io::Error::other)?;
-    let target = destination.join(stem);
     let _destination = hold_directory(destination, cancelled)?;
+    let target = super::unique_extraction_target(destination, stem)?;
     let _parent = hold_directory(source.parent().unwrap(), cancelled)?;
     let input = open_entry(source, FILE_GENERIC_READ)?;
     let metadata = input.metadata()?;
@@ -344,6 +344,10 @@ mod tests {
         ];
         for (name, encoded, member) in samples {
             let fixture = tempfile::tempdir()?;
+            let stem = name.split('.').next().unwrap();
+            fs::create_dir(fixture.path().join(stem))?;
+            fs::write(fixture.path().join(stem).join("keep.txt"), b"keep")?;
+            fs::write(fixture.path().join(format!("{stem} (1)")), b"keep")?;
             let source = fixture.path().join(name);
             fs::write(&source, STANDARD.decode(encoded).unwrap())?;
             let target = extract_other(
@@ -353,6 +357,15 @@ mod tests {
                 |_, _, _, _| {},
             )
             .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert_eq!(target, fixture.path().join(format!("{stem} (2)")));
+            assert_eq!(
+                fs::read(fixture.path().join(stem).join("keep.txt"))?,
+                b"keep"
+            );
+            assert_eq!(
+                fs::read(fixture.path().join(format!("{stem} (1)")))?,
+                b"keep"
+            );
             assert_eq!(fs::read(target.join(member))?, b"fixture\n", "{name}");
         }
         Ok(())

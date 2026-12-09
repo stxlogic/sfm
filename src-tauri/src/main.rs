@@ -319,6 +319,10 @@ enum CopyEvent {
         #[serde(rename = "totalEntries")]
         total_entries: Option<usize>,
     },
+    #[cfg(target_os = "linux")]
+    Finalizing {
+        smb: bool,
+    },
     Finished {
         result: copy_result::CopyResult,
         entries: Vec<common::libfs::FileEntry>,
@@ -477,16 +481,20 @@ async fn start_copy(
                     target,
                     &overwrites,
                     flag,
-                    |[count, bytes, total_bytes, total_entries]| {
-                        if progress
-                            .send(CopyEvent::Copying {
-                                count: count as usize,
-                                bytes,
-                                total_bytes: Some(total_bytes),
-                                total_entries: Some(total_entries as usize),
-                            })
-                            .is_err()
-                        {
+                    |update| {
+                        use workers::archive_worker::ArchiveProgress;
+                        let event = match update {
+                            ArchiveProgress::Processing([count, bytes, total_bytes, total_entries]) => {
+                                CopyEvent::Copying {
+                                    count: count as usize,
+                                    bytes,
+                                    total_bytes: Some(total_bytes),
+                                    total_entries: Some(total_entries as usize),
+                                }
+                            }
+                            ArchiveProgress::Finalizing { smb } => CopyEvent::Finalizing { smb },
+                        };
+                        if progress.send(event).is_err() {
                             flag.store(true, Ordering::Release);
                         }
                     },
@@ -2684,9 +2692,10 @@ async fn drag_files_out(window: WebviewWindow, paths: Vec<String>) -> Result<(),
                     }
                     let mut event = gdk::Event::new(gdk::EventType::ButtonPress);
                     event.set_device(Some(&pointer));
+                    // Another SFM window is a valid recipient of the URI list.
                     let targets = gtk::TargetList::new(&[gtk::TargetEntry::new(
                         "text/uri-list",
-                        gtk::TargetFlags::OTHER_APP,
+                        gtk::TargetFlags::empty(),
                         0,
                     )]);
                     let context = source

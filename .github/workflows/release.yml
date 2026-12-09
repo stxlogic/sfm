@@ -13,14 +13,19 @@ permissions:
 
 jobs:
   build:
+    env:
+      APPIMAGE_EXTRACT_AND_RUN: '1'
     strategy:
       fail-fast: false
       matrix:
         include:
           - runner: ubuntu-24.04
-            bundle: deb
-            build_script: build:deb
-            asset: 'src-tauri/target/release/bundle/deb/*.deb'
+            bundle: linux
+            build_script: build:linux
+            asset: |
+              src-tauri/target/release/bundle/deb/*.deb
+              src-tauri/target/release/bundle/rpm/*.rpm
+              src-tauri/target/release/bundle/appimage/*.AppImage
           - runner: windows-2025
             bundle: nsis
             build_script: build:windows
@@ -54,7 +59,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libarchive13t64
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev libarchive13t64 patchelf
       - run: npm ci
       - name: Run renderer tests
         if: runner.os == 'Linux'
@@ -62,6 +67,12 @@ jobs:
           npx playwright install chromium --with-deps
           npm run test:renderer
       - run: npm run ${{ matrix.build_script }} -- -- --locked
+      - name: Verify Linux artifacts
+        if: runner.os == 'Linux'
+        run: |
+          compgen -G 'src-tauri/target/release/bundle/deb/*.deb'
+          compgen -G 'src-tauri/target/release/bundle/rpm/*.rpm'
+          compgen -G 'src-tauri/target/release/bundle/appimage/*.AppImage'
       - uses: actions/upload-artifact@v4
         with:
           name: installer-${{ matrix.bundle }}
