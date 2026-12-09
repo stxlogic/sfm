@@ -1153,7 +1153,7 @@ function conflictItem(label, path, entry, readProperties = false) {
         details.textContent = [size, modified].filter(Boolean).join(' · ');
     };
     showDetails(entry);
-    if (!entry && readProperties) {
+    if (readProperties && entry?.isDirectory == null) {
         void invoke('entry_properties', { path }).then(showDetails, () => {});
     }
     return item;

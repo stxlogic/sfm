@@ -2908,12 +2908,13 @@ test('directory overwrite requires explicit confirmation and a fresh token after
     const target = destination + '/Alpha';
     const staleMessage = 'Destination changed since the conflict was shown; paste again to review it';
     await page.evaluate(({ source, destination, target, staleMessage }) => {
-        const core = window.__TAURI__.core;
+        const core = window.__TAURI_INTERNALS__;
         const original = core.invoke;
         window.folderOverwriteCalls = [];
         let currentVersion = 'tree:first';
         window.changeConflictVersion = () => { currentVersion = 'tree:changed'; };
         core.invoke = async (command, args = {}) => {
+            if (command === 'entry_properties' && [source, target].includes(args.path)) return { isDirectory: true };
             if (command !== 'start_copy') return original(command, args);
             const { sources, overwrites, destination: actualDestination } = args;
             window.folderOverwriteCalls.push({ sources, overwrites, destination: actualDestination });
