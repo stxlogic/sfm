@@ -101,5 +101,12 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          gh release create "$RELEASE_TAG" installers/* \
+          mapfile -d '' -t assets < <(find installers -type f \( \
+            -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.exe' -o -name '*.msi' \
+          \) -print0)
+          if (( ${#assets[@]} == 0 )); then
+            echo 'No installer files found' >&2
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --generate-notes
