@@ -3,6 +3,7 @@ pub use crate::copy_result::{CopyConflict, CopyResult};
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, File, FileTimes, OpenOptions};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -102,7 +103,7 @@ fn identity(path: &Path) -> io::Result<String> {
  * * `Ok(String)` containing the version if successful.
  * * `Err` if the metadata could not be retrieved.
  */
-pub(super) fn version(path: &Path) -> io::Result<String> {
+fn version(path: &Path) -> io::Result<String> {
     version_with_policy(path, false)
 }
 
@@ -839,7 +840,7 @@ fn tree_snapshot(
     ) -> io::Result<()> {
         cancelled(flag)?;
         if depth > MAX_DEPTH || result.len() >= MAX_ENTRIES {
-            return Err(io::Error::other("Move scan limit exceeded"));
+            return Err(io::Error::other("Transfer tree scan limit exceeded"));
         }
         result.push((
             path.to_owned(),
@@ -847,6 +848,7 @@ fn tree_snapshot(
         ));
         if fs::symlink_metadata(path)?.is_dir() {
             let mut children = fs::read_dir(path)?
+                .take(MAX_ENTRIES - result.len() + 1)
                 .map(|entry| entry.map(|entry| entry.path()))
                 .collect::<io::Result<Vec<_>>>()?;
             children.sort();
@@ -859,6 +861,23 @@ fn tree_snapshot(
     let mut result = Vec::new();
     visit(path, 0, &mut result, flag, ignore_remote_timestamps)?;
     Ok(result)
+}
+
+pub(super) fn overwrite_version(path: &Path, flag: &AtomicBool) -> io::Result<String> {
+    if !fs::symlink_metadata(path)?.is_dir() {
+        return version(path);
+    }
+    // Conflict tokens expire with the copy dialog. Recovery journals use inode
+    // identity separately so they remain readable across application updates.
+    let mut stamp = DefaultHasher::new();
+    for (entry, version) in tree_snapshot(path, flag, false)? {
+        entry
+            .strip_prefix(path)
+            .map_err(io::Error::other)?
+            .hash(&mut stamp);
+        version.hash(&mut stamp);
+    }
+    Ok(format!("tree:{:016x}", stamp.finish()))
 }
 
 /**
@@ -966,7 +985,7 @@ fn copy_one(
         if Path::new(&choice.destination) != destination || source == destination {
             return Err(io::Error::other("Copy conflict destination changed"));
         }
-        if version(&destination)? != choice.expected {
+        if overwrite_version(&destination, flag)? != choice.expected {
             return Err(io::Error::other(
                 "Destination changed since the conflict was shown; paste again to review it",
             ));
@@ -1045,7 +1064,7 @@ fn copy_one(
         check_directories()?;
         let replacement_identity = identity(&staged)?;
         if let Some(choice) = overwrite {
-            if version(&target)? != choice.expected {
+            if overwrite_version(&target, flag)? != choice.expected {
                 return Err(io::Error::other(
                     "Destination changed during copy; previous destination retained",
                 ));
@@ -1470,11 +1489,25 @@ pub fn transfer_with_progress(
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                result.conflicts.push(CopyConflict {
-                    source: source.clone(),
-                    destination: error.to_string(),
-                    expected: version(Path::new(&error.to_string())).unwrap_or_default(),
-                });
+                let destination = error.to_string();
+                match overwrite_version(Path::new(&destination), flag) {
+                    Ok(expected) => result.conflicts.push(CopyConflict {
+                        source: source.clone(),
+                        destination,
+                        expected,
+                    }),
+                    Err(error)
+                        if error.kind() == io::ErrorKind::Interrupted
+                            && flag.load(Ordering::Acquire) =>
+                    {
+                        result.cancelled = true;
+                        break;
+                    }
+                    Err(error) => result.failures.push(CopyFailure {
+                        source: source.clone(),
+                        message: format!("Could not inspect the conflicting destination: {error}"),
+                    }),
+                }
             }
             Err(error)
                 if error.kind() == io::ErrorKind::Interrupted && flag.load(Ordering::Acquire) =>
@@ -2551,6 +2584,50 @@ mod tests {
                 fs::read(backup.join("nested/unique")).unwrap(),
                 b"destination only"
             );
+        }
+    }
+
+    #[test]
+    fn directory_overwrite_rejects_nested_edits_before_approval_or_publication() {
+        for edit_during_copy in [false, true] {
+            let root = CleanupPath(crash_fixture());
+            let source = root.0.join("source/tree");
+            let destination = root.0.join("destination");
+            let target = destination.join("tree");
+            let nested = target.join("nested");
+            fs::create_dir(&nested).unwrap();
+            let changed = nested.join("existing.txt");
+            fs::write(&changed, b"original").unwrap();
+            let sources = [source.to_string_lossy().into_owned()];
+            let flag = AtomicBool::new(false);
+            let conflicts = copy(&sources, &destination, &flag, |_| {}).conflicts;
+            assert_eq!(conflicts.len(), 1);
+            let top_level_version = super::version(&target).unwrap();
+            if !edit_during_copy {
+                fs::write(&changed, b"modified by another process").unwrap();
+            }
+
+            let result = copy_with_overwrites(&sources, &destination, &conflicts, &flag, |count| {
+                if edit_during_copy && count == 1 {
+                    fs::write(&changed, b"modified by another process").unwrap();
+                }
+            });
+            assert_eq!(super::version(&target).unwrap(), top_level_version);
+            assert!(result.completed.is_empty());
+            let when = if edit_during_copy {
+                "during copy"
+            } else {
+                "since the conflict"
+            };
+            assert_eq!(result.failures.len(), 1);
+            assert!(
+                result.failures[0].message.contains(when),
+                "{}",
+                result.failures[0].message
+            );
+            assert_eq!(fs::read(changed).unwrap(), b"modified by another process");
+            assert_eq!(fs::read(source.join("a")).unwrap(), b"new a");
+            assert_eq!(fs::read_dir(destination).unwrap().count(), 1);
         }
     }
 

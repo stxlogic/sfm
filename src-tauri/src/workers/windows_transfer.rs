@@ -43,8 +43,7 @@ pub fn run(
             }
         };
         let outcome = (|| {
-            let name = source_name(path)?;
-            let target = destination.join(name);
+            let target = copy_destination(path, destination, move_sources)?;
             if let Some(expected) = windows_replace::version(&target)? {
                 let output = target.to_string_lossy().into_owned();
                 if overwrites.iter().any(|choice| {
@@ -83,7 +82,7 @@ pub fn run(
                 });
                 return Ok(None);
             }
-            transfer(path, destination, move_sources, cancelled, &mut report).map(Some)
+            transfer_to(path, &target, move_sources, cancelled, &mut report).map(Some)
         })();
         match outcome {
             Ok(Some((path, cleanup))) => {
@@ -126,6 +125,58 @@ fn source_name(source: &Path) -> io::Result<&str> {
     Ok(name)
 }
 
+fn copy_destination(source: &Path, destination: &Path, move_source: bool) -> io::Result<PathBuf> {
+    let name = source_name(source)?;
+    let original = destination.join(name);
+    if move_source || !same_directory(source, destination)? || !path_exists(&original)? {
+        return Ok(original);
+    }
+
+    let name_path = Path::new(name);
+    let stem = name_path.file_stem().unwrap_or(name);
+    let extension = name_path.extension();
+    for index in 1..100_000 {
+        let mut duplicate = stem.to_os_string();
+        duplicate.push(format!(" (Copy {index})"));
+        if let Some(extension) = extension {
+            duplicate.push(".");
+            duplicate.push(extension);
+        }
+        let candidate = destination.join(duplicate);
+        if !path_exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "No available copy name",
+    ))
+}
+
+fn same_directory(source: &Path, destination: &Path) -> io::Result<bool> {
+    let parent = source
+        .parent()
+        .ok_or_else(|| io::Error::other("Expected a source folder"))?;
+    if parent == destination {
+        return Ok(true);
+    }
+    if !parent
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&destination.to_string_lossy())
+    {
+        return Ok(false);
+    }
+    Ok(parent.canonicalize()? == destination.canonicalize()?)
+}
+
+fn path_exists(path: &Path) -> io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 fn transfer(
     source: &Path,
     destination: &Path,
@@ -134,29 +185,44 @@ fn transfer(
     mut written: impl FnMut(u64),
 ) -> io::Result<(PathBuf, Option<String>)> {
     let name = source_name(source)?;
+    transfer_to(
+        source,
+        &destination.join(name),
+        move_source,
+        cancelled,
+        &mut written,
+    )
+}
+
+fn transfer_to(
+    source: &Path,
+    target: &Path,
+    move_source: bool,
+    cancelled: &AtomicBool,
+    mut written: impl FnMut(u64),
+) -> io::Result<(PathBuf, Option<String>)> {
     let parent = source
         .parent()
         .ok_or_else(|| io::Error::other("Expected a source folder"))?;
     let _source_parent = hold_directory(parent, cancelled)?;
-    let target = destination.join(name);
     if move_source {
         let entry = open_entry(source, DELETE | FILE_READ_ATTRIBUTES)?;
         if cancelled.load(Ordering::Acquire) {
             return Err(io::ErrorKind::Interrupted.into());
         }
-        let renamed = rename_open_without_replace(&entry, &target);
+        let renamed = rename_open_without_replace(&entry, target);
         drop(entry);
         let cleanup = match renamed {
             Ok(()) => None,
             Err(error) if error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {
-                copy_then_remove(source, &target, cancelled, &mut written)?
+                copy_then_remove(source, target, cancelled, &mut written)?
             }
             Err(error) => return Err(error),
         };
-        return Ok((target, cleanup));
+        return Ok((target.to_path_buf(), cleanup));
     }
-    copy_source(source, &target, cancelled, &mut written)?;
-    Ok((target, None))
+    copy_source(source, target, cancelled, &mut written)?;
+    Ok((target.to_path_buf(), None))
 }
 
 fn overwrite(
@@ -556,6 +622,41 @@ mod tests {
         assert_eq!(moved.changed_destinations, std::slice::from_ref(&target));
         assert!(!source.exists());
         assert_eq!(fs::read(&target)?, b"report contents");
+        Ok(())
+    }
+
+    #[test]
+    fn same_directory_copies_use_unique_names_for_files_and_folders() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let source_file = root.path().join("Archive.txt");
+        let first_file_copy = root.path().join("Archive (Copy 1).txt");
+        let source_folder = root.path().join("Folder");
+        let first_folder_copy = root.path().join("Folder (Copy 1)");
+        fs::write(&source_file, b"archive")?;
+        fs::write(&first_file_copy, b"existing copy")?;
+        fs::create_dir(&source_folder)?;
+        fs::write(source_folder.join("Report.txt"), b"report")?;
+        fs::create_dir(&first_folder_copy)?;
+        let sources = [
+            source_file.to_string_lossy().into_owned(),
+            source_folder.to_string_lossy().into_owned(),
+        ];
+        let cancelled = AtomicBool::new(false);
+
+        let copied = run(&sources, root.path(), &[], false, &cancelled, |_, _| {})?;
+
+        let second_file_copy = root.path().join("Archive (Copy 2).txt");
+        let second_folder_copy = root.path().join("Folder (Copy 2)");
+        assert!(copied.failures.is_empty(), "{:?}", copied.failures);
+        assert_eq!(
+            copied.changed_destinations,
+            vec![second_file_copy.clone(), second_folder_copy.clone()]
+        );
+        assert_eq!(fs::read(&source_file)?, b"archive");
+        assert_eq!(fs::read(&first_file_copy)?, b"existing copy");
+        assert_eq!(fs::read(&second_file_copy)?, b"archive");
+        assert_eq!(fs::read(source_folder.join("Report.txt"))?, b"report");
+        assert_eq!(fs::read(second_folder_copy.join("Report.txt"))?, b"report");
         Ok(())
     }
 

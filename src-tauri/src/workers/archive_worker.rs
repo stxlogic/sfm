@@ -203,7 +203,7 @@ pub fn run(
         return Err("Archive destination changed".into());
     }
     let expected = match fs::symlink_metadata(target) {
-        Ok(_) => Some(copy_worker::version(target).map_err(|e| e.to_string())?),
+        Ok(_) => Some(copy_worker::overwrite_version(target, flag).map_err(|e| e.to_string())?),
         Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => return Err(error.to_string()),
     };
@@ -342,7 +342,8 @@ pub fn run(
                 result.conflicts.push(CopyConflict {
                     source: original.clone(),
                     destination: target.to_string_lossy().into_owned(),
-                    expected: copy_worker::version(target).map_err(|error| error.to_string())?,
+                    expected: copy_worker::overwrite_version(target, flag)
+                        .map_err(|error| error.to_string())?,
                 });
             }
             Err(error) => result.failures.push(CopyFailure {

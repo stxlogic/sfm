@@ -2901,6 +2901,74 @@ const successfulTransfer = { phase: 'finished', result: {
     conflicts: [], failures: [], recovery: [], cancelled: false
 } };
 
+test('directory overwrite requires explicit confirmation and a fresh token after a nested change', async ({ page }) => {
+    await statusFixture(page, true);
+    const source = '/home/test/Alpha';
+    const destination = '/destination';
+    const target = destination + '/Alpha';
+    const staleMessage = 'Destination changed since the conflict was shown; paste again to review it';
+    await page.evaluate(({ source, destination, target, staleMessage }) => {
+        const core = window.__TAURI__.core;
+        const original = core.invoke;
+        window.folderOverwriteCalls = [];
+        let currentVersion = 'tree:first';
+        window.changeConflictVersion = () => { currentVersion = 'tree:changed'; };
+        core.invoke = async (command, args = {}) => {
+            if (command !== 'start_copy') return original(command, args);
+            const { sources, overwrites, destination: actualDestination } = args;
+            window.folderOverwriteCalls.push({ sources, overwrites, destination: actualDestination });
+            const result = { completed: [], conflicts: [], failures: [], cancelled: false, recovery: [] };
+            let entries = [];
+            if (!overwrites.length) {
+                result.conflicts.push({ source, destination: target, expected: currentVersion });
+            } else if (overwrites[0].expected !== currentVersion) {
+                result.failures.push({ source, message: staleMessage });
+            } else {
+                result.completed.push(target);
+                entries = [{ name: 'Alpha', path: target, isDirectory: true, size: 12 }];
+            }
+            args.progress.onmessage({ phase: 'finished', result, entries });
+            return 'folder-copy';
+        };
+    }, { source, destination, target, staleMessage });
+
+    await page.locator(`.tauri-entry[data-path="${source}"]`).click();
+    await page.keyboard.press('Control+c');
+    await page.keyboard.press('Control+l');
+    const location = page.getByRole('combobox', { name: 'Location' });
+    await location.fill(destination);
+    await location.press('Enter');
+    const folder = page.locator(`.tauri-entry[data-path="${target}"]`);
+    await expect(folder).toBeVisible();
+
+    const dialog = page.getByRole('dialog', { name: 'Copy conflicts' });
+    const overwrite = dialog.getByRole('button', { name: 'Overwrite', exact: true });
+    const paste = page.getByRole('button', { name: 'Paste', exact: true });
+    const readCalls = () => page.evaluate(() => window.folderOverwriteCalls);
+    const request = { sources: [source], destination, overwrites: [] };
+    const confirmation = expected => ({ ...request, overwrites: [{ source, destination: target, expected }] });
+
+    await paste.click();
+    await expect(dialog).toBeVisible();
+    await expect(dialog.locator('.bi-folder')).toHaveCount(2);
+    expect(await readCalls()).toEqual([request]);
+    await page.evaluate(() => window.changeConflictVersion());
+    await overwrite.click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.footer .msg')).toHaveText(`Copy incomplete: ${staleMessage}`);
+    await expect(folder).toHaveCount(1);
+    expect(await readCalls()).toEqual([request, confirmation('tree:first')]);
+
+    await paste.click();
+    await expect(dialog).toBeVisible();
+    expect(await readCalls()).toHaveLength(3);
+    await overwrite.click();
+    await expect(dialog).toBeHidden();
+    await expect(page.locator('.footer .msg')).toHaveAttribute('data-state', 'success');
+    await expect(folder).toHaveCount(1);
+    expect(await readCalls()).toEqual([request, confirmation('tree:first'), request, confirmation('tree:changed')]);
+});
+
 test('Cut markers follow replaced selections and view changes; Copy clears all move intent', async ({ page }) => {
     await statusFixture(page);
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
@@ -5464,4 +5532,41 @@ test('Windows internal folder drops submit a move and update the source view', a
         sources: ['C:\\Users\\Test\\Report.txt'], destination: 'C:\\Users\\Test\\Folder',
         moveSources: true, overwrites: []
     });
+});
+
+test('Windows Ctrl+Drag to the current folder submits a copy', async ({ page }) => {
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'platform', { value: 'Win32' });
+        const root = 'C:\\Users\\Test';
+        const source = root + '\\Report.txt';
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return root;
+            if (command === 'filesystem_root') return 'C:\\';
+            if (command === 'copy_supported' || command === 'delete_supported') return true;
+            if (command === 'list_directory') return {
+                entries: args.path === root ? [{ name: 'Report.txt', path: source }] : [],
+                failures: []
+            };
+            if (command === 'start_copy') {
+                const { progress, ...request } = args;
+                window.dropRequest = request;
+                return '100';
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const source = page.getByRole('button', { name: 'Report.txt', exact: true });
+    const currentFolder = page.locator('.tauri-tab').first();
+    await page.keyboard.down('Control');
+    await dragFileTo(page, source, currentFolder);
+    await expect(page.locator('.tauri-file-drag-ghost')).toHaveText('Copy Report.txt');
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+
+    await expect.poll(() => page.evaluate(() => window.dropRequest)).toEqual({
+        sources: ['C:\\Users\\Test\\Report.txt'], destination: 'C:\\Users\\Test',
+        moveSources: false, overwrites: []
+    });
+    await expect(source).toBeVisible();
 });
