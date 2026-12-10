@@ -2064,6 +2064,7 @@ test('selection follows visible entries and stays with its tab', async ({ page }
 
 for (const layout of ['grid', 'list', 'grouped']) {
     test(`drag selection preserves its results in ${layout} view`, async ({ page }) => {
+        await page.emulateMedia({ colorScheme: 'light' });
         await statusFixture(page);
         if (layout === 'list') await page.getByRole('button', { name: 'List View', exact: true }).click();
         if (layout === 'grouped') await chooseToolbarViewOption(page, 'Group By', 'Type');
@@ -2087,6 +2088,8 @@ for (const layout of ['grid', 'list', 'grouped']) {
             expect(await canSelectText()).toBe(false);
             await page.mouse.move(end.x, end.y, { steps: 5 });
             await expect(rectangle).toBeVisible();
+            await expect(rectangle).toHaveCSS('border-top-color', 'rgb(53, 132, 228)');
+            await expect(rectangle).toHaveCSS('border-radius', '4px');
             await expect(alpha).toHaveAttribute('aria-pressed', 'true');
         };
 
@@ -3911,14 +3914,21 @@ test('system theme follows media changes and explicit palettes keep their chosen
     const select = page.getByLabel('Theme', { exact: true });
     await select.selectOption('light');
     await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    await expect(page.locator('.titlebar')).toHaveCSS('background-color', 'rgb(250, 250, 251)');
+    await expect(page.locator('.titlebar-btn').first()).toHaveCSS('color', 'rgb(51, 51, 56)');
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('background-color', 'rgb(235, 235, 237)');
     await select.selectOption('modern-light');
-    await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(240, 240, 240)');
+    await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    await expect(page.locator('.titlebar')).toHaveCSS('background-color', 'rgb(250, 250, 251)');
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('background-color', 'rgb(235, 235, 237)');
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('border-right-color', 'rgb(228, 228, 228)');
     await select.selectOption('dark');
     await page.emulateMedia({ colorScheme: 'light' });
     await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(34, 34, 34)');
     await select.selectOption('system');
     await expect(page.locator('html')).not.toHaveAttribute('data-theme');
     await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('background-color', 'rgb(235, 235, 237)');
     await page.emulateMedia({ colorScheme: 'dark' });
     await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(34, 34, 34)');
 });

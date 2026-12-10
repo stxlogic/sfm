@@ -2204,14 +2204,6 @@ td .div_name a {
     margin-top: -20px; */
 }
 
-.selection-rectangle {
-    position: absolute;
-    border: 1px solid #000;
-    background-color: rgba(0, 0, 0, 0.2);
-    pointer-events: none;
-    z-index: 2;
-}
-
 /* Dialogs */
 .chk_div {
     display: flex;
@@ -2453,8 +2445,35 @@ span {
 }
 
 :root.theme-light:not([data-theme]),
-:root[data-theme="light"] {
+:root[data-theme="light"],
+:root[data-theme="modern-light"] {
     color-scheme: light;
+
+    /* Adwaita light surfaces and default blue accent. */
+    --titlebar-background: #fafafb;
+    --titlebar-text: var(--text);
+    --titlebar-hover: rgb(0 0 6 / 8%);
+    --menu: #ffffff;
+    --sidebar: #ebebed;
+    --input: #f0f0f2;
+    --input-focus: #0461be;
+    --border: #dcdcde;
+    --dialog: #fafafb;
+    --text: #333338;
+    --button: #eaeaec;
+    --button-text: var(--text);
+    --button-hover: #dedee1;
+    --button-nav: #f0f0f2;
+    --button-nav-hover: #e4e4e7;
+    --button-nav-text: var(--text);
+    --location: var(--input);
+    --location-border: var(--border);
+    --location-border-bottom: var(--border);
+    --link: #0461be;
+    --blue: #0461be;
+    --highlight: rgb(0 0 6 / 7%);
+    --highlight-select: rgb(53 132 228 / 18%);
+    --highlight-select-border: #3584e4;
 }
 
 /* Explicit dark, regardless of system preference */
@@ -2478,20 +2497,10 @@ span {
     --location-border: #222222;
 }
 
-/* Modern: dark palette, with only its differences overridden */
+/* Modern Light uses the shared light palette with flat surfaces. */
 :root[data-theme="modern-light"] {
-    color-scheme: light;
-
-    --menu: #f0f0f0;
-    --sidebar: #f0f0f0;
-    --main: #f0f0f0;
-    --minibar: #f0f0f0;
-
-    --border: #dcdcdc;
+    --border: #e4e4e4;
     --shadow: transparent;
-
-    --location: #f0f0f0;
-    --location-border: #dcdcdc;
 }
 
 .drag_ghost {

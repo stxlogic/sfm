@@ -1227,10 +1227,14 @@ html.window-maximized {
 }
 
 .selection-rectangle {
+    --selection-accent: light-dark(#3584e4, #81b6f3);
     position: fixed;
     box-sizing: border-box;
-    border: 1px solid var(--blue);
-    background: color-mix(in srgb, var(--blue) 18%, transparent);
+    border: 1px solid var(--selection-accent);
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--selection-accent) 10%, transparent);
+    pointer-events: none;
+    z-index: 2;
 }
 
 .tauri-drag-selecting,
