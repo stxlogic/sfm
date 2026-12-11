@@ -1589,6 +1589,21 @@ async fn eject_device(window: WebviewWindow, id: String) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn format_device(window: WebviewWindow, id: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_device_id(&id)?;
+    #[cfg(target_os = "linux")]
+    {
+        run_device_operation(window, move |_, sender, _permit| {
+            let _ = sender.try_send(common::devices::open_device_formatter(&id));
+        })
+        .await
+    }
+    #[cfg(not(target_os = "linux"))]
+    Err("Device formatting is unavailable on this platform.".to_owned())
+}
+
+#[tauri::command]
 async fn unmount_device(window: WebviewWindow, id: String) -> Result<(), String> {
     validate_caller(&window)?;
     validate_device_id(&id)?;
@@ -3516,6 +3531,7 @@ fn main() {
             mount_device,
             unmount_device,
             eject_device,
+            format_device,
             recover_interrupted_deletes,
             list_directory,
             list_recent,

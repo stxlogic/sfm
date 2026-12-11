@@ -14,6 +14,7 @@ fn main() {
         "mount_device",
         "unmount_device",
         "eject_device",
+        "format_device",
         "recover_interrupted_deletes",
         "list_directory",
         "list_recent",

@@ -1517,6 +1517,41 @@ test('disk-usage bars follow the Electron color thresholds', async ({ page }) =>
     await expect(page.getByRole('button', { name: 'File System' }).locator('progress')).toBeHidden();
 });
 
+test('device context menus offer Format only for volumes with a formatter', async ({ page }) => {
+    await page.addInitScript(() => {
+        window.formatCalls = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            if (command === 'list_devices') return [
+                { name: 'USB', kind: 'disk', mounted: false, formatId: 'usb:fixture' },
+                { name: 'Network share', kind: 'network', mounted: true, path: 'smb://test/share', unmountId: 'smb://test/share' },
+                { name: 'Internal', kind: 'disk', mounted: true, path: '/internal' }
+            ];
+            if (command === 'format_device') {
+                window.formatCalls.push(args.id);
+                throw new Error('Device was removed.');
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const menu = page.getByRole('menu', { name: 'Location actions' });
+    const format = menu.getByRole('menuitem', { name: 'Format…', exact: true });
+    for (const name of ['Internal', 'Network share']) {
+        await page.getByRole('button', { name, exact: true }).click({ button: 'right' });
+        await expect(menu).toBeVisible();
+        await expect(format).toHaveCount(0);
+        await page.keyboard.press('Escape');
+    }
+    await page.getByRole('button', { name: 'USB', exact: true }).press('Shift+F10');
+    await format.press('Enter');
+    await expect(menu).toBeHidden();
+    await expect(page.locator('.footer .msg')).toHaveText('Could not open the formatter for USB: Device was removed.');
+    expect(await page.evaluate(() => window.formatCalls)).toEqual(['usb:fixture']);
+});
+
 for (const commandName of ['unmount_device', 'eject_device']) {
     test(`Eject via ${commandName} invalidates mounted tabs and drops a delayed subfolder listing`, async ({ page }) => {
         await page.addInitScript(commandName => {

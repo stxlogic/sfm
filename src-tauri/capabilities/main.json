@@ -21,6 +21,7 @@
     "allow-mount-device",
     "allow-unmount-device",
     "allow-eject-device",
+    "allow-format-device",
     "allow-recover-interrupted-deletes",
     "allow-list-directory",
     "allow-list-recent",

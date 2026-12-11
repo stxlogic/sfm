@@ -1671,6 +1671,12 @@ function renderDevices() {
         const action = device.kind === 'network' ? 'Unmount' : 'Eject';
         const id = (action === 'Eject' && device.ejectId) || (device.mounted && device.unmountId);
         const remove = () => void unmountSidebarDevice(device, action);
+        const actions = available && id ? [[action, remove]] : [];
+        if (available && device.kind === 'disk' && device.formatId) {
+            actions.push(['Format…', () => void invoke('format_device', { id: device.formatId }).catch(error => {
+                showMessage(`Could not open the formatter for ${name}: ${error?.message || String(error)}`, 'error');
+            })]);
+        }
         const row = document.createElement('div');
         row.className = 'tauri-device-row';
         const place = appendSidebarPlace(row, {
@@ -1683,7 +1689,7 @@ function renderDevices() {
             },
             mount: !device.mounted && device.mountId && available
                 ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null,
-            actions: available && id ? [[action, remove]] : []
+            actions
         });
         attachDeviceSpace(place, path, `tauri-device-space-${seen.size}`);
         if (id) {

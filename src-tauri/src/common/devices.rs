@@ -12,6 +12,8 @@ pub struct Device {
     unmount_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     eject_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    format_id: Option<String>,
 }
 
 #[cfg(windows)]
@@ -83,6 +85,7 @@ impl Device {
             mount_id: None,
             unmount_id,
             eject_id: None,
+            format_id: None,
         }
     }
 
@@ -241,6 +244,7 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
 
     let mut seen = HashSet::new();
     let mut devices = Vec::new();
+    let formatter_available = disk_formatter().is_some();
     let network_mounts: HashSet<_> = gio::UnixMountEntry::mounts()
         .0
         .iter()
@@ -284,11 +288,19 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
             mount_id: None,
             unmount_id: unmount_id(&mount),
             eject_id: (kind == "disk").then(|| mount_eject_id(&mount)).flatten(),
+            format_id: (formatter_available && kind == "disk")
+                .then(|| mount.volume().as_ref().and_then(volume_format_id))
+                .flatten(),
         });
     }
     for volume in monitor.volumes().into_iter().take(128) {
         let eject_id = volume_eject_id(&volume);
-        if volume.get_mount().is_some() || (!volume.can_mount() && eject_id.is_none()) {
+        let format_id = formatter_available
+            .then(|| volume_format_id(&volume))
+            .flatten();
+        if volume.get_mount().is_some()
+            || (!volume.can_mount() && eject_id.is_none() && format_id.is_none())
+        {
             continue;
         }
         let phone = volume
@@ -306,6 +318,7 @@ fn discover_linux(monitor: &gio::VolumeMonitor) -> Vec<Device> {
                 .flatten(),
             unmount_id: None,
             eject_id,
+            format_id,
         });
     }
     devices.sort_by_key(|device| device.name.to_lowercase());
@@ -553,6 +566,88 @@ fn local_volume_id(volume: &gio::Volume) -> Option<String> {
 }
 
 #[cfg(target_os = "linux")]
+fn disk_formatter() -> Option<std::path::PathBuf> {
+    gio::glib::find_program_in_path("gnome-disks").filter(|path| path.is_absolute())
+}
+
+#[cfg(target_os = "linux")]
+fn format_block_device(volume: &gio::Volume) -> Option<String> {
+    use gio::prelude::*;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    use std::path::Path;
+
+    if volume
+        .activation_root()
+        .is_some_and(|root| !root.has_uri_scheme("file"))
+    {
+        return None;
+    }
+    let drive = volume.drive()?;
+    if !(drive.is_removable() || drive.is_media_removable() || can_power_off(&drive))
+        || drive.volumes().iter().any(|volume| {
+            volume
+                .get_mount()
+                .and_then(|mount| mount.root().path())
+                .is_some_and(|path| {
+                    matches!(
+                        path.to_str(),
+                        Some("/" | "/boot" | "/boot/efi" | "/home" | "/usr" | "/var")
+                    ) || path == gio::glib::home_dir()
+                })
+        })
+    {
+        return None;
+    }
+
+    let path = volume.identifier("unix-device")?;
+    let device = Path::new(path.as_str());
+    if device.parent() != Some(Path::new("/dev")) {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(device).ok()?;
+    let major = rustix::fs::major(metadata.rdev());
+    let minor = rustix::fs::minor(metadata.rdev());
+    // Linux reserves block major 11 for SCSI optical drives.
+    if !metadata.file_type().is_block_device() || major == 11 {
+        return None;
+    }
+    let read_only = std::fs::read_to_string(format!("/sys/dev/block/{major}:{minor}/ro")).ok()?;
+    (read_only.trim() == "0").then(|| path.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn volume_format_id(volume: &gio::Volume) -> Option<String> {
+    format_block_device(volume)?;
+    local_volume_id(volume)
+}
+
+#[cfg(target_os = "linux")]
+pub fn open_device_formatter(id: &str) -> Result<(), String> {
+    use gio::prelude::*;
+
+    let formatter = disk_formatter().ok_or("GNOME Disks is unavailable.")?;
+    let device = VOLUME_MONITOR
+        .with(|monitor| {
+            let mut matches = monitor.volumes().into_iter().filter_map(|volume| {
+                (local_volume_id(&volume).as_deref() == Some(id))
+                    .then(|| format_block_device(&volume))
+                    .flatten()
+            });
+            let device = matches.next()?;
+            matches.next().is_none().then_some(device)
+        })
+        .ok_or("This device is no longer available to format.")?;
+    let mut child = std::process::Command::new(formatter)
+        .args(["--format-device", "--block-device", &device])
+        .spawn()
+        .map_err(|error| format!("Could not open GNOME Disks: {error}"))?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
 pub fn mount_device(
     id: &str,
     parent: &impl gtk::prelude::IsA<gtk::Window>,
@@ -682,6 +777,7 @@ pub fn discover() -> Result<Vec<Device>, String> {
                     mount_id: None,
                     unmount_id: None,
                     eject_id: None,
+                    format_id: None,
                 })
             }),
     );
