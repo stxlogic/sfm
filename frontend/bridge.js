@@ -12,7 +12,8 @@ const commands = new Set([
 const windowLabel = window.sfmWindowStartup?.label ?? 'main';
 const windowTarget = { kind: 'WebviewWindow', label: windowLabel };
 
-window.sfmBridge = Object.freeze({
+/** Commands and event subscriptions available to the SFM renderer. */
+export const sfmBridge = Object.freeze({
     invoke(command, args) {
         if (!commands.has(command)) return Promise.reject(new Error('Unsupported command'));
         return invoke(command, args);
@@ -36,3 +37,5 @@ window.sfmBridge = Object.freeze({
         return async () => { await Promise.all(unlisten.map(stop => stop())); };
     }
 });
+
+window.sfmBridge = sfmBridge;

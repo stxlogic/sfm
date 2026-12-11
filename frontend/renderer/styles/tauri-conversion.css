@@ -246,26 +246,30 @@ html.window-maximized {
 }
 
 @media (hover: hover) {
-    #tauri-sidebar {
-        --sidebar-scrollbar-thumb: transparent;
-        --sidebar-scrollbar-track: transparent;
+    :is(#tauri-sidebar, .tauri-workspace > .main) {
+        --pane-scrollbar-thumb: transparent;
+        --pane-scrollbar-hover: transparent;
+        --pane-scrollbar-track: transparent;
     }
 
-    #tauri-sidebar:is(:hover, :has(:focus-visible)) {
-        --sidebar-scrollbar-thumb: var(--scrollbar);
-        --sidebar-scrollbar-track: var(--main);
+    :is(#tauri-sidebar, .tauri-workspace > .main).scrollbar-visible {
+        --pane-scrollbar-thumb: var(--scrollbar);
+        --pane-scrollbar-hover: var(--scrollbar-hover);
+        --pane-scrollbar-track: var(--main);
     }
 
-    #tauri-sidebar::-webkit-scrollbar-thumb {
-        background: var(--sidebar-scrollbar-thumb);
+    :is(#tauri-sidebar, .tauri-workspace > .main)::-webkit-scrollbar-thumb {
+        background: var(--pane-scrollbar-thumb);
     }
 
-    #tauri-sidebar::-webkit-scrollbar-thumb:hover {
-        background: var(--scrollbar-hover);
+    :is(#tauri-sidebar, .tauri-workspace > .main)::-webkit-scrollbar-thumb:hover {
+        background: var(--pane-scrollbar-hover);
     }
 
-    #tauri-sidebar::-webkit-scrollbar-track {
-        background: var(--sidebar-scrollbar-track);
+    :is(#tauri-sidebar, .tauri-workspace > .main)::-webkit-scrollbar,
+    :is(#tauri-sidebar, .tauri-workspace > .main)::-webkit-scrollbar-track,
+    :is(#tauri-sidebar, .tauri-workspace > .main)::-webkit-scrollbar-corner {
+        background: var(--pane-scrollbar-track);
     }
 }
 
@@ -1023,6 +1027,13 @@ html.window-maximized {
     z-index: 1201;
 }
 
+.tauri-inline-rename input,
+:is(.tauri-settings, .tauri-network) .tauri-preference-row :is(select, input:not([type="checkbox"])) {
+    /* Preserve the Settings dropdown fill across native control types. */
+    appearance: none;
+    background-color: light-dark(#f4f4f4, #343434);
+}
+
 .tauri-inline-rename input {
     box-sizing: border-box;
     display: block;
@@ -1030,7 +1041,6 @@ html.window-maximized {
     min-width: 0;
     height: 100%;
     padding: 4px 8px;
-    background-color: var(--input);
     color: var(--text);
     border: 1px solid var(--border);
     border-radius: 5px;
@@ -1384,19 +1394,23 @@ html.window-maximized {
     padding: 6px;
 }
 
-.tauri-settings {
+:is(.tauri-settings, .tauri-network) {
     padding: 10px 20px;
+}
+
+:is(.tauri-settings, .tauri-network-connect, .tauri-network-browse-server) {
     max-width: 620px;
 }
 
-.tauri-settings h2 {
+:is(.tauri-settings, .tauri-network) h2 {
     font-size: 1rem;
     margin: 8px 0 12px;
 }
 
-.tauri-settings :is(.tauri-preference-row, .tauri-column-preferences label) {
+:is(.tauri-settings, .tauri-network) .tauri-preference-row,
+.tauri-settings .tauri-column-preferences label {
     display: grid;
-    grid-template-columns: 150px minmax(0, 350px);
+    grid-template-columns: min(150px, 42%) minmax(0, 350px);
     justify-content: start;
     align-items: center;
     margin: 0 0 5px 20px;
@@ -1404,11 +1418,31 @@ html.window-maximized {
     column-gap: 12px;
 }
 
-.tauri-settings select {
+:is(.tauri-settings, .tauri-network) .tauri-preference-row :is(select, input:not([type="checkbox"])) {
+    box-sizing: border-box;
+    min-width: 0;
     height: 25px;
 }
 
-.tauri-settings input[type="checkbox"] {
+:is(.tauri-settings, .tauri-network) .tauri-preference-row > select {
+    grid-area: 1 / 2;
+    padding-inline: 5px 22px;
+}
+
+:is(.tauri-settings, .tauri-network) .tauri-preference-row:has(> select)::after {
+    content: '';
+    grid-area: 1 / 2;
+    justify-self: end;
+    margin-inline-end: 9px;
+    width: 5px;
+    height: 5px;
+    border: solid currentColor;
+    border-width: 0 1px 1px 0;
+    transform: translateY(-2px) rotate(45deg);
+    pointer-events: none;
+}
+
+:is(.tauri-settings, .tauri-network) input[type="checkbox"] {
     grid-column: 2;
     justify-self: start;
     width: 14px;
@@ -1436,13 +1470,13 @@ html.window-maximized {
     margin-bottom: 12px;
 }
 
-.tauri-properties-view,
-.tauri-network {
+.tauri-properties-view {
     padding: 12px clamp(10px, 2vw, 20px);
     color: var(--text);
 }
 
 .tauri-network {
+    color: var(--text);
     display: grid;
     gap: 16px;
 }
@@ -1486,9 +1520,7 @@ html.window-maximized {
     font-weight: normal;
 }
 
-.tauri-properties-body,
-.tauri-network-form,
-.tauri-network-connections {
+.tauri-properties-body {
     min-width: 0;
     padding: clamp(14px, 2.5vw, 24px);
     border: 1px solid var(--border);
@@ -1496,54 +1528,18 @@ html.window-maximized {
     background: color-mix(in srgb, var(--dialog) 45%, var(--main));
 }
 
-.tauri-network-browse-server:not([hidden]) {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: end;
-    gap: 12px;
+.tauri-network-browse-server {
     margin-bottom: 12px;
-}
-
-.tauri-network-browse-server label {
-    flex: 1 1 220px;
-}
-
-.tauri-network-browse-host-status {
-    flex-basis: 100%;
 }
 
 .tauri-network-browse-host-status:empty {
     display: none;
 }
 
-.tauri-network :is(h2, p, ul) {
+.tauri-network :is(p, ul) {
     margin: 0;
 }
 
-.tauri-network h2 {
-    margin-bottom: 16px;
-    font-size: 1.05rem;
-    font-weight: 650;
-}
-
-.tauri-network h2 .bi {
-    margin-inline-end: 6px;
-}
-
-.tauri-network-form label {
-    display: block;
-    font-size: 0.85rem;
-    font-weight: 600;
-}
-
-.tauri-network-fields {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 12px;
-}
-
-.tauri-network-options,
-.tauri-network-actions,
 .tauri-network-shares li {
     display: flex;
     align-items: center;
@@ -1551,45 +1547,10 @@ html.window-maximized {
     gap: 8px;
 }
 
-.tauri-network-fields :is(input, select) {
-    display: block;
-    width: 100%;
-    margin-top: 6px;
-}
-
-.tauri-network :is(input:not([type="checkbox"]), select, button:not([role="tab"], .card, .tauri-sort-heading)) {
-    box-sizing: border-box;
-    min-height: 36px;
-    padding: 6px 12px;
-    font: inherit;
-    font-size: 0.875rem;
-}
-
-.tauri-network :is(input:not([type="checkbox"]), select) {
-    background-color: var(--input);
-}
-
-.tauri-network label[for="tauri-network-type"] { position: relative; }
-
-.tauri-network #tauri-network-type {
-    appearance: none;
-    padding-inline-end: 32px;
-}
-
-.tauri-network label[for="tauri-network-type"]::after {
-    content: '';
-    position: absolute;
-    inset-inline-end: 14px;
-    inset-block-end: 16px;
-    width: 6px;
-    height: 6px;
-    border-inline-end: 2px solid var(--text);
-    border-block-end: 2px solid var(--text);
-    transform: rotate(45deg);
-    pointer-events: none;
-}
-
 .tauri-network button:not([role="tab"], .card, .tauri-sort-heading) {
+    min-height: 25px;
+    padding: 3px 9px;
+    font: inherit;
     color: var(--text);
     background: var(--main);
     border: 1px solid var(--border);
@@ -1615,56 +1576,17 @@ html.window-maximized {
     outline-offset: 2px;
 }
 
-.tauri-network-actions button[type="submit"] {
-    color: white;
-    background: #31558b;
-    border-color: transparent;
-}
-
-.tauri-network-actions button[type="submit"]:not(:disabled):hover {
-    background: #274673;
-}
-
 .tauri-network #tauri-network-address-help {
-    margin-block: 6px 14px;
+    margin-block: 6px 12px;
     overflow-wrap: anywhere;
 }
 
-.tauri-network-options {
-    gap: 8px 20px;
-    margin-block: 14px;
+.tauri-network :is(#tauri-network-address-help, .tauri-network-actions, .tauri-network-shares, .tauri-network-empty) {
+    margin-inline-start: 20px;
 }
 
 .tauri-network-actions {
-    gap: 10px;
-}
-
-.tauri-network-form .tauri-network-option:not([hidden]) {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-}
-
-.tauri-network-form [hidden] {
-    display: none;
-}
-
-.tauri-network-option input[type="checkbox"] {
-    flex: none;
-    width: 16px;
-    height: 16px;
-    margin: 0;
-    padding: 0;
-}
-
-@container (max-width: 425px) {
-    .tauri-network-fields {
-        grid-template-columns: minmax(0, 1fr);
-    }
-}
-
-.tauri-network-form {
-    container-type: inline-size;
+    margin-block-start: 8px;
 }
 
 .tauri-network :is(#tauri-network-address-help, .tauri-network-empty, .tauri-network-share-details span) {
@@ -1683,12 +1605,6 @@ html.window-maximized {
     border-top: 1px solid var(--border);
 }
 
-.tauri-network .tauri-network-shares button {
-    min-height: 28px;
-    padding: 3px 9px;
-    font-size: 0.8rem;
-}
-
 .tauri-network-shares li:last-child {
     padding-bottom: 0;
 }
@@ -1705,18 +1621,13 @@ html.window-maximized {
 .tauri-network-share-details strong {
     flex-shrink: 0;
     max-width: 65%;
+    font-weight: normal;
 }
 
 .tauri-network-share-details > * {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-}
-
-.tauri-network-empty {
-    padding: 16px;
-    border: 1px dashed var(--border);
-    border-radius: 6px;
 }
 
 .tauri-network :is(.tauri-network-status, .tauri-network-browse-status):not(:empty) {

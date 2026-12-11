@@ -16,6 +16,42 @@ const MAX_ICON_BYTES: usize = 1024 * 1024;
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(target_os = "linux")]
+const HOME_ICON: &str = "user-home";
+
+#[cfg(target_os = "linux")]
+const SPECIAL_FOLDERS: [(gio::glib::UserDirectory, &str); 8] = {
+    use gio::glib::UserDirectory::*;
+    [
+        (Desktop, "user-desktop"),
+        (Documents, "folder-documents"),
+        (Downloads, "folder-download"),
+        (Music, "folder-music"),
+        (Pictures, "folder-pictures"),
+        (PublicShare, "folder-publicshare"),
+        (Templates, "folder-templates"),
+        (Videos, "folder-videos"),
+    ]
+};
+
+#[cfg(target_os = "linux")]
+pub fn folder_icon_name(path: &std::path::Path) -> Option<&'static str> {
+    use std::path::PathBuf;
+    use std::sync::OnceLock;
+
+    static PATHS: OnceLock<Vec<(PathBuf, &'static str)>> = OnceLock::new();
+    PATHS
+        .get_or_init(|| {
+            std::iter::once((gio::glib::home_dir(), HOME_ICON))
+                .chain(SPECIAL_FOLDERS.into_iter().filter_map(|(directory, icon)| {
+                    gio::glib::user_special_dir(directory).map(|path| (path, icon))
+                }))
+                .collect()
+        })
+        .iter()
+        .find_map(|(directory, icon)| (path == directory).then_some(*icon))
+}
+
+#[cfg(target_os = "linux")]
 thread_local! {
     static DESKTOP_SETTINGS: Option<gio::Settings> = super::system_theme::desktop_settings("icon-theme");
     static ICON_THEME: Option<gtk::IconTheme> = DESKTOP_SETTINGS.with(|settings| {
@@ -137,6 +173,7 @@ pub fn content_type_for_extension(extension: Option<&str>) -> Option<String> {
 pub fn request_icon(
     content_type: String,
     is_directory: bool,
+    folder_icon: Option<String>,
     sender: SyncSender<Option<String>>,
     permit: IconPermit,
 ) {
@@ -149,7 +186,10 @@ pub fn request_icon(
         return;
     };
     let icon: gio::Icon = if is_directory {
-        gio::ThemedIcon::new("folder").upcast()
+        let name = folder_icon.as_deref().filter(|name| {
+            *name == HOME_ICON || SPECIAL_FOLDERS.iter().any(|(_, icon)| name == icon)
+        });
+        gio::ThemedIcon::from_names(&[name.unwrap_or("folder"), "folder"]).upcast()
     } else {
         gio::content_type_get_icon(&content_type)
     };
@@ -174,6 +214,14 @@ pub fn request_icon(
 #[cfg(test)]
 mod tests {
     use super::{valid_content_type, IconPermit, MAX_ACTIVE};
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn special_folder_icons_follow_the_configured_path() {
+        let home = gio::glib::home_dir();
+        assert_eq!(super::folder_icon_name(&home), Some("user-home"));
+        assert_eq!(super::folder_icon_name(&home.join("ordinary/Documents")), None);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

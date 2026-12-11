@@ -14,12 +14,16 @@
     "build:windows": "npm run build -- --bundles msi,nsis",
     "pretest:renderer": "npm run build:bridge",
     "test:renderer": "playwright test tests/renderer.spec.js",
-    "test:windows:smoke": "node scripts/windows-smoke.cjs"
+    "test:windows:smoke": "node scripts/windows-smoke.cjs",
+    "docs:api:ts": "typedoc",
+    "docs:api:rust": "cd src-tauri && cargo doc --no-deps --workspace"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.0",
     "@tauri-apps/cli": "^2",
-    "esbuild": "^0.28.2"
+    "esbuild": "^0.28.2",
+    "typedoc": "^0.28.20",
+    "typescript": "^6.0.3"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.4"

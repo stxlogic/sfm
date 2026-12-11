@@ -28,6 +28,7 @@ const groupSelect = document.querySelector('.tauri-group-select');
 const sortSelect = document.querySelector('.tauri-sort-select');
 const sortOptions = Array.from(sortSelect.options, option => option.value);
 const sidebar = document.querySelector('.sidebar');
+const sidebarPlaceActions = new WeakMap();
 const sidebarHandle = document.querySelector('.sidebar_draghandle');
 const tabHeader = document.querySelector('.tab-header');
 const newFolderButton = document.querySelector('.tauri-new-folder');
@@ -461,7 +462,7 @@ const workspaceIconObserver = typeof IntersectionObserver === 'function'
     ? new IntersectionObserver(observeNativeIcons, { root: sidebar }) : null;
 
 function nativeIconFor(wrap, args) {
-    const key = args.isDirectory ? 'inode/directory'
+    const key = args.isDirectory ? (args.folderIcon ? `folder:${args.folderIcon}` : 'inode/directory')
         : args.extension === undefined ? args.contentType : `extension:${args.extension}`;
     const cached = nativeIconCache.get(key);
     if (cached) {
@@ -1581,12 +1582,14 @@ function renderBreadcrumbs(path) {
     breadcrumbs.scrollLeft = breadcrumbs.scrollWidth;
 }
 
-function appendSidebarPlace(container, { label, path, icon, hint, mount, activate }) {
+function appendSidebarPlace(container, { label, path, icon, hint, mount, activate, actions = [] }) {
     const button = document.createElement('button');
     button.className = 'tauri-place';
     button.type = 'button';
     button.title = path || hint || 'Not available yet';
-    button.disabled = !path && !mount;
+    if (mount) actions.unshift(['Mount', () => mount({})]);
+    if (actions.length) sidebarPlaceActions.set(button, actions);
+    button.disabled = !path && !actions.length;
     button.setAttribute('aria-current', path && activeTab()?.path === path ? 'page' : 'false');
     const glyph = typeof icon === 'string' ? document.createElement('i') : icon;
     if (typeof icon === 'string') {
@@ -1602,6 +1605,12 @@ function appendSidebarPlace(container, { label, path, icon, hint, mount, activat
         button.addEventListener('click', activate || (() => navigate(path)));
     } else if (mount) {
         button.addEventListener('click', mount);
+    } else if (actions.length) {
+        button.setAttribute('aria-haspopup', 'menu');
+        button.addEventListener('click', () => {
+            const bounds = button.getBoundingClientRect();
+            openFileMenu(button, bounds.left, bounds.bottom);
+        });
     }
     container.append(button);
     return button;
@@ -1658,6 +1667,10 @@ function renderDevices() {
         if (path) seen.add(path);
         const name = deviceDisplayName(device) || 'Unnamed device';
         const mounting = deviceMount && deviceMount.id === device.mountId;
+        const available = !deviceMount && !deviceUnmount;
+        const action = device.kind === 'network' ? 'Unmount' : 'Eject';
+        const id = (action === 'Eject' && device.ejectId) || (device.mounted && device.unmountId);
+        const remove = () => void unmountSidebarDevice(device, action);
         const row = document.createElement('div');
         row.className = 'tauri-device-row';
         const place = appendSidebarPlace(row, {
@@ -1668,15 +1681,12 @@ function renderDevices() {
                 if (event.ctrlKey || event.metaKey) createTab(path);
                 else navigate(path);
             },
-            mount: !device.mounted && device.mountId && !deviceMount && !deviceUnmount
-                ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null
+            mount: !device.mounted && device.mountId && available
+                ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null,
+            actions: available && id ? [[action, remove]] : []
         });
         attachDeviceSpace(place, path, `tauri-device-space-${seen.size}`);
-        for (const [action, id, icon] of [
-            ['Unmount', device.mounted && device.unmountId, 'bi-eject'],
-            ['Eject', device.ejectId, 'bi-eject-fill']
-        ]) {
-            if (!id) continue;
+        if (id) {
             const button = document.createElement('button');
             button.className = 'tauri-device-unmount';
             button.type = 'button';
@@ -1685,10 +1695,10 @@ function renderDevices() {
                 ? `${action}ing ${name}…` : `${action} ${name}`;
             button.setAttribute('aria-label', button.title);
             const glyph = document.createElement('i');
-            glyph.className = `bi ${icon}`;
+            glyph.className = 'bi bi-eject-fill';
             glyph.setAttribute('aria-hidden', 'true');
             button.append(glyph);
-            button.addEventListener('click', () => void unmountSidebarDevice(device, action));
+            button.addEventListener('click', remove);
             row.append(button);
         }
         (device.kind === 'network' ? remote : section).append(row);
@@ -1744,7 +1754,7 @@ async function mountDeviceWithRetry(device, stillCurrent) {
 
 async function mountSidebarDevice(device, inNewTab) {
     const tab = activeTab();
-    if (deviceMount || deviceUnmount || tab?.status !== 'ready') return;
+    if (deviceMount || deviceUnmount || !tab) return;
     const { path, requestId } = tab;
     const ownsView = () => activeTab() === tab && ownsRequest(tab, path, requestId);
     deviceMount = { id: device.mountId };
@@ -1771,7 +1781,7 @@ async function mountSidebarDevice(device, inNewTab) {
 
 async function unmountSidebarDevice(device, action = 'Unmount') {
     if (deviceMount || deviceUnmount) return;
-    const eject = action === 'Eject';
+    const eject = action === 'Eject' && Boolean(device.ejectId);
     const id = eject ? device.ejectId : device.unmountId;
     deviceUnmount = { id, action };
     showMessage(`${action}ing ${device.name}…`);
@@ -2385,8 +2395,9 @@ function closeFileMenu(restoreFocus = true) {
 function renderFileMenu() {
     const context = fileMenuContext;
     const { tab, entry, card, x, y, placePath } = context;
+    const sidebarActions = sidebarPlaceActions.get(card);
     const shortcut = card.dataset.workspaceIndex === undefined ? null : workspaceItems[Number(card.dataset.workspaceIndex)];
-    const title = shortcut ? 'Workspace actions' : placePath ? 'Location actions' : entry ? 'File actions' : 'Folder actions';
+    const title = shortcut ? 'Workspace actions' : placePath || sidebarActions ? 'Location actions' : entry ? 'File actions' : 'Folder actions';
     const localEntry = validSessionPath(entry?.path);
     const canOpen = entry && (entry.isDirectory || localEntry) && !entry.isLossy
         && tab.selected.size === 1 && canActivateEntry(tab);
@@ -2441,7 +2452,7 @@ function renderFileMenu() {
             ['Open in New Tab', () => createTab(placePath)],
             ['Open in New Window', () => void openNewWindow(placePath)],
             ...diskUsageItems(placePath, validSessionPath(placePath) && canActivateEntry(tab))
-        ] : !entry ? [
+        ] : sidebarActions ? [] : !entry ? [
             ['New Folder', !newFolderButton.disabled && createFolder],
             ['New Tab', () => createTab(tab.path)],
             newFolderButton.disabled ? ['New Document'] : flyoutLink('New Document'),
@@ -2483,6 +2494,10 @@ function renderFileMenu() {
             null,
             ['Properties', !propertiesButton.disabled && (() => showProperties())]
         ];
+    if (sidebarActions) {
+        if (items.length) items.push(null);
+        items.push(...sidebarActions);
+    }
     fileMenu.replaceChildren();
     for (const item of items) {
         if (!item) {
@@ -2619,7 +2634,7 @@ async function launchAssociatedApp({ tab, entry, path, requestId }, appId) {
 function openFileMenu(card, x, y, placePath = null) {
     const tab = activeTab();
     const entry = tab?.entries.find(item => item.path === card.dataset.path);
-    if (tab?.status !== 'ready' || document.querySelector('dialog[open]')) return;
+    if (!tab || (tab.status !== 'ready' && !sidebarPlaceActions.has(card)) || document.querySelector('dialog[open]')) return;
     closeFileMenu(false);
     card.focus({ preventScroll: true });
     if (!placePath && entry && card !== main && !tab.selected.has(entry.path)) selectEntry(tab, entry, {});
@@ -2882,6 +2897,7 @@ function makeFileIcon(entry, workspaceShortcut = false) {
             contentType: entry.isDirectory ? 'inode/directory' : type || 'application/octet-stream',
             isDirectory: !!entry.isDirectory
         };
+        if (entry.isDirectory && entry.folderIcon && !workspaceShortcut) request.folderIcon = entry.folderIcon;
         if (!entry.isDirectory && (windowsPath || (workspaceShortcut && (!type || type === 'application/octet-stream')))) {
             const extension = entry.path.split(/[\\/]/).at(-1).match(/\.([\p{L}\p{N}_+-]+)$/u)?.[1]?.toLowerCase() ?? '';
             request.extension = new TextEncoder().encode(extension).length <= 64 ? extension : '';
@@ -4807,10 +4823,11 @@ async function start() {
                 }
             }
         });
-        void refreshDevices();
+        const initialDevices = refreshDevices();
         if (pollWindows) devicePollTimer = setInterval(scheduleDeviceRefresh, 10000);
         renderSidebar();
         restoreSession();
+        if (!secondaryWindow) void initialDevices.then(reconnectSavedProfiles);
         if (Array.isArray(recovery) && recovery.length) {
             const list = document.getElementById('operation-recovery-messages');
             for (const message of recovery) {
@@ -4866,9 +4883,9 @@ function handleContextMenu(event) {
     const keyboard = event.type === 'keydown';
     if (keyboard && !(event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10'))) return;
     const fromSidebar = event.currentTarget === sidebar;
-    const card = fromSidebar ? event.target.closest('.tauri-place[data-path]')
+    const card = fromSidebar ? event.target.closest('.tauri-place')
         : event.target.closest('.tauri-entry, .tauri-workspace-card[data-workspace-index]') || ((!keyboard || event.target === main) ? main : null);
-    if (!card) return;
+    if (!card || (fromSidebar && !card.dataset.path && !sidebarPlaceActions.has(card))) return;
     event.preventDefault();
     event.stopPropagation();
     const bounds = card.getBoundingClientRect();
@@ -4879,6 +4896,11 @@ for (const area of [main, sidebar]) {
     area.addEventListener('contextmenu', handleContextMenu);
     area.addEventListener('keydown', handleContextMenu);
 }
+function closeSidebarMenu() {
+    if (fileMenuContext && sidebar.contains(fileMenuContext.card)) closeFileMenu();
+}
+fileMenu.addEventListener('mouseleave', closeSidebarMenu);
+window.addEventListener('blur', closeSidebarMenu);
 fileMenu.addEventListener('keydown', event => {
     event.stopPropagation();
     const flyout = event.target.closest('.tauri-menu-flyout');
@@ -5597,7 +5619,6 @@ function windowsSmbInput(value) {
     return `smb://${host}${segments.length ? '/' + path : ''}`;
 }
 
-// Preserve legacy profile values on disk. Every saved profile now connects on access.
 function networkEndpointMatches(root, endpoint, allowDescendant = false) {
     if (root.protocol !== endpoint.protocol || root.hostname.toLowerCase() !== endpoint.hostname.toLowerCase()) return false;
     const defaultPort = root.protocol === 'smb:' ? '445' : '';
@@ -5632,9 +5653,28 @@ function savedNetworkEndpoint(address) {
         ? endpoint : null;
 }
 
-function connectSavedProfile(address) {
+async function reconnectSavedProfiles() {
+    // Native device operations run one at a time.
+    for (const address of readNetworkProfiles().keys()) {
+        const endpoint = savedNetworkEndpoint(address);
+        if (!endpoint) continue;
+        try {
+            if (!mountedNetworkDevices(endpoint).length) await connectSavedProfile(address, true);
+        } catch {
+            // Unavailable shares can still be connected manually, with authentication.
+            continue;
+        }
+        for (const tab of tabs) {
+            if (tab.savedNetworkAddress === address && tab.status === 'network-disconnected' && tab.requestId === 0) {
+                void loadDirectory(tab, tab.path, { addHistory: false, historyIndex: tab.historyIndex, restore: true });
+            }
+        }
+    }
+}
+
+function connectSavedProfile(address, reconnect = false) {
     if (pendingSavedConnections.has(address)) return pendingSavedConnections.get(address);
-    const pending = invoke('connect_network', { address }).then(async path => {
+    const pending = invoke('connect_network', { address, ...(reconnect && { reconnect }) }).then(async path => {
         if (!validBrowsePath(path)) throw new Error('A browseable location is unavailable.');
         await refreshDevices();
         return path;
@@ -6185,6 +6225,13 @@ sidebarHandle.addEventListener('keydown', event => {
 });
 window.addEventListener('resize', applySidebarWidth);
 window.addEventListener('focus', scheduleDeviceRefresh);
+for (const pane of [sidebar, main]) {
+    const hideScrollbar = () => pane.classList.remove('scrollbar-visible');
+    pane.addEventListener('pointermove', () => pane.classList.add('scrollbar-visible'));
+    pane.addEventListener('pointerleave', hideScrollbar);
+    document.documentElement.addEventListener('pointerleave', hideScrollbar);
+    window.addEventListener('blur', hideScrollbar);
+}
 window.addEventListener('pagehide', () => {
     clearTimeout(deviceRefreshTimer);
     clearInterval(devicePollTimer);

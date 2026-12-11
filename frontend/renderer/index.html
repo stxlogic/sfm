@@ -283,45 +283,39 @@
         </dialog>
         <template id="tauri-network-template">
             <section class="tauri-network" aria-label="Network">
-                <div class="tauri-network-tabs" role="tablist" aria-label="Network mode">
+                <div class="tauri-network-tabs" role="tablist" aria-label="Network mode" hidden>
                     <button type="button" role="tab" id="tauri-network-connect-tab" aria-selected="true" aria-controls="tauri-network-connect" data-network-mode="connect">Connect</button>
                     <button type="button" role="tab" id="tauri-network-browse-tab" aria-selected="false" aria-controls="tauri-network-browse" data-network-mode="browse" tabindex="-1">Browse</button>
                 </div>
                 <div class="tauri-network-connect" id="tauri-network-connect" role="tabpanel" aria-labelledby="tauri-network-connect-tab">
                     <form class="tauri-network-form">
-                        <h2><i class="bi bi-hdd-network" aria-hidden="true"></i> Connect to Server</h2>
-                        <div class="tauri-network-fields">
-                            <label for="tauri-network-type">Connection Type
-                                <select id="tauri-network-type" name="protocol">
-                                    <option value="smb">Windows Share (SMB)</option>
-                                    <option value="sftp">SFTP (over SSH)</option>
-                                    <option value="afp">AppleTalk (AFP)</option>
-                                    <option value="ftp">FTP</option>
-                                    <option value="nfs">NFS</option>
-                                    <option value="davs">WebDAV (HTTPS)</option>
-                                    <option value="dav">WebDAV (HTTP)</option>
-                                </select>
-                            </label>
-                            <label for="tauri-server-address">Server Address
-                                <input id="tauri-server-address" name="server" required spellcheck="false" autocomplete="off"
-                                    inputmode="url" aria-describedby="tauri-network-address-help" placeholder="server/share">
-                            </label>
-                        </div>
+                        <h2>Connect to Server</h2>
+                        <label class="tauri-preference-row" for="tauri-network-type">Connection Type
+                            <select id="tauri-network-type" name="protocol">
+                                <option value="smb">Windows Share (SMB)</option>
+                                <option value="sftp">SFTP (over SSH)</option>
+                                <option value="afp">AppleTalk (AFP)</option>
+                                <option value="ftp">FTP</option>
+                                <option value="nfs">NFS</option>
+                                <option value="davs">WebDAV (HTTPS)</option>
+                                <option value="dav">WebDAV (HTTP)</option>
+                            </select>
+                        </label>
+                        <label class="tauri-preference-row" for="tauri-server-address">Server Address
+                            <input id="tauri-server-address" name="server" required spellcheck="false" autocomplete="off"
+                                inputmode="url" aria-describedby="tauri-network-address-help" placeholder="server/share">
+                        </label>
                         <p id="tauri-network-address-help">Enter a server with an optional port and path, or paste a full server URL. Linux prompts for credentials when needed.</p>
-                        <div class="tauri-network-fields">
-                            <label for="tauri-network-username">Username (optional)
-                                <input id="tauri-network-username" name="username" autocomplete="username" spellcheck="false">
-                            </label>
-                            <label for="tauri-network-password">Password (optional)
-                                <input id="tauri-network-password" name="password" type="password" autocomplete="current-password">
-                            </label>
-                        </div>
-                        <div class="tauri-network-options">
-                            <label class="tauri-network-option" id="tauri-network-ssh-key" hidden><input type="checkbox" checked disabled> Use SSH key authentication</label>
-                            <label class="tauri-network-option"><input type="checkbox" name="saveConnection" checked> Save connection</label>
-                        </div>
+                        <label class="tauri-preference-row" for="tauri-network-username">Username (optional)
+                            <input id="tauri-network-username" name="username" autocomplete="username" spellcheck="false">
+                        </label>
+                        <label class="tauri-preference-row" for="tauri-network-password">Password (optional)
+                            <input id="tauri-network-password" name="password" type="password" autocomplete="current-password">
+                        </label>
+                        <label class="tauri-preference-row" id="tauri-network-ssh-key" hidden>Use SSH key authentication <input type="checkbox" checked disabled></label>
+                        <label class="tauri-preference-row">Save connection <input type="checkbox" name="saveConnection" checked></label>
                         <div class="tauri-network-actions">
-                            <button type="submit"><i class="bi bi-plug" aria-hidden="true"></i> Connect</button>
+                            <button type="submit">Connect</button>
                         </div>
                         <p class="tauri-network-status" role="status" aria-label="Connection status"></p>
                     </form>
@@ -337,11 +331,13 @@
                 </div>
                 <section id="tauri-network-browse" role="tabpanel" aria-labelledby="tauri-network-browse-tab" hidden>
                     <form class="tauri-network-form tauri-network-browse-server" hidden>
-                        <label for="tauri-network-browse-host">SMB Server
+                        <label class="tauri-preference-row" for="tauri-network-browse-host">SMB Server
                             <input id="tauri-network-browse-host" name="host" required spellcheck="false"
                                 autocomplete="off" placeholder="server">
                         </label>
-                        <button type="submit">Show Shares</button>
+                        <div class="tauri-network-actions">
+                            <button type="submit">Show Shares</button>
+                        </div>
                         <p class="tauri-network-browse-host-status" role="status"></p>
                     </form>
                     <p class="tauri-network-browse-status" role="status"></p>
@@ -385,7 +381,7 @@
         </dialog>
         <dialog class="tauri-conflict-dialog" aria-labelledby="tauri-conflict-title" aria-describedby="tauri-conflict-description">
             <h2 id="tauri-conflict-title">Copy conflicts</h2>
-            <p id="tauri-conflict-description">Items with these names already exist. Overwritten items are kept in recovery folders.</p>
+            <p id="tauri-conflict-description">Items with these names already exist. Overwrite replaces the whole item, including any files inside an existing folder.</p>
             <div class="tauri-conflict-list"></div>
             <div class="tauri-delete-actions">
                 <button class="tauri-conflict-cancel" type="button">Cancel</button>
@@ -444,8 +440,8 @@
                     <div id="about-app-description" style="color:#bbb;font-size:0.98em;margin-bottom:10px;"></div>
                     <div id="about-app-version" style="margin-bottom:2px;"></div>
                     <div style="margin-bottom:10px;">Powered by Tauri</div>
-                    <div style="margin-bottom:6px;">© 2026 Michael Vanderford</div>
-                    <div style="margin-bottom:6px;"><a id="project-homepage" href="https://github.com/michael-vanderford/sfm">Project Homepage</a></div>
+                    <div style="margin-bottom:6px;">© 2026 STX Logic</div>
+                    <div style="margin-bottom:6px;"><a id="project-homepage" href="https://github.com/stxlogic/sfm" title="https://github.com/stxlogic/sfm">Project Homepage</a></div>
                     <div id="project-homepage-status" role="status"></div>
                     <div style="color:#aaa;">Licensed under MIT</div>
                 </div>

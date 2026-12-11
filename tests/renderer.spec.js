@@ -521,6 +521,10 @@ test('new folder and rename preserve entries on collision and cancellation', asy
     const name = page.getByRole('textbox', { name: 'Name', exact: true });
     await expect(page.getByRole('dialog')).toHaveCount(0);
     await expect(name).toHaveValue('New Folder');
+    await page.emulateMedia({ colorScheme: 'light' });
+    await expect(name).toHaveCSS('background-color', 'rgb(244, 244, 244)');
+    await page.emulateMedia({ colorScheme: 'dark' });
+    await expect(name).toHaveCSS('background-color', 'rgb(52, 52, 52)');
     expect(await page.getByRole('button', { name: 'Taken', exact: true })
         .evaluate((card, original) => card === original, retained)).toBe(true);
     expect(await page.evaluate(() => window.listCalls)).toBe(1);
@@ -746,6 +750,39 @@ test('file types and emblems render in grid, grouped and list views', async ({ p
     await page.getByRole('button', { name: 'List View' }).click();
     await expect(card('Report').locator('.tauri-entry-icon')).toHaveClass(/bi-file-earmark-pdf/);
     await expect(card('Report').locator('.tauri-icon-symlink')).toBeVisible();
+});
+
+test('special folder entries request distinct theme icons in grid and list view', async ({ page }) => {
+    const icon = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/lO8AAAAASUVORK5CYII=';
+    await page.addInitScript(icon => {
+        window.folderIconCalls = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'list_directory') return {
+                entries: [
+                    { name: 'Documents', path: '/home/test/Documents', folderIcon: 'folder-documents' },
+                    { name: 'Music', path: '/home/test/Music', folderIcon: 'folder-music' },
+                    { name: 'Ordinary folder', path: '/home/test/ordinary' }
+                ].map(entry => ({ ...entry, isDirectory: true })),
+                failures: []
+            };
+            if (command === 'system_file_icon') {
+                window.folderIconCalls.push(args.folderIcon || 'folder');
+                return icon;
+            }
+            return null;
+        } } };
+    }, icon);
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const musicIcon = page.getByRole('button', { name: 'Music', exact: true }).locator('.tauri-entry-icon');
+    await expect(musicIcon).toHaveAttribute('src', icon);
+    await expect.poll(() => page.evaluate(() => window.folderIconCalls.slice().sort()))
+        .toEqual(['folder', 'folder-documents', 'folder-music']);
+    await page.getByRole('button', { name: 'List View', exact: true }).click();
+    await expect(page.locator('.list_view').getByRole('button', { name: 'Music', exact: true }).locator('.tauri-entry-icon'))
+        .toHaveAttribute('src', icon);
+    expect(await page.evaluate(() => window.folderIconCalls.length)).toBe(3);
 });
 
 test('native icons are deduplicated and detached cards ignore late replies', async ({ page }) => {
@@ -1144,6 +1181,10 @@ test('Network Browse preserves the form and routes discovered shares', async ({ 
     const password = network.getByLabel('Password (optional)', { exact: true });
     await address.fill('draft/share');
     await password.fill('draft password');
+    const modes = network.locator('.tauri-network-tabs');
+    await expect(modes).toBeHidden();
+    expect(await page.evaluate(() => window.browseCalls)).toEqual([]);
+    await modes.evaluate(element => { element.hidden = false; });
     const connect = network.getByRole('tab', { name: 'Connect', exact: true });
     const browse = network.getByRole('tab', { name: 'Browse', exact: true });
     await connect.focus();
@@ -1229,30 +1270,43 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
         } } };
     });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    await page.getByRole('toolbar').getByRole('button', { name: 'Settings', exact: true }).click();
     await page.getByRole('button', { name: 'Network', exact: true }).click();
     const network = page.getByRole('region', { name: 'Network', exact: true });
     await expect(network).toContainText('No connected shares');
+    await expect(network.getByRole('tablist')).toHaveCount(0);
     const type = network.getByLabel('Connection Type');
     const server = network.getByLabel('Server Address');
+    const fieldColors = field => field.evaluate(element => {
+        const { backgroundColor, borderTopColor, color } = getComputedStyle(element);
+        return { backgroundColor, borderTopColor, color };
+    });
     for (const colorScheme of ['light', 'dark']) {
         await page.emulateMedia({ colorScheme });
         await expect(page.locator('html')).toHaveClass(new RegExp(`theme-${colorScheme}`));
-        const background = await server.evaluate(field => getComputedStyle(field).backgroundColor);
-        await expect(type).toHaveCSS('background-color', background);
-        await expect(network.getByLabel('Username (optional)')).toHaveCSS('background-color', background);
-        await expect(network.getByLabel('Password (optional)')).toHaveCSS('background-color', background);
+        await page.getByRole('tab', { name: 'Settings', exact: true }).click();
+        const settingsField = page.getByRole('region', { name: 'Settings', exact: true }).getByLabel('View', { exact: true });
+        const palette = await fieldColors(settingsField);
+        expect(palette.backgroundColor).toBe(colorScheme === 'dark' ? 'rgb(52, 52, 52)' : 'rgb(244, 244, 244)');
+        await page.getByRole('tab', { name: 'Network', exact: true }).click();
+        for (const field of [type, server, network.getByLabel('Username (optional)'), network.getByLabel('Password (optional)')]) {
+            expect(await fieldColors(field)).toEqual(palette);
+        }
     }
     await page.setViewportSize({ width: 1440, height: 800 });
-    expect((await network.boundingBox()).width).toBeGreaterThan(1000);
+    await expect(type).toHaveCSS('height', '25px');
+    await expect(server).toHaveCSS('height', '25px');
+    expect((await network.getByRole('tabpanel', { name: 'Connect' }).boundingBox()).width).toBeLessThanOrEqual(620);
     const wideType = await type.boundingBox();
     const wideServer = await server.boundingBox();
-    expect(wideType.y).toBeCloseTo(wideServer.y);
-    expect(wideType.x + wideType.width).toBeLessThan(wideServer.x);
+    expect(wideType.x).toBeCloseTo(wideServer.x);
+    expect(wideType.y + wideType.height).toBeLessThan(wideServer.y);
     await page.setViewportSize({ width: 620, height: 520 });
     const narrowType = await type.boundingBox();
     const narrowServer = await server.boundingBox();
     expect(narrowType.x).toBeCloseTo(narrowServer.x);
     expect(narrowType.y + narrowType.height).toBeLessThan(narrowServer.y);
+    expect(narrowServer.x + narrowServer.width).toBeLessThan(620);
     await page.setViewportSize({ width: 760, height: 520 });
     await page.locator('.menu-item').filter({ has: page.locator('[data-action="connect"]') }).click();
     await page.locator('[data-action="connect"]').press('Enter');
@@ -1289,6 +1343,14 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     const remote = page.getByRole('group', { name: 'Remote', exact: true });
     const devices = page.getByRole('group', { name: 'Devices', exact: true });
     await expect(remote.getByRole('button', { name: 'projects on test', exact: true })).toBeVisible();
+    await expect(remote.getByRole('button', { name: 'Unmount projects on test', exact: true }).locator('.bi-eject-fill')).toBeVisible();
+    await remote.getByRole('button', { name: 'projects on test', exact: true }).click({ button: 'right' });
+    const shareMenu = page.getByRole('menu', { name: 'Location actions' });
+    await expect(shareMenu.getByRole('menuitem', { name: 'Unmount', exact: true })).toBeEnabled();
+    await expect(shareMenu.getByRole('menuitem', { name: 'Eject', exact: true })).toHaveCount(0);
+    await shareMenu.getByRole('menuitem', { name: 'Unmount', exact: true }).hover();
+    await network.getByRole('heading', { name: 'Connect to Server' }).hover();
+    await expect(shareMenu).toBeHidden();
     await expect(devices.getByRole('button', { name: 'projects on test', exact: true })).toHaveCount(0);
     await network.getByRole('button', { name: 'Open projects on test', exact: true }).click();
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/run/user/1000/gvfs/smb-share:server=test,share=docs');
@@ -1455,11 +1517,14 @@ test('disk-usage bars follow the Electron color thresholds', async ({ page }) =>
     await expect(page.getByRole('button', { name: 'File System' }).locator('progress')).toBeHidden();
 });
 
-for (const action of ['Unmount', 'Eject']) {
-    test(`${action} invalidates mounted tabs and drops a delayed subfolder listing`, async ({ page }) => {
-        await page.addInitScript(action => {
+for (const commandName of ['unmount_device', 'eject_device']) {
+    test(`Eject via ${commandName} invalidates mounted tabs and drops a delayed subfolder listing`, async ({ page }) => {
+        await page.addInitScript(commandName => {
             window.deviceRows = [
-                { name: 'USB', path: '/media/usb', mounted: true, unmountId: 'file:///media/usb', ejectId: 'file:///media/usb' },
+                {
+                    name: 'USB', path: '/media/usb', mounted: true, unmountId: 'file:///media/usb',
+                    ejectId: commandName === 'eject_device' ? 'file:///media/usb' : null
+                },
                 { name: 'Other USB', path: '/media/usb2', mounted: true },
                 { name: 'Optical', kind: 'disk', mounted: false, ejectId: '/dev/sr0:media' }
             ];
@@ -1467,7 +1532,7 @@ for (const action of ['Unmount', 'Eject']) {
                 if (command === 'home_directory') return '/home/test';
                 if (command === 'filesystem_root') return '/';
                 if (command === 'list_devices') return window.deviceRows;
-                if (command === `${action.toLowerCase()}_device`) {
+                if (command === commandName) {
                     if (args.id !== 'file:///media/usb') throw new Error('Wrong device identity.');
                     return new Promise((resolve, reject) => {
                         window.failUnmount = () => reject(new Error('Device is busy.'));
@@ -1486,7 +1551,7 @@ for (const action of ['Unmount', 'Eject']) {
                 }
                 return null;
             } } };
-        }, action);
+        }, commandName);
         await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
         const devices = page.getByRole('group', { name: 'Devices' });
         await devices.getByRole('button', { name: 'USB', exact: true }).click();
@@ -1496,18 +1561,24 @@ for (const action of ['Unmount', 'Eject']) {
         await expect.poll(() => page.evaluate(() => typeof window.finishUsbList)).toBe('function');
         await page.keyboard.press('Control+Shift+Tab');
         await expect(page.locator('.tauri-entry-name')).toHaveText('Sub');
-        const unmount = devices.getByRole('button', { name: `${action} USB`, exact: true });
-        await expect(devices.getByRole('button', { name: `${action} Other USB` })).toHaveCount(0);
+        const eject = devices.getByRole('button', { name: 'Eject USB', exact: true });
+        await expect(devices.getByRole('button', { name: 'Unmount USB', exact: true })).toHaveCount(0);
+        await expect(devices.getByRole('button', { name: 'Eject Other USB' })).toHaveCount(0);
         await expect(devices.getByRole('button', { name: 'Eject Optical' })).toBeEnabled();
-        await unmount.focus();
-        await unmount.press('Enter');
-        await expect(devices.getByRole('button', { name: `${action}ing USB…` })).toBeDisabled();
+        await eject.focus();
+        await eject.press('Enter');
+        await expect(devices.getByRole('button', { name: 'Ejecting USB…' })).toBeDisabled();
         await page.evaluate(() => window.failUnmount());
-        await expect(page.locator('.footer .msg')).toHaveText(`Could not ${action.toLowerCase()} USB: Device is busy.`);
-        await unmount.click();
-        await expect(devices.getByRole('button', { name: `${action}ing USB…` })).toBeDisabled();
+        await expect(page.locator('.footer .msg')).toHaveText('Could not eject USB: Device is busy.');
+        const usb = devices.getByRole('button', { name: 'USB', exact: true });
+        await usb.press('Shift+F10');
+        const menu = page.getByRole('menu', { name: 'Location actions' });
+        await expect(menu.getByRole('menuitem', { name: 'Unmount', exact: true })).toHaveCount(0);
+        await menu.getByRole('menuitem', { name: 'Eject', exact: true }).click();
+        await expect(menu).toBeHidden();
+        await expect(devices.getByRole('button', { name: 'Ejecting USB…' })).toBeDisabled();
         await page.evaluate(() => window.finishUnmount());
-        await expect(unmount).toHaveCount(0);
+        await expect(eject).toHaveCount(0);
         const unavailable = page.getByRole('heading', { name: 'Device unavailable' });
         await expect(unavailable).toBeVisible();
         await expect(page.locator('.tauri-entry')).toHaveCount(0);
@@ -1666,7 +1737,8 @@ test('mountable devices support retry and open only in the originating location'
     const mounting = devices.getByRole('button', { name: 'Android (mounting…)', exact: true });
     await expect(phone).toBeEnabled();
     expect(await page.evaluate(() => window.mountCalls)).toEqual([]);
-    await phone.click();
+    await phone.click({ button: 'right' });
+    await page.getByRole('menu', { name: 'Location actions' }).getByRole('menuitem', { name: 'Mount', exact: true }).click();
     await expect(mounting).toBeDisabled();
     await page.evaluate(() => window.failMount(new Error('Unlock the phone first.')));
     await expect(page.locator('.footer .msg')).toHaveText('Could not mount Android: Unlock the phone first.');
@@ -3754,7 +3826,7 @@ test('view preferences preserve selection, persist per-view columns/sizes and re
     await expect(dialog).not.toBeVisible();
 });
 
-test('Import restores saved profiles without mounting, including a saved network tab', async ({ page }) => {
+test('Startup reconnects saved shares silently and leaves authentication to manual Connect', async ({ page }) => {
     const origin = 'http://127.0.0.1:4173';
     await page.route(`${origin}/**`, route => route.fulfill({
         path: path.join(__dirname, '../frontend', new URL(route.request().url()).pathname)
@@ -3763,28 +3835,33 @@ test('Import restores saved profiles without mounting, including a saved network
         window.connectionCalls = [];
         window.directoryCalls = [];
         window.shareMounted = false;
+        window.publicMounted = false;
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
             if (command === 'load_config') return {
                 'sfm.view.theme': 'modern-dark',
                 'sfm.import.electron': 'true',
-                'sfm.network.profiles': '{"smb://test/docs":true,"smb://test/manual":false}',
+                'sfm.network.profiles': '{"smb://test/docs":true,"smb://test/public":false}',
                 'sfm.session.v1': JSON.stringify({ version: 1, activeIndex: 0, tabs: [
-                    { path: 'smb://test/docs/sub', history: ['smb://test/docs/sub'], historyIndex: 0 }
+                    { path: 'smb://test/docs/sub', history: ['smb://test/docs/sub'], historyIndex: 0 },
+                    { path: 'smb://test/public', history: ['smb://test/public'], historyIndex: 0 }
                 ] })
             };
-            if (command === 'list_devices') return window.shareMounted ? [{
-                name: 'Mounted docs', kind: 'network', mounted: true, path: 'smb://test/docs', unmountId: 'smb://test/docs'
-            }] : [];
+            if (command === 'list_devices') return [
+                ...(window.shareMounted ? [{ name: 'Mounted docs', kind: 'network', mounted: true, path: 'smb://test/docs' }] : []),
+                ...(window.publicMounted ? [{ name: 'Mounted public', kind: 'network', mounted: true, path: 'smb://test/public' }] : [])
+            ];
             if (command === 'list_directory') {
                 window.directoryCalls.push(args.path);
                 return { entries: [], failures: [] };
             }
             if (command === 'connect_network') {
                 window.connectionCalls.push(args);
-                if (window.connectionCalls.length === 1) throw new Error('Authentication cancelled');
-                window.shareMounted = true;
+                if (args.address === 'smb://test/public') window.publicMounted = true;
+                else if (args.reconnect) throw new Error('Authentication required');
+                else if (window.connectionCalls.filter(call => !call.reconnect).length === 1) throw new Error('Authentication cancelled');
+                else window.shareMounted = true;
                 return args.address;
             }
             return null;
@@ -3794,14 +3871,15 @@ test('Import restores saved profiles without mounting, including a saved network
     await expect(page.getByRole('heading', { name: 'Saved network connection' })).toBeVisible();
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'modern-dark');
     await expect(page.getByRole('dialog', { name: 'Import Electron settings?' })).toHaveCount(0);
-    expect(await page.evaluate(() => ({ connects: window.connectionCalls, directories: window.directoryCalls })))
-        .toEqual({ connects: [], directories: [] });
-
     const remote = page.getByRole('group', { name: 'Remote', exact: true });
+    const startupCalls = ['smb://test/docs', 'smb://test/public'].map(address => ({ address, reconnect: true }));
+    await expect(remote.getByRole('button', { name: 'Mounted public', exact: true })).toBeVisible();
+    await expect.poll(() => page.evaluate(() => ({ connects: window.connectionCalls, directories: window.directoryCalls })))
+        .toEqual({ connects: startupCalls, directories: ['smb://test/public'] });
     const unmounted = remote.getByRole('button', { name: 'test/docs (unmounted)', exact: true });
     await expect(unmounted).toBeVisible();
-    await expect(remote.getByRole('button', { name: 'test/manual (unmounted)', exact: true })).toBeVisible();
-    await unmounted.click();
+    await unmounted.click({ button: 'right' });
+    await page.getByRole('menu', { name: 'Location actions' }).getByRole('menuitem', { name: 'Mount', exact: true }).click();
     await expect(page.getByText('Could not connect to test/docs: Authentication cancelled', { exact: true })).toBeVisible();
     await expect(unmounted).toBeEnabled();
     await page.getByRole('region', { name: 'Folder contents' }).getByRole('button', { name: 'Connect', exact: true }).click();
@@ -3809,7 +3887,10 @@ test('Import restores saved profiles without mounting, including a saved network
     await expect(unmounted).toHaveCount(0);
     await expect(remote.getByRole('button', { name: 'Mounted docs', exact: true })).toBeVisible();
     expect(await page.evaluate(() => ({ connects: window.connectionCalls, directories: window.directoryCalls })))
-        .toEqual({ connects: [{ address: 'smb://test/docs' }, { address: 'smb://test/docs' }], directories: ['smb://test/docs/sub'] });
+        .toEqual({
+            connects: [...startupCalls, { address: 'smb://test/docs' }, { address: 'smb://test/docs' }],
+            directories: ['smb://test/public', 'smb://test/docs/sub']
+        });
 
     await page.reload();
     await expect(page.getByRole('heading', { name: 'Saved network connection' })).toBeVisible();
@@ -3817,8 +3898,8 @@ test('Import restores saved profiles without mounting, including a saved network
     await page.getByRole('button', { name: 'Network', exact: true }).click();
     const saved = page.getByRole('region', { name: 'Saved Connections' });
     await expect(saved.getByRole('button', { name: 'Open saved connection test/docs' })).toBeVisible();
-    await expect(saved.getByRole('button', { name: 'Open saved connection test/manual' })).toBeVisible();
-    expect(await page.evaluate(() => window.connectionCalls)).toEqual([]);
+    await expect(saved.getByRole('button', { name: 'Open saved connection test/public' })).toBeEnabled();
+    await expect.poll(() => page.evaluate(() => window.connectionCalls)).toEqual(startupCalls);
     await unmounted.click();
     await expect(page.getByText('Could not connect to test/docs: Authentication cancelled', { exact: true })).toBeVisible();
     await unmounted.click();
@@ -4006,6 +4087,27 @@ test('invalid preference values fall back safely, Name stays visible and wide co
     expect(await page.locator('.main').evaluate(el => el.scrollWidth > el.clientWidth)).toBe(true);
     const toolbar = await page.locator('.tab-content-toolbar').evaluate(el => getComputedStyle(el).borderBottomWidth);
     expect(toolbar).toBe('0px');
+});
+
+test('pane scrollbars show on hover and hide when the pointer leaves the window', async ({ page }) => {
+    await keyboardFixture(page);
+    const sidebar = page.locator('#tauri-sidebar');
+    const main = page.getByRole('region', { name: 'Folder contents' });
+    const thumb = pane => pane.evaluate(element => getComputedStyle(element, '::-webkit-scrollbar-thumb').backgroundColor);
+    const transparent = 'rgba(0, 0, 0, 0)';
+    await sidebar.hover();
+    await expect.poll(() => thumb(sidebar)).not.toBe(transparent);
+    expect(await thumb(main)).toBe(transparent);
+
+    const bounds = await sidebar.boundingBox();
+    await page.mouse.move(-1, bounds.y + bounds.height / 2);
+    await expect.poll(() => thumb(sidebar)).toBe(transparent);
+
+    await main.hover();
+    await expect.poll(() => thumb(main)).not.toBe(transparent);
+    expect(await thumb(sidebar)).toBe(transparent);
+    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    await expect.poll(() => thumb(main)).toBe(transparent);
 });
 
 async function keyboardFixture(page, delayFolderSizes = false) {
@@ -5456,6 +5558,7 @@ test('Windows Network browses an entered server and opens an SMB UNC share', asy
             }
             if (command === 'connect_network' || command === 'unmount_device') {
                 window.networkCalls.push([command, args]);
+                if (args.reconnect) throw new Error('Authentication required');
                 window.connected = command === 'connect_network';
                 return window.connected ? share : null;
             }
@@ -5466,6 +5569,7 @@ test('Windows Network browses an entered server and opens an SMB UNC share', asy
     await page.getByRole('button', { name: 'Network', exact: true }).click();
     const network = page.getByRole('region', { name: 'Network', exact: true });
     await expect(network.getByLabel('Connection Type').locator('option')).toHaveText(['Windows Share (SMB)']);
+    await network.locator('.tauri-network-tabs').evaluate(element => { element.hidden = false; });
     await network.getByRole('tab', { name: 'Browse', exact: true }).click();
     await network.getByLabel('SMB Server', { exact: true }).fill('server-pi3');
     await network.getByRole('button', { name: 'Show Shares' }).click();
@@ -5494,16 +5598,17 @@ test('Windows Network browses an entered server and opens an SMB UNC share', asy
     const saved = network.getByRole('region', { name: 'Saved Connections' });
     const openSaved = saved.getByRole('button', { name: 'Open saved connection server-pi3/Projects' });
     await expect(openSaved).toBeVisible();
-    expect(await page.evaluate(() => window.networkCalls)).toEqual([]);
+    const reconnectCall = ['connect_network', { address: connectionAddress, reconnect: true }];
+    await expect.poll(() => page.evaluate(() => window.networkCalls)).toEqual([reconnectCall]);
     await openSaved.click();
     await expect(page.getByText('Readme.txt', { exact: true })).toBeVisible();
     expect(await page.evaluate(() => window.networkCalls))
-        .toEqual([['connect_network', { address: connectionAddress }]]);
+        .toEqual([reconnectCall, ['connect_network', { address: connectionAddress }]]);
     await page.getByRole('tab', { name: 'Network', exact: true }).click();
     await openSaved.click();
     await expect(page.getByText('Readme.txt', { exact: true })).toBeVisible();
     expect(await page.evaluate(() => window.networkCalls))
-        .toEqual([['connect_network', { address: connectionAddress }]]);
+        .toEqual([reconnectCall, ['connect_network', { address: connectionAddress }]]);
 });
 
 test('Windows internal folder drops submit a move and update the source view', async ({ page }) => {

@@ -23,6 +23,9 @@ pub struct FileEntry {
     pub href: String,
     pub location: String,
     pub content_type: String,
+    #[cfg(target_os = "linux")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_icon: Option<&'static str>,
     pub size: u64,
     pub mtime: i64,
     pub atime: i64,
@@ -93,6 +96,43 @@ pub fn entry_uri(path: &Path) -> Result<String, String> {
         return Err("Only regular files can be opened with an application".to_owned());
     }
     Ok(gio::File::for_path(path).uri().to_string())
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_native_program(path: &Path) -> bool {
+    use gio::prelude::*;
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // AppImage MIME types can be inferred from the filename alone.
+    let mut magic = [0; 4];
+    if fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+        .and_then(|mut file| file.read_exact(&mut magic))
+        .is_err()
+        || &magic != b"\x7fELF"
+    {
+        return false;
+    }
+    gio::File::for_path(path)
+        .query_info(
+            "standard::content-type",
+            gio::FileQueryInfoFlags::NONE,
+            gio::Cancellable::NONE,
+        )
+        .is_ok_and(|info| {
+            matches!(
+                info.content_type().as_deref(),
+                Some(
+                    "application/x-executable"
+                        | "application/x-pie-executable"
+                        | "application/vnd.appimage"
+                        | "application/x-iso9660-appimage"
+                )
+            )
+        })
 }
 
 /**
@@ -196,6 +236,10 @@ pub fn get_file(path: &Path) -> io::Result<FileEntry> {
         id: STANDARD.encode(path_string.as_bytes()),
         display_name: name.clone(),
         content_type: get_content_type(&name, is_directory),
+        #[cfg(target_os = "linux")]
+        folder_icon: is_directory
+            .then(|| super::icon_manager::folder_icon_name(path))
+            .flatten(),
         is_hidden: name.starts_with('.'),
         is_lossy: path.to_str().is_none(),
         is_dir: is_directory,
@@ -593,6 +637,7 @@ pub(crate) fn provider_entry(
             .content_type()
             .map(|value| value.to_string())
             .unwrap_or_default(),
+        folder_icon: None,
         size: info.attribute_uint64("standard::size"),
         mtime: timestamp("time::modified"),
         atime: timestamp("time::access"),
@@ -903,6 +948,26 @@ mod tests {
         assert!(super::entry_uri(&root.join("link")).is_ok());
         std::os::unix::fs::symlink(root.join("missing"), root.join("broken")).unwrap();
         assert!(super::entry_uri(&root.join("broken")).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_program_detection_requires_binary_contents() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sfm-native-program-{nonce}"));
+        fs::create_dir(&root).unwrap();
+        let binary = root.join("Native ' program");
+        fs::copy(std::env::current_exe().unwrap(), &binary).unwrap();
+        assert!(super::is_native_program(&binary));
+        let appimage = root.join("Native ' program.AppImage");
+        fs::rename(binary, &appimage).unwrap();
+        assert!(super::is_native_program(&appimage));
+        fs::write(&appimage, b"#!/bin/sh\nexit 0\n").unwrap();
+        assert!(!super::is_native_program(&appimage));
         fs::remove_dir_all(root).unwrap();
     }
 

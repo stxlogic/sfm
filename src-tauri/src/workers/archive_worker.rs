@@ -920,6 +920,8 @@ mod tests {
                 .unwrap_or_default()
         );
         assert_eq!(result.changed_destinations, [target.clone()]);
+        assert!(result.recovery.is_empty());
+        assert_eq!(fs::read_dir(&root.path).unwrap().count(), 2);
         assert!(events.contains(&ArchiveProgress::Processing([4, 6, 6, 4])));
         assert_eq!(
             events.last(),

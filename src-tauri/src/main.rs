@@ -1319,6 +1319,7 @@ struct UserPlace {
  * * `content_type` - The MIME type of the file.
  * * `is_directory` - Whether the entry is a directory.
  * * `extension` - Optional file extension for Windows Shell associations.
+ * * `folder_icon` - Optional themed special-directory icon on Linux.
  *
  * # Returns
  * * `Ok(Some(icon))` with the icon if available.
@@ -1331,8 +1332,11 @@ async fn system_file_icon(
     content_type: String,
     is_directory: bool,
     extension: Option<String>,
+    folder_icon: Option<String>,
 ) -> Result<Option<String>, String> {
     validate_caller(&window)?;
+    #[cfg(not(target_os = "linux"))]
+    let _ = folder_icon;
     #[cfg(not(any(target_os = "linux", windows)))]
     let _ = extension;
     #[cfg(any(target_os = "linux", windows))]
@@ -1353,7 +1357,13 @@ async fn system_file_icon(
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         window
             .run_on_main_thread(move || {
-                common::icon_manager::request_icon(content_type, is_directory, sender, permit);
+                common::icon_manager::request_icon(
+                    content_type,
+                    is_directory,
+                    folder_icon,
+                    sender,
+                    permit,
+                );
             })
             .map_err(|error| error.to_string())?;
         tauri::async_runtime::spawn_blocking(move || {
@@ -2038,7 +2048,7 @@ async fn resolve_mounted_location(
     }
 }
 
-/// Launches a local regular file through the platform default application.
+/// Opens a local regular file, launching native binaries directly on Linux.
 #[tauri::command]
 async fn open_entry(window: WebviewWindow, path: String) -> Result<(), String> {
     validate_caller(&window)?;
@@ -2046,7 +2056,19 @@ async fn open_entry(window: WebviewWindow, path: String) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         tauri::async_runtime::spawn_blocking(move || {
-            let uri = common::libfs::entry_uri(Path::new(&path))?;
+            let path = Path::new(&path);
+            let uri = common::libfs::entry_uri(path)?;
+            if common::libfs::is_native_program(path) {
+                let mut child = std::process::Command::new(path)
+                    .current_dir(path.parent().unwrap_or(Path::new("/")))
+                    .stdin(std::process::Stdio::null())
+                    .spawn()
+                    .map_err(|error| format!("Could not run {}: {error}", path.display()))?;
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
             gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>)
                 .map_err(|error| error.to_string())
         })

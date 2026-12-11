@@ -19,7 +19,7 @@
 | 5. Filesystem and platform services | [~] In progress | Local, Linux GIO/GVFS, and Windows modules cover their supported operations and identities. |
 | 6. Safe operations | [~] In progress | Mutations preserve staging, verification, recovery, cancellation, ownership, and fail-closed semantics. |
 | 7. Remaining workflows | [~] In progress | Search, archives, properties, Recent, Dashboard, Workspace, media/icons, settings, and security are migrated. |
-| 8. Packaging and acceptance | [~] In progress | Linux and Windows packaged builds and feature-specific acceptance evidence recorded. |
+| 8. Packaging and acceptance | [x] Complete | Linux DEB, RPM, and AppImage and Windows MSI and setup EXE are accepted. Feature-specific acceptance evidence is recorded below. Remaining checks are listed under Deferred validation. |
 
 ## Feature Matrix
 

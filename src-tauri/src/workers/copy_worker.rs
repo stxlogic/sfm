@@ -867,10 +867,14 @@ pub(super) fn overwrite_version(path: &Path, flag: &AtomicBool) -> io::Result<St
     if !fs::symlink_metadata(path)?.is_dir() {
         return version(path);
     }
+    overwrite_tree_version(path, &tree_snapshot(path, flag, false)?)
+}
+
+fn overwrite_tree_version(path: &Path, snapshot: &[(PathBuf, String)]) -> io::Result<String> {
     // Conflict tokens expire with the copy dialog. Recovery journals use inode
     // identity separately so they remain readable across application updates.
     let mut stamp = DefaultHasher::new();
-    for (entry, version) in tree_snapshot(path, flag, false)? {
+    for (entry, version) in snapshot {
         entry
             .strip_prefix(path)
             .map_err(io::Error::other)?
@@ -878,6 +882,66 @@ pub(super) fn overwrite_version(path: &Path, flag: &AtomicBool) -> io::Result<St
         version.hash(&mut stamp);
     }
     Ok(format!("tree:{:016x}", stamp.finish()))
+}
+
+// Renaming an entry changes its ctime even when its contents stay the same.
+fn version_without_ctime(version: &str) -> &str {
+    version.rsplitn(3, ':').last().unwrap_or(version)
+}
+
+fn discard_overwritten_original(
+    workspace: &Path,
+    target: &Path,
+    replacement: &str,
+    approved: &[(PathBuf, String)],
+    check_directories: &dyn Fn() -> io::Result<()>,
+    flag: &AtomicBool,
+) -> io::Result<()> {
+    let original = workspace.join("original");
+    let plan = super::delete_worker::scan(workspace, &["original".to_owned()], flag, |_| {})?;
+    let current = tree_snapshot(&original, flag, false)?;
+    let unchanged = approved.len() == current.len()
+        && approved.iter().zip(&current).all(
+            |((before_path, before), (after_path, after))| {
+                let Ok(relative) = before_path.strip_prefix(target) else {
+                    return false;
+                };
+                after_path.strip_prefix(&original).ok() == Some(relative)
+                    && if relative.as_os_str().is_empty() {
+                        version_without_ctime(before) == version_without_ctime(after)
+                    } else {
+                        before == after
+                    }
+            },
+        );
+    if !unchanged {
+        return Err(io::Error::other("Previous destination changed during overwrite"));
+    }
+    let versions: std::collections::HashMap<_, _> = current.into_iter().collect();
+    let deleted = plan.execute_checked(flag, |_, _| {}, &|path, isolated, kind| {
+        check_directories()?;
+        if identity(target)? != replacement {
+            return Err(io::Error::other("Replacement changed during overwrite cleanup"));
+        }
+        if kind != rustix::fs::FileType::Directory {
+            let expected = versions.get(path).map(String::as_str);
+            let actual = version(isolated)?;
+            let matches = if path == isolated {
+                expected == Some(&actual)
+            } else {
+                expected.map(version_without_ctime) == Some(version_without_ctime(&actual))
+            };
+            if !matches {
+                return Err(io::Error::other("Previous destination changed during cleanup"));
+            }
+        }
+        Ok(())
+    });
+    cancelled(flag)?;
+    if let Some(failure) = deleted.failures.first() {
+        return Err(io::Error::other(failure.message.clone()));
+    }
+    Ok(())
 }
 
 /**
@@ -1042,6 +1106,7 @@ fn copy_one(
     let mut directory_modes = preserve_local_metadata(&destination_directory).then(Vec::new);
     let mut applied_modes = 0;
     let mut published = false;
+    let mut overwrite_record = None;
     let result = (|| {
         check_directories()?;
         let mut count = 0;
@@ -1064,7 +1129,13 @@ fn copy_one(
         check_directories()?;
         let replacement_identity = identity(&staged)?;
         if let Some(choice) = overwrite {
-            if overwrite_version(&target, flag)? != choice.expected {
+            let approved = tree_snapshot(&target, flag, false)?;
+            let actual = if fs::symlink_metadata(&target)?.is_dir() {
+                overwrite_tree_version(&target, &approved)?
+            } else {
+                approved[0].1.clone()
+            };
+            if actual != choice.expected {
                 return Err(io::Error::other(
                     "Destination changed during copy; previous destination retained",
                 ));
@@ -1097,6 +1168,7 @@ fn copy_one(
                     "Destination changed during replacement; recovery files retained",
                 ));
             }
+            overwrite_record = Some((record, approved));
             cancelled(flag)?;
         }
         check_directories()?;
@@ -1213,12 +1285,35 @@ fn copy_one(
                 )));
             }
             File::open(source.parent().unwrap())?.sync_all()?;
+        } else if overwrite.is_some()
+            && (identity(&target)? != replacement_identity || !verify_entry(&source, &target, flag)?)
+        {
+            return Err(io::Error::other("Published replacement could not be verified"));
         }
         Ok(destination)
     })();
     let cleanup = (|| {
         check_directories()?;
-        if exists(&workspace.join("journal.json"))? {
+        if let Some((mut record, approved)) = overwrite_record.filter(|_| result.is_ok()) {
+            cancelled(flag)?;
+            record.committed = true;
+            write_record(&workspace, &record)?;
+            #[cfg(test)]
+            crash_checkpoint("committed_journal");
+            discard_overwritten_original(
+                &workspace,
+                &target,
+                &record.replacement,
+                &approved,
+                &check_directories,
+                flag,
+            )?;
+            workspace_directory.sync_all()?;
+            check_directories()?;
+            fs::remove_file(workspace.join("journal.json"))?;
+            fs::remove_dir(&workspace_path)?;
+            locked_directory.sync_all()?;
+        } else if exists(&workspace.join("journal.json"))? {
             if let Some(message) = recover_workspace(
                 &destination_directory,
                 locked_directory,
@@ -2347,7 +2442,7 @@ mod tests {
     }
 
     #[test]
-    fn move_overwrite_retains_original_backup() {
+    fn verified_move_overwrite_removes_the_backup() {
         let root = fixture("move-overwrite");
         fs::create_dir_all(root.join("source")).unwrap();
         fs::create_dir_all(root.join("destination")).unwrap();
@@ -2373,15 +2468,41 @@ mod tests {
             |_| {},
         );
         assert_eq!(result.moved_sources, sources);
+        assert!(result.recovery.is_empty());
         assert!(!root.join("source/file").exists());
         assert_eq!(fs::read(root.join("destination/file")).unwrap(), b"new");
-        let backup = fs::read_dir(root.join("destination"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.is_dir())
-            .unwrap();
-        assert_eq!(fs::read(backup.join("original")).unwrap(), b"old");
+        assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn move_overwrite_keeps_an_original_edited_before_cleanup() {
+        let root = CleanupPath(fixture("overwrite-edited-original"));
+        let source = root.0.join("source");
+        let destination = root.0.join("destination");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("file"), "new").unwrap();
+        fs::write(destination.join("file"), "old").unwrap();
+        let sources = [source.join("file").to_string_lossy().into_owned()];
+        let flag = AtomicBool::new(false);
+        let conflicts = super::transfer(&sources, &destination, &[], true, &flag, |_| {}).conflicts;
+        let mut edited = None;
+        let result = super::transfer(&sources, &destination, &conflicts, true, &flag, |_| {
+            if edited.is_none() {
+                edited = fs::read_dir(&destination)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().path().join("original"))
+                    .find(|path| path.is_file());
+                if let Some(path) = &edited {
+                    fs::write(path, b"late edit").unwrap();
+                }
+            }
+        });
+        assert_eq!(result.moved_sources, sources);
+        assert_eq!(fs::read(destination.join("file")).unwrap(), b"new");
+        assert_eq!(fs::read(edited.unwrap()).unwrap(), b"late edit");
+        assert!(result.recovery.iter().any(|message| message.contains("changed")));
     }
 
     #[test]
@@ -2466,7 +2587,7 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_retains_previous_destination_and_never_removes_source() {
+    fn verified_copy_overwrite_removes_the_backup_and_keeps_the_source() {
         let root = fixture("overwrite");
         fs::create_dir_all(root.join("source")).unwrap();
         fs::create_dir_all(root.join("destination")).unwrap();
@@ -2490,22 +2611,12 @@ mod tests {
             fs::read(root.join("destination/file")).unwrap(),
             b"new bytes"
         );
-        let workspace = fs::read_dir(root.join("destination"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|path| path.is_dir())
-            .unwrap();
-        assert_eq!(fs::read(workspace.join("original")).unwrap(), b"old bytes");
-        assert!(!result.recovery.is_empty());
-        let record: RecoveryRecord =
-            serde_json::from_reader(fs::File::open(workspace.join("journal.json")).unwrap())
-                .unwrap();
-        assert!(record.committed);
+        assert!(result.recovery.is_empty());
+        assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 1);
         // A later user deletion must not resurrect the backed-up destination.
         fs::remove_file(root.join("destination/file")).unwrap();
         recover_directory(&root.join("destination"), &flag).unwrap();
         assert!(!root.join("destination/file").exists());
-        assert_eq!(fs::read(workspace.join("original")).unwrap(), b"old bytes");
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -2523,7 +2634,7 @@ mod tests {
     }
 
     #[test]
-    fn directory_overwrite_retains_nested_conflicts_and_destination_only_children_in_backup() {
+    fn verified_directory_overwrite_removes_the_old_tree_and_workspace() {
         for moving in [false, true] {
             let root = CleanupPath(crash_fixture());
             let source = root.0.join("source/tree");
@@ -2573,17 +2684,8 @@ mod tests {
             }
             assert!(!target.join("nested/unique").exists());
 
-            let backup = fs::read_dir(&destination)
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .map(|path| path.join("original"))
-                .find(|path| path.is_dir())
-                .unwrap();
-            assert_eq!(fs::read(backup.join("nested/shared")).unwrap(), b"original");
-            assert_eq!(
-                fs::read(backup.join("nested/unique")).unwrap(),
-                b"destination only"
-            );
+            assert!(overwritten.recovery.is_empty());
+            assert_eq!(fs::read_dir(&destination).unwrap().count(), 1);
         }
     }
 
