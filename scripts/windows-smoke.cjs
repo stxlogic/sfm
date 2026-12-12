@@ -130,8 +130,7 @@ async function smoke() {
                 const overwrite = await transfer({ sources: [sample], destination, overwrites: conflicts.conflicts });
                 assert.deepEqual(overwrite.failures, []);
                 assert.equal(await fs.readFile(conflictPath, 'utf8'), 'SFM Windows smoke test\n');
-                const backup = (await fs.readdir(destination)).find(name => name.startsWith('.sfm-overwrite-'));
-                assert.equal(await fs.readFile(path.join(destination, backup, 'original'), 'utf8'), 'Changed original destination');
+                assert.deepEqual((await fs.readdir(destination)).filter(name => name.startsWith('.sfm-overwrite-')), []);
                 const copy = await transfer({ sources: [renamed.path], destination });
                 assert.deepEqual(copy.failures, []);
                 assert.equal(await fs.readFile(path.join(destination, 'Renamed folder', 'Note.txt'), 'utf8'), 'Sample template');

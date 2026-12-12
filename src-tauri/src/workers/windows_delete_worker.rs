@@ -171,6 +171,12 @@ fn delete_entry(
         delete_entry(&path, child, target.as_deref(), cancelled, removed)?;
     }
     check_cancelled(cancelled)?;
+    delete_open_file(file)?;
+    removed();
+    Ok(())
+}
+
+pub(crate) fn delete_open_file(file: File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let ok = unsafe {
         SetFileInformationByHandle(
@@ -184,7 +190,6 @@ fn delete_entry(
         return Err(io::Error::last_os_error());
     }
     drop(file);
-    removed();
     Ok(())
 }
 
@@ -431,7 +436,9 @@ mod tests {
         let plan = scan(root, &["source.txt".into()], &cancelled, |_| {})?;
         let result = plan.execute_with_destination(Some(&destination), &cancelled, |_, _| {});
         assert_eq!(result.removed, 0);
-        assert!(result.failures[0].message.contains("does not match the source bytes"));
+        assert!(result.failures[0]
+            .message
+            .contains("does not match the source bytes"));
         assert_eq!(fs::read(root.join("source.txt"))?, b"original");
         assert_eq!(fs::read(destination.join("source.txt"))?, b"modified");
         Ok(())

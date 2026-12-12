@@ -240,12 +240,20 @@ fn overwrite(
     let plan = moving
         .then(|| scan_for_move(source, cancelled))
         .transpose()?;
-    windows_replace::publish(Some(source), target, expected, cancelled, |incoming| {
+    let backup = windows_replace::publish(Some(source), target, expected, cancelled, |incoming| {
         copy_file(source, incoming, cancelled, written)
     })?;
     match plan {
-        Some(plan) => finish_move(plan, source, target, cancelled),
-        None => Ok(None),
+        Some(plan) => {
+            drop(backup);
+            finish_move(plan, source, target, cancelled)
+        }
+        None => Ok(backup.discard().err().map(|error| {
+            format!(
+                "Copied {} but could not remove the overwrite backup: {error}",
+                target.display()
+            )
+        })),
     }
 }
 
@@ -647,7 +655,9 @@ mod tests {
 
         let second_file_copy = root.path().join("Archive (Copy 2).txt");
         let second_folder_copy = root.path().join("Folder (Copy 2)");
-        assert!(copied.failures.is_empty(), "{:?}", copied.failures);
+        if let Some(failure) = copied.failures.first() {
+            panic!("{}", failure.message);
+        }
         assert_eq!(
             copied.changed_destinations,
             vec![second_file_copy.clone(), second_folder_copy.clone()]
@@ -661,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn overwrite_requires_current_confirmation_and_retains_the_original() -> io::Result<()> {
+    fn copy_overwrite_requires_current_confirmation_and_removes_the_backup() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("Report.txt");
         let destination = root.path().join("Destination");
@@ -702,19 +712,8 @@ mod tests {
                 .unwrap_or("")
         );
         assert_eq!(fs::read(&target)?, b"replacement");
-        let backup = fs::read_dir(&destination)?
-            .flatten()
-            .find(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with(".sfm-overwrite-")
-            })
-            .unwrap();
-        assert_eq!(
-            fs::read(backup.path().join("original"))?,
-            b"changed original"
-        );
+        assert_eq!(fs::read(&source)?, b"replacement");
+        assert_eq!(fs::read_dir(&destination)?.count(), 1);
         fs::remove_file(&target)?;
         let mut recovery = CopyResult::default();
         windows_replace::recover(&destination, &cancelled, &mut recovery)?;

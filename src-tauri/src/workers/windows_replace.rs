@@ -57,13 +57,28 @@ fn file_version(file: &File) -> io::Result<Option<String>> {
     ))
 }
 
+// Dropping this handle retains the backup for recovery. Only a committed
+// copy explicitly discards it, using the same handle checked before rename.
+pub struct Backup {
+    original: File,
+    stage: std::path::PathBuf,
+}
+
+impl Backup {
+    pub fn discard(self) -> io::Result<()> {
+        crate::delete_worker::delete_open_file(self.original)?;
+        fs::remove_file(self.stage.join(RECORD))?;
+        fs::remove_dir(self.stage)
+    }
+}
+
 pub fn publish(
     source: Option<&Path>,
     destination: &Path,
     expected: &str,
     cancelled: &AtomicBool,
     build: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<Backup> {
     let name = destination
         .file_name()
         .and_then(|name| name.to_str())
@@ -106,9 +121,9 @@ pub fn publish(
     let original = staging.path().join("original");
     rename_open_without_replace(&old, &original)?;
     // From this point on, the work directory holds user data, even if publication fails.
-    let _ = staging.keep();
-    drop(old);
+    let stage = staging.keep();
     if let Err(error) = move_without_replace(&incoming, destination) {
+        drop(old);
         let restored = move_without_replace(&original, destination).is_ok();
         let status = if restored {
             "The original was restored."
@@ -122,7 +137,10 @@ pub fn publish(
         };
         return Err(io::Error::other(format!("{error}. {status}{location}")));
     }
-    Ok(())
+    Ok(Backup {
+        original: old,
+        stage,
+    })
 }
 
 pub fn recover(parent: &Path, cancelled: &AtomicBool, result: &mut CopyResult) -> io::Result<()> {
