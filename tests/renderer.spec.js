@@ -337,6 +337,7 @@ test('delete requires confirmation and removes completed cards in place', async 
 });
 
 test('delete progress can be cancelled and retains unfinished entries', async ({ page }) => {
+    await page.clock.install();
     await page.addInitScript(() => {
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
@@ -367,6 +368,10 @@ test('delete progress can be cancelled and retains unfinished entries', async ({
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
     await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
     await expect(page.locator('.progress_status')).toHaveText('Deleting: 1 of 2');
+    await page.clock.fastForward(20001);
+    await expect(page.locator('.footer .msg')).toHaveAttribute('data-state', 'error');
+    await expect(page.locator('.footer .msg')).toContainText('The filesystem is taking too long to respond.');
+    await expect(page.locator('.progress_cancel')).toBeEnabled();
     await page.locator('.progress_cancel').click();
     await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
     await expect(page.locator('.footer .msg')).toHaveText('Delete cancelled after removing 1 item.');
@@ -528,6 +533,10 @@ test('new folder and rename preserve entries on collision and cancellation', asy
     expect(await page.getByRole('button', { name: 'Taken', exact: true })
         .evaluate((card, original) => card === original, retained)).toBe(true);
     expect(await page.evaluate(() => window.listCalls)).toBe(1);
+    await name.fill('../Outside');
+    await name.press('Enter');
+    await expect(editor.getByRole('alert')).toHaveText('Enter a single file or folder name.');
+    expect(await page.evaluate(() => window.operationCalls.map(call => call.command))).toEqual(['create_folder']);
     await name.fill('Taken');
     await name.press('Enter');
     await expect(editor.getByRole('alert')).toHaveText('Already exists');
@@ -3113,6 +3122,7 @@ test('listing counts expire without reserving a footer and operation status stay
     const mainBox = await main.boundingBox();
     const workspaceBox = await page.locator('.tauri-workspace').boundingBox();
     const statusBox = await panel.boundingBox();
+    expect(statusBox.width).toBeGreaterThan(420);
     expect(workspaceBox.x + workspaceBox.width - statusBox.x - statusBox.width).toBe(8);
     expect(workspaceBox.y + workspaceBox.height - statusBox.y - statusBox.height).toBe(8);
     await page.clock.fastForward(5000);
@@ -3132,6 +3142,15 @@ test('listing counts expire without reserving a footer and operation status stay
     await expect(status).toBeEmpty();
     await expect(status).toHaveAttribute('title', '');
     await expect(panel.getByRole('group')).toHaveCount(1);
+    await page.setViewportSize({ width: 620, height: 520 });
+    await page.clock.fastForward(20001);
+    await expect(status).toContainText('The filesystem is taking too long to respond.');
+    const progressText = panel.locator('.progress_status');
+    await expect(progressText).toHaveCSS('white-space', 'normal');
+    expect(await progressText.evaluate(element => element.scrollWidth)).toBeLessThanOrEqual(
+        await progressText.evaluate(element => element.clientWidth)
+    );
+    await expect(panel.getByRole('button', { name: 'Cancel' })).toBeVisible();
     await page.evaluate(event => window.operationProgress.onmessage(event), successfulTransfer);
     await expect(status).toHaveText('Copied “Alpha” to “Home”');
     await expect(status).toHaveAttribute('data-state', 'success');
@@ -3185,6 +3204,15 @@ test('loading and unreadable listing states expose live status and busy state', 
             if (command === 'list_directory' && args.path === '/slow') {
                 return new Promise(resolve => { window.resolveSlow = resolve; });
             }
+            if (command === 'list_directory' && args.path === '/blocked') {
+                return Promise.reject({ code: 'timedOut', operation: 'list folder', path: '/blocked', message: 'The filesystem did not respond.' });
+            }
+            if (command === 'list_directory' && args.path === '/limited') {
+                return Promise.resolve({
+                    entries: [{ name: 'Read me', path: '/limited/Read me' }], failures: [],
+                    capabilities: { writeEntries: false, copyInto: false, moveInto: false, overwrite: false }
+                });
+            }
             return original(command, args);
         };
     });
@@ -3194,11 +3222,31 @@ test('loading and unreadable listing states expose live status and busy state', 
     const region = page.getByRole('region', { name: 'Folder contents' });
     await expect(region).toHaveAttribute('aria-busy', 'true');
     await expect(page.locator('.footer .msg')).toHaveText('Loading /slow...');
+    const heading = region.getByRole('heading', { name: 'Loading folder' });
+    const spinnerAnimation = () => heading.evaluate(element => getComputedStyle(element, '::before').animationName);
+    await page.emulateMedia({ reducedMotion: 'no-preference' });
+    await expect.poll(spinnerAnimation).toBe('tauri-loading-spin');
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await expect.poll(spinnerAnimation).toBe('none');
+    await expect(heading).toHaveClass(/tauri-loading/);
     await page.evaluate(() => window.resolveSlow({ entries: [], failures: [{ path: '/slow/<literal>', message: 'permission denied' }] }));
     await expect(region).toHaveAttribute('aria-busy', 'false');
+    await expect(region.locator('.tauri-loading')).toHaveCount(0);
+    await expect(page.locator('.footer .msg')).not.toHaveAttribute('data-state', 'pending');
     await expect(page.locator('.tauri-state')).toHaveAttribute('role', 'status');
     await expect(page.locator('.tauri-state')).toContainText('/slow/<literal>: permission denied');
     await expect(page.getByRole('button', { name: 'Retry', exact: true })).toBeVisible();
+    await page.keyboard.press('Control+l');
+    await page.locator('.location').fill('/blocked');
+    await page.locator('.location').press('Enter');
+    await expect(page.locator('.footer .msg')).toContainText('The filesystem did not respond.');
+    await expect(region).toHaveAttribute('aria-busy', 'false');
+    await page.keyboard.press('Control+l');
+    await page.locator('.location').fill('/limited');
+    await page.locator('.location').press('Enter');
+    await page.getByRole('button', { name: 'Read me', exact: true }).click();
+    await expect(page.getByRole('button', { name: 'New Folder', exact: true })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
 });
 
 test('overlapping actions are blocked while independent copy, move and delete run together', async ({ page }) => {
@@ -4236,6 +4284,7 @@ async function keyboardFixture(page, delayFolderSizes = false) {
                 return [];
             }
             if (command === 'resolve_mounted_location') {
+                (window.locationResolutions ??= []).push(args.address);
                 if (args.address === 'smb://server/share') return '/run/user/1000/gvfs/smb-share:server=server,share=share';
                 if (args.address.startsWith('dav://')) return args.address;
                 return new Promise(resolve => { window.finishMount = resolve; });
@@ -4269,6 +4318,20 @@ test('location editing replaces breadcrumbs and completes paths without stale op
     await expect(breadcrumbs).toBeHidden();
     await expect(location).toBeFocused();
     await expect(location).toHaveValue('/home/test');
+    for (const [value, message] of [
+        ['relative/folder', 'Enter an absolute path or a location URL.'],
+        ['https://example.com/folder', 'Enter an absolute path or a location URL.'],
+        ['smb://user:secret@server/share', 'Enter an absolute path or a location URL.'],
+        ['smb://server/share%00child', 'Enter an absolute path or a location URL.'],
+        ['file:///folder%00child', 'Enter a valid local file URL.']
+    ]) {
+        await location.fill(value);
+        await location.press('Enter');
+        await expect(page.locator('.footer .msg')).toHaveText(message);
+        await expect(location).toBeFocused();
+    }
+    expect(await page.evaluate(() => window.locationResolutions ?? [])).toEqual([]);
+    expect(await page.evaluate(() => window.listCalls)).toEqual(['/home/test']);
     await location.fill('/home/test/Sl');
     await expect.poll(() => page.evaluate(() => typeof window.finishLocation)).toBe('function');
     await location.press('Escape');

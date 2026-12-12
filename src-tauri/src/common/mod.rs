@@ -5,6 +5,7 @@ pub mod directory_watch;
 #[path = "windows_directory_watch.rs"]
 pub mod directory_watch;
 pub mod file_metadata;
+pub mod filesystem;
 #[cfg(any(target_os = "linux", windows))]
 pub mod icon_manager;
 #[cfg(windows)]

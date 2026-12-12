@@ -845,6 +845,28 @@ html.window-maximized {
 .tauri-entry-name:hover { text-decoration: underline; }
 :is(.tauri-entry, .tauri-workspace-card, .tauri-network-card) :is(.tauri-icon-wrap, .tauri-entry-name) { cursor: pointer; }
 
+:is(.tauri-loading, [data-state="pending"])::before {
+    content: "";
+    display: inline-block;
+    box-sizing: border-box;
+    width: 0.85em;
+    height: 0.85em;
+    margin-inline-end: 0.45em;
+    border: 0.12em solid currentColor;
+    border-inline-end-color: transparent;
+    border-radius: 50%;
+    vertical-align: -0.05em;
+    animation: tauri-loading-spin 0.8s linear infinite;
+}
+
+@keyframes tauri-loading-spin {
+    to { transform: rotate(1turn); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    :is(.tauri-loading, [data-state="pending"])::before { animation: none; }
+}
+
 .tauri-state {
     display: grid;
     flex: 1;
@@ -1176,7 +1198,7 @@ html.window-maximized {
 
 .tauri-operation-progress {
     display: flex;
-    flex: 0 1 420px;
+    flex: 0 1 680px;
     flex-direction: column;
     min-width: 0;
     padding: 4px 8px;
@@ -1191,12 +1213,13 @@ html.window-maximized {
     display: contents;
 }
 
-.tauri-operation-progress .msg {
-    padding: 0;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+.tauri-operation-progress :is(.msg, .progress_status) {
+    min-width: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
 }
+
+.tauri-operation-progress .msg { padding: 0; }
 
 .tauri-operation-progress .msg[data-empty] {
     position: absolute;
@@ -1227,12 +1250,8 @@ html.window-maximized {
     white-space: nowrap;
 }
 
-.tauri-operation-progress .progress_status {
-    min-width: 0;
-}
-
 .tauri-operation-progress .progress_bar {
-    flex-shrink: 1;
+    flex: 0 1 160px;
     min-width: 40px;
 }
 

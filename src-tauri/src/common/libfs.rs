@@ -1,4 +1,5 @@
 use super::file_metadata::{get_content_type, perms_from_stats};
+use super::filesystem::{FilesystemCapabilities, FsError};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use serde::Serialize;
@@ -69,6 +70,7 @@ pub struct ListingFailure {
 pub struct DirectoryListing {
     pub entries: Vec<FileEntry>,
     pub failures: Vec<ListingFailure>,
+    pub capabilities: FilesystemCapabilities,
 }
 
 #[derive(serde::Serialize, Default)]
@@ -453,8 +455,8 @@ fn inspect_entries<T: Send>(
  * # Returns
  * * A `Result` containing a `DirectoryListing` if successful, or an error message if failed.
  */
-pub fn list_directory(path: &str) -> Result<DirectoryListing, String> {
-    let entries = fs::read_dir(path).map_err(|error| format!("Could not open {path}: {error}"))?;
+pub fn list_directory(path: &str) -> Result<DirectoryListing, FsError> {
+    let entries = fs::read_dir(path).map_err(|error| FsError::io("list folder", path, error))?;
     let mut files = Vec::new();
     let mut failures = Vec::new();
     let mut paths = Vec::new();
@@ -512,12 +514,13 @@ pub fn list_directory(path: &str) -> Result<DirectoryListing, String> {
     Ok(DirectoryListing {
         entries: files,
         failures,
+        capabilities: FilesystemCapabilities::for_local_path(Path::new(path)),
     })
 }
 
 /// Reads a directory through GIO when the provider has no local filesystem path.
 #[cfg(target_os = "linux")]
-pub fn list_provider_directory(file: &gio::File) -> Result<DirectoryListing, String> {
+pub fn list_provider_directory(file: &gio::File) -> Result<DirectoryListing, FsError> {
     with_provider_timeout(|cancellable| enumerate_provider_directory(file, cancellable))
 }
 
@@ -554,28 +557,29 @@ pub(crate) fn with_provider_deadline<T>(
 fn enumerate_provider_directory(
     file: &gio::File,
     cancellable: &gio::Cancellable,
-) -> Result<DirectoryListing, String> {
+) -> Result<DirectoryListing, FsError> {
     use gio::prelude::*;
 
     let location = file.uri().to_string();
+    let provider_error = |error| FsError::provider("list folder", &location, error, cancellable.is_cancelled());
     let enumerator = file
         .enumerate_children(
             PROVIDER_ATTRIBUTES,
             gio::FileQueryInfoFlags::NONE,
             Some(cancellable),
         )
-        .map_err(|error| format!("Could not open network folder: {error}"))?;
+        .map_err(provider_error)?;
     let mut entries = Vec::new();
     let mut failures = Vec::new();
     loop {
         let info = match enumerator.next_file(Some(cancellable)) {
             Ok(Some(info)) => info,
             Ok(None) => break,
-            Err(error) if entries.is_empty() => return Err(error.to_string()),
+            Err(error) if entries.is_empty() => return Err(provider_error(error)),
             Err(error) => {
                 failures.push(ListingFailure {
                     path: location.clone(),
-                    message: error.to_string(),
+                    message: provider_error(error).message,
                 });
                 break;
             }
@@ -588,7 +592,7 @@ fn enumerate_provider_directory(
             }),
         }
     }
-    Ok(DirectoryListing { entries, failures })
+    Ok(DirectoryListing { entries, failures, capabilities: FilesystemCapabilities::URI_ONLY })
 }
 
 #[cfg(target_os = "linux")]
@@ -1040,6 +1044,15 @@ mod tests {
         assert!(invalid_entry.is_lossy);
         assert!(!valid_entry.is_lossy);
         assert_eq!(invalid_entry.path, valid_entry.path);
+        let listing = list_directory(root.to_str().unwrap()).unwrap();
+        assert!(listing.failures.is_empty());
+        assert_eq!(listing.entries.len(), 2);
+        assert_eq!(listing.entries.iter().filter(|entry| entry.is_lossy).count(), 1);
+        fs::create_dir(root.join(OsString::from_vec(vec![b'd', b'i', b'r', 0xff]))).unwrap();
+        fs::create_dir(root.join("dir-safe")).unwrap();
+        let prefix = root.join("dir");
+        let expected = format!("{}/", root.join("dir-safe").display());
+        assert_eq!(super::complete_directories(prefix.to_str().unwrap()).unwrap(), [expected]);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1061,6 +1074,12 @@ mod tests {
         fs::create_dir_all(root.join("Z-folder")).expect("create temporary folder");
         fs::write(root.join("b.txt"), "hello").expect("create temporary file");
         fs::write(root.join(".hidden"), "").expect("create temporary hidden file");
+        for path in [root.join("missing"), root.join("b.txt")] {
+            let error = list_directory(path.to_str().unwrap()).err().unwrap();
+            assert_eq!(error.path, path.to_string_lossy());
+            assert!(matches!(error.code, super::super::filesystem::FsErrorCode::NotFound
+                | super::super::filesystem::FsErrorCode::InvalidInput));
+        }
 
         let listing = list_directory(root.to_str().expect("UTF-8 temporary path"))
             .expect("list temporary directory");

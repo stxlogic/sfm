@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod common;
+use common::filesystem::{self, FsError, FsErrorCode};
 #[cfg(target_os = "linux")]
 mod workers;
 
@@ -128,7 +129,23 @@ fn validate_local_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_launch_path(path: &str) -> Result<(), String> {
+#[derive(Debug)]
+enum BrowseLocation<'a> {
+    Local(&'a str),
+    #[cfg(target_os = "linux")]
+    Provider(Url),
+}
+
+fn parse_browse_location(path: &str) -> Result<BrowseLocation<'_>, String> {
+    #[cfg(target_os = "linux")]
+    if !Path::new(path).is_absolute() && path.contains("://") {
+        return parse_network_location(path).map(BrowseLocation::Provider);
+    }
+    validate_filesystem_location(path)?;
+    Ok(BrowseLocation::Local(path))
+}
+
+fn validate_filesystem_location(path: &str) -> Result<(), String> {
     validate_local_path(path)?;
     #[cfg(windows)]
     windows_paths::validate_filesystem_path(Path::new(path)).map_err(|error| error.to_string())?;
@@ -970,21 +987,26 @@ async fn create_folder(
     window: WebviewWindow,
     queue: State<'_, common::operation_queue::OperationQueue>,
     parent: String,
-) -> Result<EntryChange, String> {
-    validate_caller(&window)?;
-    validate_local_path(&parent)?;
-    let permit = queue.try_start()?;
+) -> Result<EntryChange, FsError> {
+    const OPERATION: &str = "create folder";
+    validate_caller(&window)
+        .map_err(|error| FsError::new(FsErrorCode::PermissionDenied, OPERATION, &parent, error))?;
+    validate_filesystem_location(&parent)
+        .map_err(|error| FsError::new(FsErrorCode::InvalidInput, OPERATION, &parent, error))?;
+    let permit = queue.try_start()
+        .map_err(|error| FsError::new(FsErrorCode::Busy, OPERATION, &parent, error))?;
+    let target = parent.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
         let path = common::libfs::mkdir(Path::new(&parent))
-            .map_err(|error| format!("Could not create folder: {error}"))?;
+            .map_err(|error| FsError::io(OPERATION, &parent, error))?;
         Ok(EntryChange {
             path: path.to_string_lossy().into_owned(),
             entry: common::libfs::get_file(&path).ok(),
         })
     })
     .await
-    .map_err(|error| format!("Folder creation task failed: {error}"))?
+    .map_err(|error| FsError::new(FsErrorCode::Io, OPERATION, &target, error.to_string()))?
 }
 
 #[derive(Serialize)]
@@ -1154,22 +1176,27 @@ async fn rename_entry(
     parent: String,
     source_name: String,
     new_name: String,
-) -> Result<EntryChange, String> {
-    validate_caller(&window)?;
-    validate_local_path(&parent)?;
-    validate_entry_name(&source_name)?;
-    validate_entry_name(&new_name)?;
+) -> Result<EntryChange, FsError> {
+    const OPERATION: &str = "rename entry";
+    validate_caller(&window)
+        .map_err(|error| FsError::new(FsErrorCode::PermissionDenied, OPERATION, &parent, error))?;
+    validate_filesystem_location(&parent)
+        .and_then(|()| validate_entry_name(&source_name))
+        .and_then(|()| validate_entry_name(&new_name))
+        .map_err(|error| FsError::new(FsErrorCode::InvalidInput, OPERATION, &parent, error))?;
+    let target = parent.clone();
     let queue = queue.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let source = Path::new(&parent).join(&source_name);
         let destination = Path::new(&parent).join(&new_name);
-        let _permit = queue.try_start_rename(&source, &destination)?;
+        let _permit = queue.try_start_rename(&source, &destination)
+            .map_err(|error| FsError::new(FsErrorCode::Busy, OPERATION, &parent, error))?;
         if source == destination {
             std::fs::symlink_metadata(&source)
-                .map_err(|error| format!("Could not inspect entry: {error}"))?;
+                .map_err(|error| FsError::io("inspect entry", &source.to_string_lossy(), error))?;
         } else {
             common::libfs::rename_noreplace(&source, &destination)
-                .map_err(|error| format!("Could not rename entry: {error}"))?;
+                .map_err(|error| FsError::io(OPERATION, &destination.to_string_lossy(), error))?;
         }
         Ok(EntryChange {
             path: destination.to_string_lossy().into_owned(),
@@ -1177,28 +1204,30 @@ async fn rename_entry(
         })
     })
     .await
-    .map_err(|error| format!("Rename task failed: {error}"))?
+    .map_err(|error| FsError::new(FsErrorCode::Io, OPERATION, &target, error.to_string()))?
 }
 
 #[tauri::command]
 async fn entry_properties(
     window: WebviewWindow,
     path: String,
-) -> Result<EntryProperties, String> {
-    validate_caller(&window)?;
-    validate_local_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        let path = Path::new(&path);
-        let entry = common::libfs::get_file(path)
-            .map_err(|error| format!("Could not read properties: {error}"))?;
+) -> Result<EntryProperties, FsError> {
+    const OPERATION: &str = "read properties";
+    validate_caller(&window)
+        .map_err(|error| FsError::new(FsErrorCode::PermissionDenied, OPERATION, &path, error))?;
+    validate_filesystem_location(&path)
+        .map_err(|error| FsError::new(FsErrorCode::InvalidInput, OPERATION, &path, error))?;
+    filesystem::read(OPERATION, path, |path| {
+        let local = Path::new(path);
+        let entry = common::libfs::get_file(local)
+            .map_err(|error| FsError::io(OPERATION, path, error))?;
         Ok(EntryProperties {
             entry,
             #[cfg(windows)]
-            windows_access: common::file_metadata::windows_access(path),
+            windows_access: common::file_metadata::windows_access(local),
         })
     })
     .await
-    .map_err(|error| format!("Properties task failed: {error}"))?
 }
 
 #[derive(Serialize)]
@@ -1214,14 +1243,17 @@ struct EntryProperties {
 async fn folder_contents(
     window: WebviewWindow,
     path: String,
-) -> Result<common::libfs::FolderContents, String> {
-    validate_caller(&window)?;
-    validate_local_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || {
-        common::libfs::folder_contents(Path::new(&path)).map_err(|error| error.to_string())
+) -> Result<common::libfs::FolderContents, FsError> {
+    const OPERATION: &str = "count folder contents";
+    validate_caller(&window)
+        .map_err(|error| FsError::new(FsErrorCode::PermissionDenied, OPERATION, &path, error))?;
+    validate_filesystem_location(&path)
+        .map_err(|error| FsError::new(FsErrorCode::InvalidInput, OPERATION, &path, error))?;
+    filesystem::read(OPERATION, path, |path| {
+        common::libfs::folder_contents(Path::new(path))
+            .map_err(|error| FsError::io(OPERATION, path, error))
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -1694,12 +1726,7 @@ fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), St
         return Err("Too many folders to watch".to_owned());
     }
     for path in &paths {
-        #[cfg(target_os = "linux")]
-        if !Path::new(path).is_absolute() {
-            parse_network_location(path)?;
-            continue;
-        }
-        validate_local_path(path)?;
+        parse_browse_location(path)?;
     }
     #[cfg(target_os = "linux")]
     {
@@ -1715,48 +1742,51 @@ fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), St
 async fn list_directory(
     window: WebviewWindow,
     path: String,
-) -> Result<common::libfs::DirectoryListing, String> {
-    validate_caller(&window)?;
-    #[cfg(target_os = "linux")]
-    if !Path::new(&path).is_absolute() {
-        let uri = parse_network_location(&path)?;
-        return tauri::async_runtime::spawn_blocking(move || {
-            common::libfs::list_provider_directory(&gio::File::for_uri(uri.as_str()))
-        })
-        .await
-        .map_err(|error| format!("Directory listing task failed: {error}"))?;
-    }
-    validate_local_path(&path)?;
-    tauri::async_runtime::spawn_blocking(move || common::libfs::list_directory(&path))
-        .await
-        .map_err(|error| format!("Directory listing task failed: {error}"))?
+) -> Result<common::libfs::DirectoryListing, FsError> {
+    validate_caller(&window)
+        .map_err(|error| FsError::new(FsErrorCode::PermissionDenied, "list folder", &path, error))?;
+    filesystem::read("list folder", path, |path| {
+        match parse_browse_location(path)
+            .map_err(|error| FsError::new(FsErrorCode::InvalidInput, "list folder", path, error))?
+        {
+            BrowseLocation::Local(path) => common::libfs::list_directory(path),
+            #[cfg(target_os = "linux")]
+            BrowseLocation::Provider(uri) => common::libfs::list_provider_directory(&gio::File::for_uri(uri.as_str())),
+        }
+    }).await
 }
 
 /// Returns bounded local directory suggestions for the location editor.
 #[tauri::command]
-async fn complete_location(window: WebviewWindow, path: String) -> Result<Vec<String>, String> {
-    validate_caller(&window)?;
-    validate_local_path(&path)?;
+async fn complete_location(window: WebviewWindow, path: String) -> Result<Vec<String>, FsError> {
+    const OPERATION: &str = "complete location";
+    validate_caller(&window)
+        .map_err(|error| FsError::new(FsErrorCode::PermissionDenied, OPERATION, &path, error))?;
+    validate_filesystem_location(&path)
+        .map_err(|error| FsError::new(FsErrorCode::InvalidInput, OPERATION, &path, error))?;
     static COMPLETION: Mutex<()> = Mutex::new(());
-    tauri::async_runtime::spawn_blocking(move || {
+    filesystem::read(OPERATION, path, |path| {
         let Ok(_permit) = COMPLETION.try_lock() else {
             return Ok(Vec::new());
         };
-        common::libfs::complete_directories(&path).map_err(|error| error.to_string())
+        common::libfs::complete_directories(path).map_err(|error| FsError::io(OPERATION, path, error))
     })
     .await
-    .map_err(|error| error.to_string())?
 }
 
 fn parse_network_location(address: &str) -> Result<Url, String> {
-    if address.len() > 65_536 || address.contains('\0') {
+    if address.len() > 65_536
+        || address.bytes().any(|byte| byte.is_ascii_control())
+        || address.contains("%00")
+        || !address.contains("://")
+    {
         return Err("Invalid network location".to_owned());
     }
     let uri = Url::parse(address).map_err(|_| "Invalid network location".to_owned())?;
     if !matches!(
         uri.scheme(),
         "smb" | "sftp" | "ftp" | "ftps" | "afp" | "nfs" | "dav" | "davs" | "mtp"
-    ) || uri.host_str().is_none()
+    ) || uri.host_str().is_none_or(str::is_empty)
         || uri.password().is_some()
         || uri.query().is_some()
         || uri.fragment().is_some()
@@ -2067,7 +2097,7 @@ async fn resolve_mounted_location(
 #[tauri::command]
 async fn open_entry(window: WebviewWindow, path: String) -> Result<(), String> {
     validate_caller(&window)?;
-    validate_launch_path(&path)?;
+    validate_filesystem_location(&path)?;
     #[cfg(target_os = "linux")]
     {
         tauri::async_runtime::spawn_blocking(move || {
@@ -2163,7 +2193,7 @@ async fn open_with(
     app_id: Option<String>,
 ) -> Result<Option<Vec<AssociatedApp>>, String> {
     validate_caller(&window)?;
-    validate_launch_path(&path)?;
+    validate_filesystem_location(&path)?;
     if let Some(id) = app_id.as_deref() {
         validate_application_id(id)?;
     }
@@ -2221,7 +2251,7 @@ async fn open_with(
 #[tauri::command]
 async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), String> {
     validate_caller(&window)?;
-    validate_launch_path(&path)?;
+    validate_filesystem_location(&path)?;
     #[cfg(target_os = "linux")]
     {
         let target = path.clone();
@@ -2362,7 +2392,7 @@ async fn launch_folder_tool(
     analyze: bool,
 ) -> Result<(), String> {
     validate_caller(&window)?;
-    validate_launch_path(&path)?;
+    validate_filesystem_location(&path)?;
     #[cfg(target_os = "linux")]
     {
         tauri::async_runtime::spawn_blocking(move || {
@@ -2506,32 +2536,35 @@ async fn start_search(
 ) -> Result<String, String> {
     validate_caller(&window)?;
     let searches = &file_window(&window)?.searches;
-    #[cfg(target_os = "linux")]
-    if !Path::new(&path).is_absolute() {
-        let uri = parse_network_location(&path)?;
-        return searches.start_provider(uri.into(), &query, show_hidden, options);
+    match parse_browse_location(&path)? {
+        BrowseLocation::Local(_) => {
+            let searches = Arc::clone(searches);
+            tauri::async_runtime::spawn_blocking(move || {
+                searches.start(Path::new(&path), &query, show_hidden, options)
+            })
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        #[cfg(target_os = "linux")]
+        BrowseLocation::Provider(uri) => searches.start_provider(uri.into(), &query, show_hidden, options),
     }
-    validate_local_path(&path)?;
-    let searches = Arc::clone(searches);
-    tauri::async_runtime::spawn_blocking(move || {
-        searches.start(Path::new(&path), &query, show_hidden, options)
-    })
-    .await
-    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
 async fn next_search(
     window: WebviewWindow,
     id: String,
-) -> Result<common::search::SearchPage, String> {
-    validate_caller(&window)?;
-    let searches = &file_window(&window)?.searches;
-    let id = id.parse().map_err(|_| "Invalid search identifier")?;
-    let searches = Arc::clone(searches);
-    tauri::async_runtime::spawn_blocking(move || searches.next(id))
-        .await
-        .map_err(|error| error.to_string())?
+) -> Result<common::search::SearchPage, FsError> {
+    const OPERATION: &str = "read search results";
+    let denied = |error| FsError::new(FsErrorCode::PermissionDenied, OPERATION, "", error);
+    validate_caller(&window).map_err(denied)?;
+    let searches = Arc::clone(&file_window(&window).map_err(denied)?.searches);
+    let id = id.parse().map_err(|_| {
+        FsError::new(FsErrorCode::InvalidInput, OPERATION, "", "Invalid search identifier")
+    })?;
+    filesystem::read(OPERATION, String::new(), move |_| {
+        searches.next(id).map_err(|error| FsError::new(FsErrorCode::Io, OPERATION, "", error))
+    }).await
 }
 
 #[tauri::command]
@@ -2561,19 +2594,19 @@ fn cancel_search(
 #[tauri::command]
 fn parent_directory(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
     validate_caller(&window)?;
-    #[cfg(target_os = "linux")]
-    if !Path::new(&path).is_absolute() {
-        use gio::prelude::FileExt;
-        let uri = parse_network_location(&path)?;
-        return Ok(gio::File::for_uri(uri.as_str())
+    match parse_browse_location(&path)? {
+        BrowseLocation::Local(path) => Ok(Path::new(path)
             .parent()
-            .map(|parent| parent.uri().to_string())
-            .filter(|parent| parse_network_location(parent).is_ok()));
+            .map(|parent| parent.to_string_lossy().into_owned())),
+        #[cfg(target_os = "linux")]
+        BrowseLocation::Provider(uri) => {
+            use gio::prelude::FileExt;
+            Ok(gio::File::for_uri(uri.as_str())
+                .parent()
+                .map(|parent| parent.uri().to_string())
+                .filter(|parent| parse_network_location(parent).is_ok()))
+        }
     }
-    validate_local_path(&path)?;
-    Ok(Path::new(&path)
-        .parent()
-        .map(|parent| parent.to_string_lossy().into_owned()))
 }
 
 /**
@@ -3356,11 +3389,7 @@ fn validate_window_location(path: &str) -> Result<(), String> {
     if matches!(path, "Recent" | "Dashboard" | "Network" | "Settings") {
         return Ok(());
     }
-    #[cfg(target_os = "linux")]
-    if !Path::new(path).is_absolute() {
-        return parse_network_location(path).map(|_| ());
-    }
-    validate_local_path(path)
+    parse_browse_location(path).map(|_| ())
 }
 
 #[tauri::command]
@@ -3783,6 +3812,44 @@ mod security_tests {
     }
 
     #[test]
+    fn browse_locations_keep_local_paths_and_provider_uris_distinct() {
+        use super::{parse_browse_location, BrowseLocation};
+        let temp = std::env::temp_dir();
+        let path = temp.to_str().unwrap();
+        assert!(matches!(parse_browse_location(path), Ok(BrowseLocation::Local(value)) if value == path));
+        for path in ["relative/folder", "file:///tmp/folder", "https://example.com/folder"] {
+            assert!(parse_browse_location(path).is_err(), "{path}");
+        }
+        #[cfg(target_os = "linux")]
+        assert!(matches!(
+            parse_browse_location("smb://user@host/share%20name"),
+            Ok(BrowseLocation::Provider(uri)) if uri.path() == "/share%20name"
+        ));
+        #[cfg(windows)]
+        for path in [r"\\.\PhysicalDrive0", r"\\host\pipe\name", r"C:\folder\..\other"] {
+            assert!(parse_browse_location(path).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn provider_addresses_reject_ambiguous_or_credential_bearing_input() {
+        for value in [
+            "smb://",
+            "smb:///share",
+            "ftp:/host/path",
+            "smb://user:secret@host/share",
+            "smb://host/share?",
+            "smb://host/share#",
+            "smb://host/share%00child",
+            "smb://host/share\nname",
+            "https://host/share",
+        ] {
+            assert!(super::parse_network_location(value).is_err(), "{value:?}");
+        }
+        assert!(super::parse_network_location("smb://user@host/share%20name").is_ok());
+    }
+
+    #[test]
     fn launch_ids_are_bounded_and_remain_literal() {
         for id in [
             "example.desktop",
@@ -3798,12 +3865,14 @@ mod security_tests {
 
     #[test]
     fn entry_names_cannot_escape_their_parent() {
-        for value in ["", ".", "..", "a/b", "a/", "/absolute", "\0"] {
+        for value in ["", ".", "..", "a/b", "a/", "/absolute", "name\0suffix", &"x".repeat(65_537)] {
             assert!(validate_entry_name(value).is_err(), "{value:?}");
         }
         for value in ["name.txt", ".hidden", "space name", "name;$(literal)"] {
             assert!(validate_entry_name(value).is_ok(), "{value:?}");
         }
+        #[cfg(unix)]
+        assert!(validate_entry_name("back\\slash # café").is_ok());
         #[cfg(windows)]
         for value in [
             "a\\b",

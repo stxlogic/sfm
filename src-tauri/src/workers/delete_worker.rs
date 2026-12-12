@@ -331,6 +331,13 @@ pub fn scan(
     mut progress: impl FnMut(usize),
 ) -> io::Result<DeletePlan> {
     cancelled(flag)?;
+    if super::copy_worker::is_mtp_path(parent)
+        && !parent.parent().is_some_and(super::copy_worker::is_mtp_path)
+    {
+        return Err(io::Error::other(
+            "Open the phone storage before deleting files",
+        ));
+    }
     if !parent.is_absolute() || names.is_empty() || names.len() > MAX_ENTRIES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -418,7 +425,7 @@ fn verify_entry(parent: &OwnedFd, entry: &PlannedEntry) -> io::Result<OwnedFd> {
 fn remove_entry(
     parent: &OwnedFd,
     entry: &PlannedEntry,
-    workspace: &DeleteWorkspace<'_>,
+    workspace: Option<&DeleteWorkspace<'_>>,
     verify_ancestors: &dyn Fn() -> io::Result<()>,
     path: &Path,
     check: &dyn Fn(&Path, &Path, FileType) -> io::Result<()>,
@@ -465,6 +472,18 @@ fn remove_entry(
     cancelled(flag)?;
     verify_ancestors()?;
     let name = entry.name.as_c_str();
+    let flags = if entry.identity.kind == FileType::Directory {
+        AtFlags::REMOVEDIR
+    } else {
+        AtFlags::empty()
+    };
+    let Some(workspace) = workspace else {
+        verify_entry(parent, entry)?;
+        unlinkat(parent, name, flags)?;
+        *removed += 1;
+        progress(*removed, total);
+        return Ok(());
+    };
     if let Some(journal) = &workspace.journal {
         recovery::record(journal, workspace, parent, name, entry.identity)?;
     }
@@ -496,11 +515,6 @@ fn remove_entry(
         check(path, &staged_path, entry.identity.kind)?;
         cancelled(flag)?;
         verify_ancestors()?;
-        let flags = if entry.identity.kind == FileType::Directory {
-            AtFlags::REMOVEDIR
-        } else {
-            AtFlags::empty()
-        };
         unlinkat(&workspace.directory, name, flags)?;
         Ok::<(), io::Error>(())
     })();
@@ -564,8 +578,20 @@ impl DeletePlan {
     pub fn execute_checked(
         self,
         flag: &AtomicBool,
+        progress: impl FnMut(usize, usize),
+        check: &dyn Fn(&Path, &Path, FileType) -> io::Result<()>,
+    ) -> DeleteResult {
+        // MTP can delete objects without the cross-directory move needed for isolation.
+        let isolate = !super::copy_worker::is_mtp_path(&self.parent_path);
+        self.execute_plan(flag, progress, check, isolate)
+    }
+
+    fn execute_plan(
+        self,
+        flag: &AtomicBool,
         mut progress: impl FnMut(usize, usize),
         check: &dyn Fn(&Path, &Path, FileType) -> io::Result<()>,
+        isolate: bool,
     ) -> DeleteResult {
         let mut result = DeleteResult {
             completed: Vec::new(),
@@ -578,8 +604,11 @@ impl DeletePlan {
             result.cancelled = true;
             return result;
         } else {
-            self.verify_parent()
-                .and_then(|()| DeleteWorkspace::create(&self.parent, &self.parent_path))
+            self.verify_parent().and_then(|()| {
+                isolate
+                    .then(|| DeleteWorkspace::create(&self.parent, &self.parent_path))
+                    .transpose()
+            })
         };
         for entry in &self.entries {
             if flag.load(Ordering::Acquire) {
@@ -594,7 +623,7 @@ impl DeletePlan {
                     remove_entry(
                         &self.parent,
                         entry,
-                        workspace,
+                        workspace.as_ref(),
                         &|| self.verify_parent(),
                         &self
                             .parent_path
@@ -634,6 +663,55 @@ mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn delete_rejects_the_phone_root_before_scanning_storage() {
+        let root = gio::glib::user_runtime_dir().join("gvfs/mtp:host=fixture");
+        let result = scan(
+            &root,
+            &["Internal storage".into()],
+            &AtomicBool::new(false),
+            |_| {},
+        );
+        assert_eq!(
+            result.err().unwrap().to_string(),
+            "Open the phone storage before deleting files"
+        );
+    }
+
+    #[test]
+    fn direct_device_delete_uses_no_workspace_and_preserves_new_children() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("sfm-mtp-delete-{nonce}"));
+        fs::create_dir_all(root.join("selected")).unwrap();
+        fs::write(root.join("selected/original"), "remove").unwrap();
+        fs::write(root.join("other"), "remove").unwrap();
+        let flag = AtomicBool::new(false);
+        let plan = scan(&root, &["selected".into(), "other".into()], &flag, |_| {}).unwrap();
+        fs::write(root.join("selected/new"), "keep").unwrap();
+        let result = plan.execute_plan(
+            &flag,
+            |_, _| {
+                assert!(fs::read_dir(&root).unwrap().all(|entry| {
+                    !entry
+                        .unwrap()
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".efm-delete-")
+                }));
+            },
+            &|_, _, _| Ok(()),
+            false,
+        );
+        assert_eq!(result.completed, ["other"]);
+        assert_eq!(result.failures.len(), 1);
+        assert_eq!(result.removed, 2);
+        assert_eq!(fs::read(root.join("selected/new")).unwrap(), b"keep");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn replacement_during_isolation_is_restored_or_retained_without_clobbering() {

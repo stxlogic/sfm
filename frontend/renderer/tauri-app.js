@@ -198,7 +198,7 @@ function validSessionPath(value) {
 }
 
 function providerURL(value) {
-    if (typeof value !== 'string' || value.length > 65536 || value.includes('\0')
+    if (typeof value !== 'string' || value.length > 65536 || /[\x00-\x1f\x7f]|%00/.test(value)
         || !/^(?:smb|sftp|ftp|ftps|afp|nfs|davs?|mtp):\/\//i.test(value) || !URL.canParse(value)) return null;
     const url = new URL(value);
     return url.hostname && !url.password && !value.includes('?') && !value.includes('#') ? url : null;
@@ -795,7 +795,7 @@ function listingMessage(tab, showCount = true) {
 }
 
 function showListingStatus(tab, showCount = true) {
-    const state = !tab || tab.status === 'loading' ? 'info'
+    const state = !tab ? 'info' : tab.status === 'loading' ? 'pending'
         : tab.status === 'error' || tab.status === 'device-unavailable' ? 'error'
             : tab.failures.length || tab.restoreNotice ? 'warning' : 'listing';
     const text = listingMessage(tab, showCount);
@@ -904,8 +904,33 @@ function mountOperationProgress(session, label, status, determinate, waiting = f
     bar.hidden = waiting;
     if (!waiting) activeOperations.add(session);
     operationProgress.append(row);
+    if (!waiting) watchFilesystemProgress(session);
     updateStatusPanel();
     updateActionButtons();
+}
+
+const FILESYSTEM_STALL_MS = 20000;
+
+function watchFilesystemProgress(session) {
+    clearTimeout(session.filesystemTimer);
+    session.filesystemTimer = setTimeout(() => {
+        const label = session.row.getAttribute('aria-label');
+        const notice = `The filesystem is taking too long to respond. ${label} is still waiting.`;
+        session.progress.status.textContent = notice;
+        session.filesystemNotice = notice;
+        showMessage(notice, 'error');
+    }, FILESYSTEM_STALL_MS);
+}
+
+async function runFilesystemWrite(command, args, description, isCurrent) {
+    const timer = setTimeout(() => {
+        if (isCurrent()) showMessage(`The filesystem is taking too long to respond. ${description} is still waiting.`, 'error');
+    }, FILESYSTEM_STALL_MS);
+    try {
+        return await invoke(command, args);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 function releaseOperation(session) {
@@ -917,6 +942,8 @@ function releaseOperation(session) {
 
 function unmountOperationProgress(session) {
     session.finished = true;
+    clearTimeout(session.filesystemTimer);
+    if (message.textContent === session.filesystemNotice) showMessage('');
     releaseOperation(session);
     session.row.remove();
     updateStatusPanel();
@@ -950,7 +977,9 @@ function updateActionButtons() {
         && !conflictDialog.open && !viewDialog.open;
     const available = canSelect && !activeOperations.size;
     const folderLocation = validSessionPath(tab?.path);
-    newFolderButton.disabled = !available || Boolean(tab?.search) || !folderLocation;
+    const capabilities = tab?.filesystemCapabilities;
+    const canWrite = folderLocation && capabilities?.writeEntries !== false;
+    newFolderButton.disabled = !available || Boolean(tab?.search) || !canWrite;
     settingsButton.disabled = !available;
 
     propertiesButton.disabled = !available || Boolean(providerURL(tab?.path)) || (!folderLocation && !tab.selected.size);
@@ -961,7 +990,7 @@ function updateActionButtons() {
     openFolderInTabMenu.classList.toggle('disabled', !canOpenFolderInTab);
     openFolderInTabMenu.setAttribute('aria-disabled', String(!canOpenFolderInTab));
     const selectedEntries = canSelect ? selectedSafeEntries(tab) : null;
-    const canMutateSelection = folderLocation
+    const canMutateSelection = canWrite
         || (isAggregateLocation(tab?.path) && selectedEntries?.every(entry => entryParent(entry)));
     const canDelete = canMutateSelection && !tab?.search && !!selectedEntries?.length
         && !operationConflicts(operationPaths(selectedEntries, 'delete'));
@@ -972,7 +1001,9 @@ function updateActionButtons() {
     cutButton.disabled = !canTransferSelection || !deleteSupported || !canDelete;
     const moveAlreadySubmitted = clipboardMode === 'move'
         && [...activeOperations, ...waitingTransfers].some(session => session.clipboard === copyClipboard);
-    pasteButton.disabled = !folderLocation || Boolean(tab?.search) || !copySupported || !canSelect || !copyClipboard.length || moveAlreadySubmitted
+    const canPaste = folderLocation && capabilities?.copyInto !== false
+        && (clipboardMode !== 'move' || capabilities?.moveInto !== false);
+    pasteButton.disabled = !canPaste || Boolean(tab?.search) || !copySupported || !canSelect || !copyClipboard.length || moveAlreadySubmitted
         || waitingTransfers.size >= MAX_WAITING_TRANSFERS;
     const supportsFullArchives = copySupported && (!windowsNetwork() || zipCompressionSupported);
     for (const [mode, { button }] of Object.entries(archiveActions)) {
@@ -1173,8 +1204,10 @@ function showCopyConflicts(session, conflicts, warning) {
         for (const entry of openTab.entries) existing.set(entry.path, entry);
     }
     const single = conflicts.length === 1;
+    const canOverwrite = !tabs.some(tab => tab.path === path && tab.status === 'ready'
+        && tab.filesystemCapabilities?.overwrite === false);
     conflictDialog.querySelector('.tauri-conflict-skip').hidden = single;
-    conflictDialog.querySelector('.tauri-conflict-overwrite').hidden = single;
+    conflictDialog.querySelector('.tauri-conflict-overwrite').hidden = single || !canOverwrite;
     for (const choice of conflicts) {
         const row = document.createElement('div');
         row.className = 'tauri-conflict-row';
@@ -1191,6 +1224,7 @@ function showCopyConflicts(session, conflicts, warning) {
         const actions = document.createElement('div');
         actions.className = 'tauri-delete-actions';
         for (const label of ['Keep', 'Overwrite']) {
+            if (label === 'Overwrite' && !canOverwrite) continue;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'col_context_menu_item';
@@ -1385,6 +1419,7 @@ function showNextCopyConflicts() {
 
 function setCopyProgress(session, event) {
     if (session.finished) return;
+    watchFilesystemProgress(session);
     const { bar: progressBar, status: progressStatus } = session.progress;
     if (event.phase === 'copying' && !session.cancelRequested) {
         const action = archiveActions[session.mode]?.progress || (session.mode === 'move' ? 'Moving' : 'Copying');
@@ -1446,6 +1481,7 @@ function transferLabel(session) {
 }
 
 function waitToTransfer(session, release = null) {
+    clearTimeout(session.filesystemTimer);
     waitingTransfers.add(session);
     session.waitForRelease = release;
     if (!session.row) {
@@ -1478,6 +1514,7 @@ async function runCopy(session) {
         session.progress.bar.value = 0;
         session.progress.bar.hidden = false;
         activeOperations.add(session);
+        watchFilesystemProgress(session);
         updateActionButtons();
     } else {
         mountOperationProgress(session, transferLabel(session), status, true);
@@ -1722,7 +1759,7 @@ function renderDevices() {
                 const owner = activeTab();
                 const requestId = owner?.requestId;
                 const newTab = event.ctrlKey || event.metaKey;
-                showMessage(`Connecting to ${label}…`);
+                showMessage(`Connecting to ${label}…`, 'pending');
                 try {
                     const path = await connectSavedProfile(address);
                     if (activeTab() !== owner || owner?.requestId !== requestId) return;
@@ -1739,6 +1776,7 @@ function renderDevices() {
     if (!section.children.length) {
         const status = document.createElement('p');
         status.className = 'tauri-device-status';
+        status.classList.toggle('tauri-loading', deviceStatus === 'Loading devices…');
         status.textContent = deviceStatus;
         section.append(status);
     }
@@ -1764,7 +1802,7 @@ async function mountSidebarDevice(device, inNewTab) {
     const { path, requestId } = tab;
     const ownsView = () => activeTab() === tab && ownsRequest(tab, path, requestId);
     deviceMount = { id: device.mountId };
-    showMessage(`Mounting ${device.name}…`);
+    showMessage(`Mounting ${device.name}…`, 'pending');
     renderDevices();
     try {
         const mountedPath = await mountDeviceWithRetry(device, ownsView);
@@ -1790,7 +1828,7 @@ async function unmountSidebarDevice(device, action = 'Unmount') {
     const eject = action === 'Eject' && Boolean(device.ejectId);
     const id = eject ? device.ejectId : device.unmountId;
     deviceUnmount = { id, action };
-    showMessage(`${action}ing ${device.name}…`);
+    showMessage(`${action}ing ${device.name}…`, 'pending');
     renderDevices();
     try {
         await invoke(eject ? 'eject_device' : 'unmount_device', { id });
@@ -2322,13 +2360,14 @@ function focusActiveTab() {
     tab?.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
 }
 
-function renderState(title, detail = '', retryPath = '') {
+function renderState(title, detail = '', retryPath = '', loading = false) {
     const state = document.createElement('div');
     state.className = 'tauri-state';
     state.setAttribute('role', 'status');
     state.setAttribute('aria-atomic', 'true');
     const heading = document.createElement('h1');
     heading.className = 'tauri-state-title';
+    heading.classList.toggle('tauri-loading', loading);
     heading.textContent = title;
     state.append(heading);
     if (detail) {
@@ -2602,6 +2641,7 @@ function openFileMenuFlyout(trigger, options, focus) {
             if (focus) trigger.focus({ preventScroll: true });
             const subject = trigger.dataset.menuFlyout === 'New Document' ? 'templates' : 'applications';
             populate([[`Loading ${subject}…`]]);
+            dropdown.firstElementChild?.classList.add('tauri-loading');
             items.then(
                 choices => { if (dropdown.isConnected) populate(choices); },
                 () => { if (dropdown.isConnected) populate([[`Could not load ${subject}`]]); }
@@ -3075,6 +3115,7 @@ function propertyFields(details, fields) {
 
 async function renderProperties(content, selected, path) {
     const status = document.createElement('p');
+    status.classList.add('tauri-loading');
     status.setAttribute('role', 'status');
     status.textContent = 'Loading properties…';
     content.append(status);
@@ -3170,13 +3211,16 @@ async function renderProperties(content, selected, path) {
                     const total = folders + files;
                     const count = (value, name) => `${value.toLocaleString()} ${name}${value === 1 ? '' : 's'}`;
                     contents.textContent = `${count(folders, 'folder')}, ${count(files, 'file')} (${count(total, 'item')})`;
-                } catch {
-                    contents.textContent = 'Unknown';
+                } catch (error) {
+                    contents.textContent = error?.code === 'timedOut' ? error.message : 'Unknown';
+                    if (error?.code === 'timedOut' && content.isConnected) showMessage(error.message, 'error');
                 }
             }
         }
     } catch (error) {
+        status.classList.remove('tauri-loading');
         status.textContent = String(error?.message || error);
+        if (error?.code === 'timedOut' && content.isConnected) showMessage(error.message, 'error');
     }
 }
 
@@ -3619,11 +3663,11 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     tab.renderedView = null;
     if (tab.status === 'loading') {
         if (tab.waitingForPhone) {
-            renderState('Waiting for phone storage', MTP_STORAGE_HINT);
-            showMessage('Waiting for phone storage…');
+            renderState('Waiting for phone storage', MTP_STORAGE_HINT, '', true);
+            showMessage('Waiting for phone storage…', 'pending');
         } else {
-            renderState('Loading folder', tab.path);
-            showMessage(`Loading ${tab.path}...`);
+            renderState('Loading folder', tab.path, '', true);
+            showMessage(`Loading ${tab.path}...`, 'pending');
         }
         return;
     }
@@ -3690,7 +3734,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
             tab.path
         );
     } else if (tab.entries.length === 0) {
-        if (tab.search) renderState(tab.search.running ? 'Searching…' : 'No matches', tab.path);
+        if (tab.search) renderState(tab.search.running ? 'Searching…' : 'No matches', tab.path, '', tab.search.running);
         else if (tab.path === RECENT_LOCATION) renderState('No recent files');
         else if (tab.path === DASHBOARD_LOCATION) renderState('No items in Dashboard');
         else if (isMtpRoot(tab.path)) renderState('Phone storage unavailable', MTP_STORAGE_HINT, tab.path);
@@ -3858,6 +3902,7 @@ async function loadDirectory(tab, path, options = {}) {
         const generation = ++previewGeneration;
         tab.entries = listing.entries.map(entry => ({ ...entry, previewGeneration: generation }));
         tab.failures = listing.failures;
+        tab.filesystemCapabilities = listing.capabilities;
         tab.status = 'ready';
         if (path !== PROPERTIES_LOCATION) tab.propertiesView = null;
         tab.navigationFallback = null;
@@ -3881,13 +3926,15 @@ async function loadDirectory(tab, path, options = {}) {
         tab.waitingForPhone = false;
         const fallback = tab.navigationFallback;
         tab.navigationFallback = null;
+        const errorText = error?.message || String(error);
         if (restore && path !== homePath) {
             tab.history = [];
             tab.historyIndex = -1;
             tab.filter = '';
-            return loadDirectory(tab, homePath, { fallbackNotice: `Saved folder ${path} is unavailable; opened Home instead.` });
+            const reason = error?.code === 'timedOut' ? `${errorText}. ` : '';
+            return loadDirectory(tab, homePath, { fallbackNotice: `${reason}Saved folder ${path} is unavailable; opened Home instead.` });
         }
-        tab.error = error?.message || String(error);
+        tab.error = errorText;
         tab.status = fallback ? 'ready' : 'error';
         if (fallback) Object.assign(tab, fallback);
         if (tab.id === activeTabId) {
@@ -3903,6 +3950,7 @@ function syncSearchControls(tab) {
     searchForm.hidden = !tab?.searchPanel;
     findButton.setAttribute('aria-expanded', String(!searchForm.hidden));
     const search = tab?.search;
+    searchStatus.classList.toggle('tauri-loading', Boolean(search?.running && !search.error && !tab.searchValidation));
     searchSubmit.disabled = Boolean(search?.running);
     searchStop.hidden = !search?.running;
     searchStop.disabled = !search?.running;
@@ -4005,7 +4053,8 @@ async function runSearch(tab, query, options) {
         search.error = error?.message || String(error);
         if (activeTab() === tab) {
             syncSearchControls(tab);
-            showListingStatus(tab);
+            if (error?.code === 'timedOut') showMessage(search.error, 'error');
+            else showListingStatus(tab);
         }
     }
 }
@@ -4536,7 +4585,8 @@ async function createEntry(command, label, args = {}) {
     tab.busy = true;
     updateActionButtons();
     try {
-        created = await invoke(command, { parent: path, ...args });
+        created = await runFilesystemWrite(command, { parent: path, ...args }, `Create ${label.toLowerCase()}`,
+            () => activeTab() === tab && ownsRequest(tab, path, requestId));
         for (const current of tabs) {
             if (current.status !== 'ready' || current.path !== path) continue;
             patchTransferEntries(current, new Set(), created.entry ? [created.entry] : [],
@@ -4582,6 +4632,11 @@ async function submitRename(session, edit) {
         else renameCard(entry.path)?.focus({ preventScroll: true });
         return;
     }
+    if (!newName || newName === '.' || newName === '..' || /[\0/]/.test(newName)
+        || (windowsNetwork() && newName.includes('\\'))) {
+        showRenameError(edit, 'Enter a single file or folder name.');
+        return;
+    }
     const parent = isAggregateLocation(session.path) ? entryParent(entry) : session.path;
     if (!parent) return;
     const source = devicePathKey(entry.path);
@@ -4601,9 +4656,9 @@ async function submitRename(session, edit) {
     showRenameError(edit, '');
     updateActionButtons();
     try {
-        const result = await invoke('rename_entry', {
+        const result = await runFilesystemWrite('rename_entry', {
             parent, sourceName: entry.name, newName
-        });
+        }, 'Rename', () => activeTab() === tab && ownsRequest(tab, session.path, session.requestId));
         const restoreFocus = renameSession === session && edit.editor?.input === document.activeElement
             && ownsRequest(tab, session.path, session.requestId);
         if (renameSession === session) finishEdit();
@@ -4670,6 +4725,7 @@ function requestDelete() {
 
 function setDeleteProgress(session, event) {
     if (session.finished) return;
+    watchFilesystemProgress(session);
     const { bar: progressBar, status: progressStatus } = session.progress;
     if (event.phase === 'scanning' && !session.cancelRequested) {
         progressStatus.textContent = `Scanning: ${event.count} items`;
@@ -4824,7 +4880,7 @@ async function start() {
                 && validBrowsePath(tab.path) && (path === undefined || path === tab.path)),
             apply: applyWatchedListing,
             reportError(tab, error) {
-                if (activeTab() === tab && message.textContent === listingMessage(tab)) {
+                    if (activeTab() === tab && (error?.code === 'timedOut' || message.textContent === listingMessage(tab))) {
                     showMessage(`Could not update folder: ${error?.message || String(error)}`, 'error');
                 }
             }
@@ -5197,20 +5253,21 @@ async function submitLocation(value) {
     if (/^file:/i.test(value)) {
         try {
             const uri = new URL(value);
-            if (uri.username || uri.password || uri.search || uri.hash) throw new Error('Invalid file URL');
+            if (uri.username || uri.password || value.includes('?') || value.includes('#')) throw new Error('Invalid file URL');
             path = decodeURIComponent(uri.pathname);
             if (/^[A-Za-z]:/.test(homePath)) {
                 path = uri.hostname ? '\\\\' + uri.hostname + path.replaceAll('/', '\\') : path.replace(/^\/(?=[A-Za-z]:)/, '').replaceAll('/', '\\');
             } else if (uri.hostname) {
                 throw new Error('Remote file URL');
             }
+            if (!validSessionPath(path)) throw new Error('Invalid file URL');
         } catch {
             showMessage('Enter a valid local file URL.', 'error');
             return;
         }
     }
     if (!validSessionPath(path)) {
-        if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(value)) {
+        if (!providerURL(value)) {
             showMessage('Enter an absolute path or a location URL.', 'error');
             return;
         }
@@ -5259,8 +5316,8 @@ locationInput.addEventListener('input', () => {
             locationSuggestions.classList.remove('hidden');
             locationInput.setAttribute('aria-expanded', 'true');
             updateLocationSuggestion(0);
-        } catch {
-            // The typed location can still be submitted when completion is unavailable.
+        } catch (error) {
+            if (request === completionRequest && error?.code === 'timedOut') showMessage(error.message, 'error');
         }
     }, 120);
 });
@@ -5848,6 +5905,7 @@ function networkServerGroup(address, label = new URL(address).hostname.toLowerCa
     let group = browseServers.get(key);
     if (!group) {
         group = addNetworkGroup(label);
+        group.status.classList.add('tauri-loading');
         group.status.textContent = 'Looking for shares…';
         browseServers.set(key, group);
     }
@@ -5866,6 +5924,7 @@ async function loadServerShares(address, group) {
         } catch (error) {
             group.status.textContent = `Could not load shares: ${error?.message || String(error)}`;
         } finally {
+            group.status.classList.remove('tauri-loading');
             group.pending = null;
         }
     })();
@@ -5901,9 +5960,11 @@ browseServerForm.addEventListener('submit', async event => {
 
 async function loadNetworkBrowse() {
     browseStarted = true;
+    browseStatus.classList.add('tauri-loading');
     browseStatus.textContent = 'Looking for network locations…';
     try {
         const entries = await invoke('browse_network', { server: null });
+        browseStatus.classList.remove('tauri-loading');
         browseStatus.textContent = entries.length ? '' : 'No network locations found.';
         const servers = [];
         const directGroups = new Map();
@@ -5924,6 +5985,7 @@ async function loadNetworkBrowse() {
         };
         await Promise.all(servers.slice(0, 3).map(loadShares));
     } catch (error) {
+        browseStatus.classList.remove('tauri-loading');
         browseStatus.textContent = `Could not browse the network: ${error?.message || String(error)}`;
     }
 }
@@ -6461,17 +6523,19 @@ for (const action of ['keyboard-shortcuts', 'about']) {
         const menu = trigger.closest('.menu-item');
         showHelpDialog(action === 'about' ? 'about-dialog' : 'shortcuts-dialog', menu);
         if (action === 'about') {
+            const version = document.getElementById('about-app-version');
             projectHomepageStatus.textContent = '';
             document.getElementById('about-app-name').textContent = 'SFM';
-            document.getElementById('about-app-version').textContent = 'Loading version…';
+            version.textContent = 'Loading version…';
+            version.classList.add('tauri-loading');
             document.getElementById('about-app-description').textContent = '';
             invoke('app_info').then(info => {
                 document.getElementById('about-app-name').textContent = info.name;
-                document.getElementById('about-app-version').textContent = `Version ${info.version}`;
+                version.textContent = `Version ${info.version}`;
                 document.getElementById('about-app-description').textContent = info.description;
             }).catch(() => {
-                document.getElementById('about-app-version').textContent = 'Version information unavailable';
-            });
+                version.textContent = 'Version information unavailable';
+            }).finally(() => version.classList.remove('tauri-loading'));
         }
     });
     trigger.addEventListener('keydown', event => {

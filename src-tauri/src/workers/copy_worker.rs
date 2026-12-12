@@ -649,7 +649,7 @@ fn copy_user_xattrs(source: &File, destination: &File) {
     }
 }
 
-fn is_mtp_path(path: &Path) -> bool {
+pub(crate) fn is_mtp_path(path: &Path) -> bool {
     path.strip_prefix(gio::glib::user_runtime_dir().join("gvfs"))
         .ok()
         .and_then(|path| path.components().next())
@@ -1015,6 +1015,7 @@ fn copy_one(
         ));
     }
     let source_is_network = is_network_path(&source);
+    let source_is_mtp = is_mtp_path(&source);
     let destination = match planned {
         Some(path) if path.parent() == Some(destination_directory.as_path()) => path.to_owned(),
         Some(_) => return Err(io::Error::other("Copy destination directory changed")),
@@ -1250,8 +1251,13 @@ fn copy_one(
                     }
                     if file {
                         let unchanged = if staged_source == path {
-                            versions.get(path)
-                                == Some(&version_with_policy(path, source_is_network)?)
+                            let source_version = version_with_policy(path, source_is_network)?;
+                            versions.get(path) == Some(&source_version)
+                                && (!source_is_mtp
+                                    || (verify_entry(path, &item_target, flag)?
+                                        && source_version
+                                            == version_with_policy(path, source_is_network)?
+                                        && expected_target == Some(&version(&item_target)?)))
                         } else {
                             let source_version =
                                 version_with_policy(staged_source, source_is_network)?;
@@ -1284,7 +1290,9 @@ fn copy_one(
                     failure.message
                 )));
             }
-            File::open(source.parent().unwrap())?.sync_all()?;
+            if !source_is_mtp {
+                File::open(source.parent().unwrap())?.sync_all()?;
+            }
         } else if overwrite.is_some()
             && (identity(&target)? != replacement_identity || !verify_entry(&source, &target, flag)?)
         {
@@ -1816,6 +1824,46 @@ mod tests {
             .iter()
             .any(|name| workspace.file_name().unwrap() == name.as_str()));
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a writable physical MTP mount"]
+    fn move_and_delete_on_mtp_do_not_leave_staging_folders() {
+        let storage =
+            std::path::PathBuf::from(std::env::var_os("SFM_MTP_TEST_DESTINATION").unwrap());
+        assert!(super::is_mtp_path(&storage));
+        let destination = CleanupPath(fixture("mtp-move"));
+        fs::create_dir(&destination.0).unwrap();
+        let phone = storage.join(destination.0.file_name().unwrap());
+        fs::create_dir(&phone).unwrap();
+        fs::create_dir(phone.join("tree")).unwrap();
+        fs::write(phone.join("tree/item"), b"move fixture").unwrap();
+        fs::write(phone.join("delete"), b"delete fixture").unwrap();
+
+        let flag = AtomicBool::new(false);
+        let sources = [phone.join("tree").to_string_lossy().into_owned()];
+        let result = super::transfer(&sources, &destination.0, &[], true, &flag, |_| {});
+        assert!(
+            result.failures.is_empty(),
+            "{:?}",
+            result
+                .failures
+                .iter()
+                .map(|failure| &failure.message)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(result.moved_sources, sources);
+        assert_eq!(
+            fs::read(destination.0.join("tree/item")).unwrap(),
+            b"move fixture"
+        );
+        let deleted =
+            super::super::delete_worker::scan(&phone, &["delete".to_owned()], &flag, |_| {})
+                .unwrap()
+                .execute(&flag, |_, _| {});
+        assert_eq!(deleted.completed, ["delete"]);
+        assert!(fs::read_dir(&phone).unwrap().next().is_none());
+        fs::remove_dir(&phone).unwrap();
     }
 
     #[test]
