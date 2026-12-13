@@ -30,12 +30,30 @@ pub fn version(path: &Path) -> io::Result<Option<String>> {
     }
 }
 
+pub fn transfer_version(path: &Path) -> io::Result<Option<String>> {
+    match open_entry(path, FILE_READ_ATTRIBUTES) {
+        Ok(file) => entry_version(&file, true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+pub fn merge_version(path: &Path) -> io::Result<String> {
+    transfer_version(path)?.ok_or_else(|| io::Error::other("Cannot verify merge destination"))
+}
+
 fn file_version(file: &File) -> io::Result<Option<String>> {
+    entry_version(file, false)
+}
+
+fn entry_version(file: &File, folders: bool) -> io::Result<Option<String>> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    if info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT) != 0
+    let folder = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if (folder && !folders)
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
         || (info.nFileIndexHigh == 0 && info.nFileIndexLow == 0)
     {
         return Ok(None);
@@ -52,44 +70,25 @@ fn file_version(file: &File) -> io::Result<Option<String>> {
         info.nFileSizeLow,
         info.dwFileAttributes,
     ];
-    Ok(Some(
-        words.iter().map(|word| format!("{word:08x}")).collect(),
-    ))
+    let token: String = words.iter().map(|word| format!("{word:08x}")).collect();
+    Ok(Some(if folder {
+        format!("tree:{token}")
+    } else {
+        token
+    }))
 }
 
-// Dropping this handle retains the backup for recovery. Only a committed
-// copy explicitly discards it, using the same handle checked before rename.
-pub struct Backup {
-    original: File,
-    stage: std::path::PathBuf,
-}
-
-impl Backup {
-    pub fn discard(self) -> io::Result<()> {
-        crate::delete_worker::delete_open_file(self.original)?;
-        fs::remove_file(self.stage.join(RECORD))?;
-        fs::remove_dir(self.stage)
-    }
-}
-
-pub fn publish(
-    source: Option<&Path>,
+// Archive publication still uses the legacy recovery journal.
+pub fn publish_archive(
     destination: &Path,
     expected: &str,
     cancelled: &AtomicBool,
     build: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<Backup> {
+) -> io::Result<()> {
     let name = destination
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| io::Error::other("Expected a destination name"))?;
-    if let Some(source) = source {
-        let source_version = version(source)?
-            .ok_or_else(|| io::Error::other("Windows overwrite supports regular files"))?;
-        if source_version == expected {
-            return Err(io::Error::other("Cannot replace a file with itself"));
-        }
-    }
     let parent = destination
         .parent()
         .ok_or_else(|| io::Error::other("Expected a destination folder"))?;
@@ -121,9 +120,9 @@ pub fn publish(
     let original = staging.path().join("original");
     rename_open_without_replace(&old, &original)?;
     // From this point on, the work directory holds user data, even if publication fails.
-    let stage = staging.keep();
+    let _ = staging.keep();
+    drop(old);
     if let Err(error) = move_without_replace(&incoming, destination) {
-        drop(old);
         let restored = move_without_replace(&original, destination).is_ok();
         let status = if restored {
             "The original was restored."
@@ -137,10 +136,7 @@ pub fn publish(
         };
         return Err(io::Error::other(format!("{error}. {status}{location}")));
     }
-    Ok(Backup {
-        original: old,
-        stage,
-    })
+    Ok(())
 }
 
 pub fn recover(parent: &Path, cancelled: &AtomicBool, result: &mut CopyResult) -> io::Result<()> {

@@ -60,6 +60,7 @@ pub fn compress_with_recovery(
             choice.source == *first && choice.destination == output && choice.expected == expected
         }) {
             result.conflicts.push(CopyConflict {
+                merge: None,
                 source: first.clone(),
                 destination: output,
                 expected,
@@ -80,16 +81,18 @@ pub fn compress_with_recovery(
                 ));
             }
         }
-        let overwrite = windows_replace::publish(None, &target, &expected, cancelled, |incoming| {
-            let staged = tempfile::Builder::new()
-                .prefix(".sfm-archive-")
-                .tempdir_in(incoming.parent().unwrap())?;
-            move_without_replace(&build(staged.path())?, incoming)
-        });
+        let overwrite =
+            windows_replace::publish_archive(&target, &expected, cancelled, |incoming| {
+                let staged = tempfile::Builder::new()
+                    .prefix(".sfm-archive-")
+                    .tempdir_in(incoming.parent().unwrap())?;
+                move_without_replace(&build(staged.path())?, incoming)
+            });
         if let Err(error) = overwrite {
             if error.kind() == io::ErrorKind::AlreadyExists {
                 if let Some(expected) = windows_replace::version(&target)? {
                     result.conflicts.push(CopyConflict {
+                        merge: None,
                         source: first.clone(),
                         destination: output,
                         expected,

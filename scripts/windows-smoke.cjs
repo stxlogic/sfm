@@ -144,6 +144,17 @@ async function smoke() {
                     assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
                 }
 
+                await fs.writeFile(path.join(renamed.path, 'New.txt'), 'New child');
+                const merge = await transfer({ sources: [renamed.path], destination });
+                assert.equal(merge.conflicts.length, 1);
+                assert.equal(merge.conflicts[0].merge.length, 3);
+                assert.equal(merge.conflicts[0].merge[0].replace, false);
+                const merged = await transfer({ sources: [renamed.path], destination, overwrites: merge.conflicts });
+                assert.deepEqual(merged.failures, []);
+                assert.equal(await fs.readFile(path.join(copyPath, 'New.txt'), 'utf8'), 'New child');
+                assert.equal(await fs.readFile(path.join(copyPath, 'Destination only.txt'), 'utf8'), 'Keep this child');
+
+                await fs.unlink(path.join(renamed.path, 'New.txt'));
                 const renamedCopy = await invoke('rename_entry', {
                     parent: destination, sourceName: 'Renamed folder', newName: 'Copied folder'
                 });
@@ -172,7 +183,7 @@ async function smoke() {
                 const removed = await runJob('start_delete', { parent: destination, names: ['Copied folder'] });
                 assert.deepEqual(removed.failures, []);
                 assert.deepEqual(removed.completed, ['Copied folder']);
-                assert.equal(removed.removed, 5);
+                assert.equal(removed.removed, 6);
                 await assert.rejects(fs.stat(renamedCopy.path), { code: 'ENOENT' });
                 assert.equal(await fs.readFile(path.join(renamed.path, 'Note.txt'), 'utf8'), 'Sample template');
             }

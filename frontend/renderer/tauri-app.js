@@ -1145,16 +1145,31 @@ function copySummary(event, session) {
 function applyConflictChoices(overwriteRemaining) {
     const state = conflictSession;
     if (!state) return;
-    if (overwriteRemaining) state.chosen.push(...state.remaining);
+    if (overwriteRemaining) {
+        if (state.nested) {
+            for (const file of state.remaining) file.replace = !file.incompatible;
+        } else {
+            state.chosen.push(...state.remaining);
+        }
+    }
+    if (!state.nested) {
+        const files = state.chosen.flatMap(choice => choice.merge || []);
+        if (files.length) {
+            state.nested = true;
+            state.remaining = files;
+            renderConflictChoices(state);
+            return;
+        }
+    }
     conflictSession = null;
     conflictDialog.close();
     if (!ownsRequest(state.tab, state.ownerPath, state.requestId)) return;
-    if (!state.chosen.length) {
+    if (!state.chosen.length && !state.deferred.length) {
         showMessage('Skipped all conflicts.', 'success');
         updateActionButtons();
         return;
     }
-    const entries = state.archiveEntries || state.chosen.map(choice => ({ path: choice.source }));
+    const entries = state.archiveEntries || [...state.deferred, ...state.chosen.map(choice => ({ path: choice.source }))];
     beginCopy(state.tab, entries, {
         overwrites: state.chosen, mode: state.mode, archiveFormat: state.archiveFormat, destination: state.path, clipboard: state.clipboard
     });
@@ -1191,50 +1206,78 @@ function conflictItem(label, path, entry, readProperties = false) {
     return item;
 }
 
-function showCopyConflicts(session, conflicts, warning) {
+function showCopyConflicts(session, conflicts, warning, deferredSources = []) {
     const { mode, tab, path, ownerPath, requestId, clipboard } = session;
     const archiveEntries = Object.hasOwn(archiveActions, mode) ? session.entries : null;
-    conflictDialog.querySelector('h2').textContent = archiveEntries ? `${archiveActions[mode].label} conflict` : 'Copy conflicts';
-    conflictSession = { mode, tab, path, ownerPath, requestId, clipboard, warning, archiveEntries, archiveFormat: session.archiveFormat, remaining: [...conflicts], chosen: [] };
-    conflictList.replaceChildren();
+    const deferred = deferredSources.map(path => ({ path }));
     const incoming = new Map(session.entries.map(entry => [entry.path, entry]));
+    conflictSession = {
+        mode, tab, path, ownerPath, requestId, clipboard, warning, archiveEntries, deferred, incoming,
+        archiveFormat: session.archiveFormat, remaining: [...conflicts], chosen: [], nested: false
+    };
+    renderConflictChoices(conflictSession);
+    conflictDialog.showModal();
+    document.querySelector('.tauri-conflict-cancel').focus();
+    updateActionButtons();
+}
+
+function renderConflictChoices(state) {
+    const { path, mode, archiveEntries, incoming, remaining: conflicts, nested } = state;
+    const folderCount = conflicts.filter(item => Array.isArray(item.merge)).length;
+    const allFolders = folderCount === conflicts.length;
+    const single = conflicts.length === 1;
+    const title = conflictDialog.querySelector('h2');
+    title.textContent = archiveEntries ? `${archiveActions[mode].label} conflict`
+        : nested ? 'Files with the same name'
+        : allFolders ? single ? 'Merge folders?' : 'Merge folders'
+        : mode === 'move' ? 'Move conflicts' : 'Copy conflicts';
+    document.querySelector('#tauri-conflict-description').textContent = folderCount
+        ? 'Merge combines the folders and keeps existing items. You’ll choose what to do with matching files next.'
+        : nested && mode === 'move'
+            ? 'Overwrite replaces the existing file. Keeping any match leaves all move sources in place.'
+            : 'Keep leaves the existing item unchanged. Overwrite replaces it with the incoming file.';
+    conflictList.replaceChildren();
+    conflictList.scrollTop = 0;
     const existing = new Map();
     for (const openTab of tabs) {
         if (openTab.path !== path) continue;
         for (const entry of openTab.entries) existing.set(entry.path, entry);
     }
-    const single = conflicts.length === 1;
     const canOverwrite = !tabs.some(tab => tab.path === path && tab.status === 'ready'
         && tab.filesystemCapabilities?.overwrite === false);
     conflictDialog.querySelector('.tauri-conflict-skip').hidden = single;
-    conflictDialog.querySelector('.tauri-conflict-overwrite').hidden = single || !canOverwrite;
+    const bulk = conflictDialog.querySelector('.tauri-conflict-overwrite');
+    bulk.textContent = allFolders ? 'Merge All' : 'Overwrite All';
+    bulk.hidden = single || !canOverwrite || (folderCount > 0 && !allFolders) || conflicts.every(item => item.incompatible);
     for (const choice of conflicts) {
         const row = document.createElement('div');
         row.className = 'tauri-conflict-row';
         const description = document.createElement('p');
-        description.textContent = choice.destination;
+        const merge = Array.isArray(choice.merge);
+        description.textContent = choice.incompatible ? `${choice.destination} — File and folder names conflict. This item will be kept.` : choice.destination;
         const comparison = document.createElement('div');
         comparison.className = 'tauri-conflict-comparison';
         comparison.append(
-            conflictItem('Existing item', choice.destination, existing.get(choice.destination), single),
+            conflictItem('Existing item', choice.destination, merge ? { isDirectory: true } : existing.get(choice.destination), single),
             archiveEntries
                 ? conflictItem('New output', choice.destination)
-                : conflictItem('Replace with', choice.source, incoming.get(choice.source), single)
+                : conflictItem(merge ? 'Merge with' : 'Replace with', choice.source, merge ? { isDirectory: true } : incoming.get(choice.source), single)
         );
         const actions = document.createElement('div');
         actions.className = 'tauri-delete-actions';
-        for (const label of ['Keep', 'Overwrite']) {
-            if (label === 'Overwrite' && !canOverwrite) continue;
+        for (const label of ['Keep', merge ? 'Merge' : 'Overwrite']) {
+            if (label !== 'Keep' && (!canOverwrite || choice.incompatible)) continue;
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'col_context_menu_item';
             button.textContent = label;
             button.addEventListener('click', () => {
-                if (!conflictSession) return;
-                if (label === 'Overwrite') conflictSession.chosen.push(choice);
-                conflictSession.remaining = conflictSession.remaining.filter(item => item !== choice);
+                if (conflictSession !== state) return;
+                if (nested) choice.replace = label === 'Overwrite';
+                else if (label !== 'Keep') state.chosen.push(choice);
+                state.remaining = state.remaining.filter(item => item !== choice);
                 row.remove();
-                if (!conflictSession.remaining.length) applyConflictChoices(false);
+                if (!state.remaining.length) applyConflictChoices(false);
                 else conflictList.querySelector('button')?.focus();
             });
             actions.append(button);
@@ -1242,9 +1285,7 @@ function showCopyConflicts(session, conflicts, warning) {
         row.append(description, comparison, actions);
         conflictList.append(row);
     }
-    conflictDialog.showModal();
-    document.querySelector('.tauri-conflict-cancel').focus();
-    updateActionButtons();
+    if (nested) conflictDialog.querySelector('.tauri-conflict-cancel').focus();
 }
 
 function patchTransferEntries(tab, removed, entries = [], unreadable = [], {
@@ -1398,7 +1439,7 @@ function finishCopy(session, event) {
     if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
         showMessage(summary, state);
         if (result?.conflicts.length && !result.cancelled) {
-            pendingCopyConflicts.push({ session, conflicts: result.conflicts, warning: state === 'warning' ? summary : null });
+            pendingCopyConflicts.push({ session, conflicts: result.conflicts, deferredSources: result.deferredSources, warning: state === 'warning' ? summary : null });
             showNextCopyConflicts();
         }
     } else if (session.background && (!result || result.failures.length || result.conflicts.length || review)) {
@@ -1409,9 +1450,9 @@ function finishCopy(session, event) {
 function showNextCopyConflicts() {
     if (renameSession || document.querySelector('dialog[open]')) return;
     while (pendingCopyConflicts.length) {
-        const { session, conflicts, warning } = pendingCopyConflicts.shift();
+        const { session, conflicts, warning, deferredSources } = pendingCopyConflicts.shift();
         if (activeTab() === session.tab && ownsRequest(session.tab, session.ownerPath, session.requestId)) {
-            showCopyConflicts(session, conflicts, warning);
+            showCopyConflicts(session, conflicts, warning, deferredSources);
             break;
         }
     }

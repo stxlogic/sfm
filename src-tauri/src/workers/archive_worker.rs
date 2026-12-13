@@ -214,6 +214,7 @@ pub fn run(
     } else if let Some(expected) = expected {
         return Ok(CopyResult {
             conflicts: vec![CopyConflict {
+                merge: None,
                 source: original.clone(),
                 destination: target.to_string_lossy().into_owned(),
                 expected,
@@ -340,6 +341,7 @@ pub fn run(
                     && !matches!(mode, ArchiveMode::Extract) =>
             {
                 result.conflicts.push(CopyConflict {
+                    merge: None,
                     source: original.clone(),
                     destination: target.to_string_lossy().into_owned(),
                     expected: copy_worker::overwrite_version(target, flag)

@@ -1,24 +1,22 @@
 # Direct transfers and folder merging
 
-Draft for review on `feature/direct-transfers-and-merge`, starting from `1de51be`. No implementation changes yet. See the [existing workflow comparison](file-operations-workflow.md) for background.
+Implementation notes and remaining design work on `feature/direct-transfers-and-merge`, starting from `1de51be`. See the [existing workflow comparison](file-operations-workflow.md) for background.
 
 ## Goal
 
 Match the Nautilus Copy and Move workflow on Linux and Windows. Avoid transfer staging directories, persistent overwrite backups and the free space required for a second full copy. Keep the existing job, progress, cancellation, clipboard and listing updates.
 
-## Proposed behavior
+## Implemented transfer behavior
 
-- **Copy** writes new files directly to their final names. Create them exclusively so a concurrent writer triggers a conflict.
-- **Move** tries a native rename first when eligible. For cross-filesystem moves, copy directly and verify each destination before removing its source. Keep skipped or failed items and their parent folders at the source.
-- **Replace** requires approval and a fresh destination check. Prompt again if the destination changed. Reject self-copy and avoid writing through links or modifying unrelated hard links.
-- **Merge** recurses into an existing folder. Preserve destination-only children and resolve nested collisions individually. Reject copying a folder into itself or its descendants.
-- **Cancel** stops further work. Keep completed items, clean up incomplete new files only when ownership is certain, and report partial results. Do not delete older recovery workspaces.
+- **Copy** creates directories at their final paths. For each regular file, write one temporary sibling, flush and compare bytes, then rename into place. Use no-replace publication for new names. GVfs MTP retains exclusive direct creation because rename can lose files on that provider.
+- **Replace** rechecks the approved version immediately before publication. A failed write leaves the previous file in place. Each job needs temporary space for the current incoming file plus the space consumed by completed additions or growth. A single large replacement still needs room for the whole incoming file.
+- **Move** collects known conflicts before copying a multi-item selection. The existing dialog resubmits deferred items and approved replacements together. Skipped items remain at the source. Windows can rename eligible entries within a fixed local drive.
+- **Batch verification** runs after all selected copies finish. Check every source tree against its destination before beginning source removal. Check entries again during cleanup. A failure or cancellation before cleanup retains the sources. An interruption during cleanup can leave some sources already removed and others still present.
+- **Retry** may require copying the file or folder again. Previously published files and partial folders can remain. Normal error handling removes temporary files where possible. A hard crash can leave a temporary file. Do not remove unrelated or legacy workspaces based on name alone.
 
-## Decision before implementation
+**Merge** combines same-name directories recursively on Linux and Windows. Destination-only items survive. Merge All applies only to folders. A separate prompt collects Keep or Overwrite choices for matching files before starting the merge. A nested file/folder type mismatch stays untouched. Keeping any nested item during Move retains the entire batch of sources for review.
 
-Direct replacement can lose the previous contents if a write fails, the disk fills or the user cancels. Confirm the acceptable failure behavior before implementing replacement. A temporary sibling file followed by an atomic rename can preserve the original, but needs space for the incoming file. Do not silently fall back to a destructive write. Space checks must reflect the chosen strategy and filesystem. Same-volume renames should require no file-data copy.
-
-## Conflict dialog
+## Further dialog improvements
 
 Reuse the existing renderer dialog. Show the incoming and existing items with sizes and modification dates where available.
 
@@ -30,13 +28,11 @@ Reuse the existing renderer dialog. Show the incoming and existing items with si
 
 Rename changes the incoming destination name and checks it again. Keep “Apply to all” scoped to the operation and conflict type. Merge All never grants permission to replace files. Cancel stops the job, while Skip leaves only the selected item untouched.
 
-## Implementation order
+## Remaining work
 
-1. Review failure handling and add regression cases for the agreed behavior. Inspect `src-tauri/src/workers/copy_worker.rs`, `windows_transfer.rs` and `windows_replace.rs`. Keep archive staging separate.
-2. Implement direct Copy and approved replacement. Remove transfer-only staging and adjust capacity checks. Preserve destination checks and existing recovery support for interrupted older jobs.
-3. Add eligible Linux rename-first moves and reuse the Windows path. Verify cross-filesystem copies before source cleanup.
-4. Add recursive Merge and nested conflict handling. Pass conflict types and decisions through the existing transfer interface. Adapt the dialog in `frontend/renderer/tauri-app.js` and `index.html`.
-5. Test both platforms locally and on SMB. Cover low space, cancellation, interrupted writes, stale approvals, links, mixed nested conflicts, skipped Move sources and absence of leftover transfer folders. Check keyboard focus and independent Apply to All choices.
+1. Test the workers on native Windows, including mapped drives, UNC paths and interrupted moves. Exercise low-space transfers on both platforms.
+2. Add eligible Linux rename-first moves without bypassing the non-local batch verification requirement.
+3. Review Rename and the optional Electron conflict view. Keep folder choices independent of file overwrite approval.
 
 ## Deferred
 

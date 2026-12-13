@@ -8,8 +8,8 @@ Reclaiming disk space must work when the filesystem is already full. Use **Move 
 
 | Operation | Linux | Windows |
 | --- | --- | --- |
-| Copy | Stages on the destination filesystem, verifies the staged data, and publishes it without replacing an existing entry unless approved. Ordinary staging is removed when the worker exits normally. Overwrite can retain the previous destination in `.efm-copy-*`. | Stages before publication. After a successful approved copy overwrite, SFM removes the previous file and its `.sfm-overwrite-*` recovery folder. |
-| Move | Uses staged copy, including on the same filesystem. After publication, it verifies the destination before removing the source. A staged move temporarily needs space for the copy. | Tries a same-volume rename. Across volumes, it stages a copy and verifies the destination before source cleanup. |
+| Copy | Creates folders in place and verifies one temporary sibling file at a time. MTP uses exclusive direct creation. | Creates folders in place and verifies one temporary sibling file at a time. |
+| Move | Copies and verifies the whole selection before source cleanup. | Can rename within a fixed local drive. Copy-based moves verify the whole batch before source cleanup. |
 | Permanent Delete | Creates an empty `.efm-delete-*` workspace beside the selection and records recovery metadata in the app config. It renames each verified entry into the workspace before unlinking it. A full target filesystem can prevent workspace creation. A full config filesystem can prevent a journal write. | Removes entries through verified handles. Permanent Delete creates no SFM staging directory. |
 
 [Linux transfer worker](../src-tauri/src/workers/copy_worker.rs) · [Windows transfer worker](../src-tauri/src/workers/windows_transfer.rs) · [Linux Delete worker](../src-tauri/src/workers/delete_worker.rs) · [Windows Delete worker](../src-tauri/src/workers/windows_delete_worker.rs)
@@ -20,9 +20,9 @@ This comparison is based on the GNOME Nautilus source. GIO handles the actual fi
 
 | Operation | Nautilus | SFM today and proposed direction |
 | --- | --- | --- |
-| Copy | Passes individual files and their final destinations to GIO and recurses into folders. Nautilus does not stage and verify an entire copy tree before publication. | Linux stages and verifies the tree. Keep that behavior for now. It costs temporary space, so check capacity and remove disposable staging promptly. |
+| Copy | Passes individual files and their final destinations to GIO and recurses into folders. Nautilus does not stage and verify an entire copy tree before publication. | SFM stages and verifies individual files. Completed files can remain after an interruption. |
 | Move | Tries a native move first with copy fallback disabled. It sends entries that need fallback to a separate recursive transfer path and checks space when that path needs to copy data. | Windows already tries a native rename. Make eligible Linux moves rename-first too. Keep verified Copy followed by source cleanup when data has to cross filesystems. |
-| Overwrite and merge | Sends approved file replacements through GIO overwrite. For directory-on-directory conflicts, it merges into the existing folder and handles conflicts while recursing. Destination-only children remain. Nautilus does not keep an SFM-style overwrite backup. | Linux Overwrite replaces the whole folder and retains the old tree. Windows Copy discards the original after publication. Windows Move retains it. Add Merge as a distinct choice and reclaim verified overwrite backups under the selected retention policy. |
+| Overwrite and merge | Sends approved file replacements through GIO overwrite. For directory-on-directory conflicts, it merges into the existing folder and handles conflicts while recursing. Destination-only children remain. Nautilus does not keep an SFM-style overwrite backup. | Linux and Windows offer Merge for same-name folders. Matching files get a separate prompt and destination-only children remain. |
 | Move to Trash and Undo | Uses GIO Trash and records successfully trashed items for Undo. Undo looks up the entries using their original path and deletion time, then attempts to move them back. If Trash is unavailable, Nautilus offers permanent deletion as a separate choice. | Add **Move to Trash** and **Undo Move to Trash**. Restore only the items recorded for that action. If the original name is occupied, leave the Trash item intact and surface the conflict. |
 | Permanent Delete | Calls GIO delete on the entry in place. For a nonempty folder it enumerates and deletes the children, then retries the folder. Nautilus creates no application staging directory for this path. | Make Linux **Delete Permanently** an explicit in-place operation. Windows already deletes in place through verified handles. Give both paths progress and clear partial-failure reporting. |
 
@@ -34,7 +34,7 @@ This comparison is based on the GNOME Nautilus source. GIO handles the actual fi
 
 1. Check known staging space requirements before writing. If there is insufficient space, report the shortfall and leave the source and any existing destination intact. Account for both the staged replacement and the time the old destination will remain on disk.
 2. Use an atomic no-replace rename for eligible same-filesystem moves. A simple rename should require no second copy of the file contents. Keep staged Copy and staged cross-filesystem Move for paths that need them.
-3. Stage and verify the replacement, then publish it. An approved overwrite rechecks the destination and records recovery state before making changes. A staged Move starts source cleanup only after publication and verification.
+3. Stage and verify the replacement, then publish it. An approved overwrite rechecks the destination before publishing the current file. A copy-based Move starts source cleanup only after the entire batch passes verification.
 4. Remove disposable staging on success, cancellation, or a handled failure. If publication succeeded and source cleanup stopped, report the committed destination and any source entries that remain.
 
 ### Move to Trash and Undo
@@ -74,11 +74,11 @@ flowchart TD
 
 | Case | Expected result |
 | --- | --- |
-| Copy or cross-filesystem Move fills the destination during staging | The source and previous destination survive. No incomplete final entry appears. Disposable staging is removed or reported if cleanup is blocked. |
+| Copy or cross-filesystem Move fills the destination during staging | The source and the current file’s previous destination survive. Completed files and partially populated folders can remain. |
 | Eligible same-filesystem Move with little free space | Rename succeeds when the filesystem permits it, without staging a second copy. |
 | Move to Trash, then Undo | Undo restores only items from the recorded action. If the original name is occupied, both entries survive. |
 | Trash unavailable or full | The item stays in place and SFM offers a separate permanent-delete choice. |
 | Linux permanent Delete with a full target or config filesystem | Delete proceeds without creating a workspace or journal. Unselected entries and symlink targets survive. Verify the behavior when entries or their parents change concurrently. |
-| Cancellation or process termination before and after publication | Recovery keeps or restores the original where appropriate. A competing destination is preserved. The cleanup policy applies only after the commit is verified and recorded. |
+| Cancellation or process termination before and after publication | The previous file survives until publication. Published files remain. A hard crash can leave a temporary sibling for review. |
 | Old workspace with unknown or incomplete records | The inventory reports it and preserves the contents for review. |
 | Recursive Copy while another operation is staging | Verified active staging stays out of the copy. Ordinary similarly named folders remain included. |

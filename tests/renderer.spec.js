@@ -2322,12 +2322,62 @@ test('dragging selected items to a folder moves them and keeps the overwrite des
         }
     }), conflict);
     await expect(beta).toHaveCount(0);
-    const dialog = page.getByRole('dialog', { name: 'Copy conflicts' });
+    const dialog = page.getByRole('dialog', { name: 'Move conflicts' });
     await expect(dialog).toBeVisible();
     await dialog.getByRole('button', { name: 'Overwrite', exact: true }).first().click();
     expect(await page.evaluate(() => window.dragTransferCalls[1])).toEqual({
         sources: ['/home/test/Alpha'], destination: '/home/test/Folder', overwrites: [conflict], moveSources: true
     });
+});
+
+test('move conflict choices keep deferred files in the same transfer', async ({ page }) => {
+    await installFileDragFixture(page);
+    const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+    const beta = page.getByRole('button', { name: 'Beta', exact: true });
+    await alpha.click();
+    await beta.click({ modifiers: ['Control'] });
+    await dragFileTo(page, alpha, page.getByRole('button', { name: 'Folder', exact: true }));
+    await page.mouse.up();
+    const conflict = { source: '/home/test/Alpha', destination: '/home/test/Folder/Alpha', expected: 'before' };
+    await page.evaluate(conflict => window.dragTransferChannels[0].onmessage({
+        phase: 'finished', result: {
+            completed: [], movedSources: [], deferredSources: ['/home/test/Beta'],
+            conflicts: [conflict], failures: [], recovery: [], cancelled: false
+        }
+    }), conflict);
+    await expect(beta).toHaveCount(1);
+    await page.getByRole('dialog').getByRole('button', { name: 'Overwrite', exact: true }).first().click();
+    expect(await page.evaluate(() => window.dragTransferCalls[1])).toEqual({
+        sources: ['/home/test/Beta', '/home/test/Alpha'], destination: '/home/test/Folder',
+        overwrites: [conflict], moveSources: true
+    });
+});
+
+test('Merge All keeps file overwrite approval separate', async ({ page }) => {
+    await installFileDragFixture(page);
+    const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+    await alpha.click();
+    await page.getByRole('button', { name: 'Beta', exact: true }).click({ modifiers: ['Control'] });
+    await dragFileTo(page, alpha, page.getByRole('button', { name: 'Folder', exact: true }));
+    await page.mouse.up();
+    const conflicts = ['Alpha', 'Beta'].map(name => {
+        const source = '/home/test/' + name;
+        const destination = '/home/test/Folder/' + name;
+        return { source, destination, expected: 'tree:before', merge: [
+            { source: source + '/Note', destination: destination + '/Note', expected: 'before', replace: false, incompatible: false }
+        ] };
+    });
+    await page.evaluate(conflicts => window.dragTransferChannels[0].onmessage({
+        phase: 'finished', result: { completed: [], movedSources: [], conflicts, failures: [], recovery: [], cancelled: false }
+    }), conflicts);
+    const dialog = page.getByRole('dialog');
+    await dialog.getByRole('button', { name: 'Merge All' }).click();
+    await expect(dialog).toHaveAccessibleName('Files with the same name');
+    expect(await page.evaluate(() => window.dragTransferCalls.length)).toBe(1);
+    await dialog.getByRole('button', { name: 'Overwrite', exact: true }).first().click();
+    await dialog.getByRole('button', { name: 'Keep', exact: true }).click();
+    conflicts[0].merge[0].replace = true;
+    expect(await page.evaluate(() => window.dragTransferCalls[1].overwrites)).toEqual(conflicts);
 });
 
 test('internal drag switches mode live and accepts sidebar and tab targets', async ({ page }) => {
@@ -3020,7 +3070,7 @@ const successfulTransfer = { phase: 'finished', result: {
     conflicts: [], failures: [], recovery: [], cancelled: false
 } };
 
-test('directory overwrite requires explicit confirmation and a fresh token after a nested change', async ({ page }) => {
+test('folder merge prompts separately for matching files and requires a fresh destination version', async ({ page }) => {
     await statusFixture(page, true);
     const source = '/home/test/Alpha';
     const destination = '/destination';
@@ -3030,6 +3080,7 @@ test('directory overwrite requires explicit confirmation and a fresh token after
         const core = window.__TAURI_INTERNALS__;
         const original = core.invoke;
         window.folderOverwriteCalls = [];
+        const merge = [{ source: source + '/Report', destination: target + '/Report', expected: 'file', replace: false, incompatible: false }];
         let currentVersion = 'tree:first';
         window.changeConflictVersion = () => { currentVersion = 'tree:changed'; };
         core.invoke = async (command, args = {}) => {
@@ -3040,7 +3091,7 @@ test('directory overwrite requires explicit confirmation and a fresh token after
             const result = { completed: [], conflicts: [], failures: [], cancelled: false, recovery: [] };
             let entries = [];
             if (!overwrites.length) {
-                result.conflicts.push({ source, destination: target, expected: currentVersion });
+                result.conflicts.push({ source, destination: target, expected: currentVersion, merge: structuredClone(merge) });
             } else if (overwrites[0].expected !== currentVersion) {
                 result.failures.push({ source, message: staleMessage });
             } else {
@@ -3061,16 +3112,23 @@ test('directory overwrite requires explicit confirmation and a fresh token after
     const folder = page.locator(`.tauri-entry[data-path="${target}"]`);
     await expect(folder).toBeVisible();
 
-    const dialog = page.getByRole('dialog', { name: 'Copy conflicts' });
+    const dialog = page.getByRole('dialog');
+    const merge = dialog.getByRole('button', { name: 'Merge', exact: true });
     const overwrite = dialog.getByRole('button', { name: 'Overwrite', exact: true });
     const paste = page.getByRole('button', { name: 'Paste', exact: true });
     const readCalls = () => page.evaluate(() => window.folderOverwriteCalls);
     const request = { sources: [source], destination, overwrites: [] };
-    const confirmation = expected => ({ ...request, overwrites: [{ source, destination: target, expected }] });
+    const confirmation = (expected, replace = true) => ({ ...request, overwrites: [{ source, destination: target, expected,
+        merge: [{ source: source + '/Report', destination: target + '/Report', expected: 'file', replace, incompatible: false }]
+    }] });
 
     await paste.click();
     await expect(dialog).toBeVisible();
     await expect(dialog.locator('.bi-folder')).toHaveCount(2);
+    expect(await readCalls()).toEqual([request]);
+    await expect(overwrite).toHaveCount(0);
+    await merge.click();
+    await expect(dialog).toHaveAccessibleName('Files with the same name');
     expect(await readCalls()).toEqual([request]);
     await page.evaluate(() => window.changeConflictVersion());
     await overwrite.click();
@@ -3082,11 +3140,12 @@ test('directory overwrite requires explicit confirmation and a fresh token after
     await paste.click();
     await expect(dialog).toBeVisible();
     expect(await readCalls()).toHaveLength(3);
-    await overwrite.click();
+    await merge.click();
+    await dialog.getByRole('button', { name: 'Keep', exact: true }).click();
     await expect(dialog).toBeHidden();
     await expect(page.locator('.footer .msg')).toHaveAttribute('data-state', 'success');
     await expect(folder).toHaveCount(1);
-    expect(await readCalls()).toEqual([request, confirmation('tree:first'), request, confirmation('tree:changed')]);
+    expect(await readCalls()).toEqual([request, confirmation('tree:first'), request, confirmation('tree:changed', false)]);
 });
 
 test('Cut markers follow replaced selections and view changes; Copy clears all move intent', async ({ page }) => {

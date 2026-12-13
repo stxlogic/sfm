@@ -171,12 +171,6 @@ fn delete_entry(
         delete_entry(&path, child, target.as_deref(), cancelled, removed)?;
     }
     check_cancelled(cancelled)?;
-    delete_open_file(file)?;
-    removed();
-    Ok(())
-}
-
-pub(crate) fn delete_open_file(file: File) -> io::Result<()> {
     let disposition = FILE_DISPOSITION_INFO { DeleteFile: true };
     let ok = unsafe {
         SetFileInformationByHandle(
@@ -190,6 +184,7 @@ pub(crate) fn delete_open_file(file: File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     drop(file);
+    removed();
     Ok(())
 }
 
@@ -210,9 +205,16 @@ fn verify_copy(source: &File, target: &Path, cancelled: &AtomicBool) -> io::Resu
             "Published move destination does not match the source",
         ));
     }
-    let mut source = source;
-    let mut copied = &destination;
-    let mut left = source_metadata.len();
+    compare_bytes(source, &destination, source_metadata.len(), cancelled)?;
+    Ok(destination)
+}
+
+pub(crate) fn compare_bytes(
+    mut source: &File,
+    mut copied: &File,
+    mut left: u64,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
     let mut source_bytes = vec![0; 128 * 1024];
     let mut copied_bytes = vec![0; source_bytes.len()];
     while left > 0 {
@@ -227,7 +229,7 @@ fn verify_copy(source: &File, target: &Path, cancelled: &AtomicBool) -> io::Resu
         }
         left -= count as u64;
     }
-    Ok(destination)
+    Ok(())
 }
 
 fn ensure_unnamed_stream_only(file: &File) -> io::Result<()> {
@@ -286,6 +288,52 @@ impl DeletePlan {
         progress: impl FnMut(usize, usize),
     ) -> DeleteResult {
         self.execute_with_destination(None, cancelled, progress)
+    }
+
+    // Validate the complete plan without deleting anything. Cleanup repeats
+    // the identity and byte checks because the provider may change meanwhile.
+    pub(crate) fn verify_destination(
+        &self,
+        target: &Path,
+        cancelled: &AtomicBool,
+    ) -> io::Result<()> {
+        fn check(
+            parent: &Path,
+            target: &Path,
+            entry: &Entry,
+            cancelled: &AtomicBool,
+        ) -> io::Result<()> {
+            check_cancelled(cancelled)?;
+            let path = parent.join(&entry.name);
+            let file = open_entry(&path, FILE_GENERIC_READ)?;
+            if identity(&file)? != entry.identity {
+                return Err(io::Error::other("Move source changed after scanning"));
+            }
+            let target = target.join(&entry.name);
+            let _verified = verify_copy(&file, &target, cancelled)?;
+            if file.metadata()?.is_dir() {
+                let mut count = 0;
+                for child in fs::read_dir(&path)? {
+                    check_cancelled(cancelled)?;
+                    child?;
+                    count += 1;
+                }
+                if count != entry.children.len() {
+                    return Err(io::Error::other(
+                        "Move source folder changed after scanning",
+                    ));
+                }
+                for child in &entry.children {
+                    check(&path, &target, child, cancelled)?;
+                }
+            }
+            Ok(())
+        }
+        self.ensure_scanned()?;
+        for entry in &self.entries {
+            check(&self.parent, target, entry, cancelled)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn ensure_scanned(&self) -> io::Result<()> {

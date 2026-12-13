@@ -1,10 +1,8 @@
 use crate::copy_result::{CopyConflict, CopyFailure, CopyResult};
-use crate::windows_paths::{
-    hold_directory, move_without_replace, open_entry, rename_open_without_replace, staged_file,
-};
+use crate::windows_paths::{hold_directory, open_entry, rename_open_without_replace, staged_file};
 use crate::windows_replace;
 use std::fs::{self, FileTimes};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,6 +25,27 @@ pub fn run(
     let _destination = hold_directory(destination, cancelled)?;
     let mut result = CopyResult::default();
     windows_replace::recover(destination, cancelled, &mut result)?;
+    if move_sources
+        && overwrites.is_empty()
+        && result.defer_move_conflicts(
+            sources,
+            destination,
+            cancelled,
+            windows_replace::transfer_version,
+            windows_replace::merge_version,
+        )
+    {
+        return Ok(result);
+    }
+    // Preserve native renames for local batches on a single fixed drive.
+    let native = move_sources
+        && overwrites.is_empty()
+        && local_drive(destination).is_some_and(|drive| {
+            sources
+                .iter()
+                .all(|source| local_drive(Path::new(source)) == Some(drive))
+        });
+    let mut pending = Vec::new();
     let mut bytes = 0u64;
     let mut last_update = Instant::now();
     progress(0, 0);
@@ -42,78 +61,171 @@ pub fn run(
                 last_update = Instant::now();
             }
         };
-        let outcome = (|| {
+        let outcome = (|| -> io::Result<()> {
             let target = copy_destination(path, destination, move_sources)?;
-            if let Some(expected) = windows_replace::version(&target)? {
-                let output = target.to_string_lossy().into_owned();
-                if overwrites.iter().any(|choice| {
+            let _parent = hold_directory(
+                path.parent()
+                    .ok_or_else(|| io::Error::other("Expected a source folder"))?,
+                cancelled,
+            )?;
+            let output = target.to_string_lossy().into_owned();
+            let expected = windows_replace::transfer_version(&target)?;
+            let mut merge = None;
+            if let Some(token) = &expected {
+                let Some(choice) = overwrites.iter().find(|choice| {
                     choice.source == *source
                         && choice.destination == output
-                        && choice.expected == expected
-                }) {
-                    let cleanup = overwrite(
-                        path,
+                        && choice.expected == *token
+                }) else {
+                    result.conflicts.push(CopyConflict::inspect(
+                        source,
                         &target,
-                        &expected,
-                        move_sources,
+                        token.clone(),
                         cancelled,
-                        &mut report,
-                    );
-                    match cleanup {
-                        Ok(cleanup) => return Ok(Some((target, cleanup))),
-                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-                            if let Some(expected) = windows_replace::version(&target)? {
-                                result.conflicts.push(CopyConflict {
-                                    source: source.clone(),
-                                    destination: output,
-                                    expected,
-                                });
-                                return Ok(None);
-                            }
-                            return Err(error);
-                        }
-                        Err(error) => return Err(error),
+                        windows_replace::merge_version,
+                    )?);
+                    return Ok(());
+                };
+                if windows_replace::transfer_version(path)?.as_ref() == Some(token) {
+                    return Err(io::Error::other("Cannot replace an entry with itself"));
+                }
+                if token.starts_with("tree:") {
+                    if !fs::symlink_metadata(path)?.is_dir()
+                        || path.canonicalize()?.starts_with(target.canonicalize()?)
+                    {
+                        return Err(io::Error::other(
+                            "Cannot merge into the source or a parent of the source",
+                        ));
                     }
+                    merge = Some(choice.merge_choices()?);
                 }
-                result.conflicts.push(CopyConflict {
-                    source: source.clone(),
-                    destination: output,
-                    expected,
-                });
-                return Ok(None);
             }
-            transfer_to(path, &target, move_sources, cancelled, &mut report).map(Some)
+            if native && expected.is_none() {
+                let entry = open_entry(path, DELETE | FILE_READ_ATTRIBUTES)?;
+                if cancelled.load(Ordering::Acquire) {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                match rename_open_without_replace(&entry, &target) {
+                    Ok(()) => {
+                        result.moved_sources.push(source.clone());
+                        result.completed.push(output);
+                        result.changed_destinations.push(target);
+                        return Ok(());
+                    }
+                    Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            let plan = move_sources
+                .then(|| scan_for_move(path, cancelled))
+                .transpose()?;
+            if fs::symlink_metadata(path)?.is_dir() {
+                if expected.is_some() && merge.is_none() {
+                    return Err(io::Error::other("Cannot replace a file with a folder"));
+                }
+                let skipped = copy_folder(
+                    path,
+                    &target,
+                    cancelled,
+                    &mut report,
+                    &mut result.changed_destinations,
+                    merge.as_ref(),
+                )?;
+                if move_sources && skipped {
+                    return Err(io::Error::other("Some merge conflicts were skipped. Copies were kept and move sources retained."));
+                }
+            } else {
+                if let Err(error) =
+                    publish_file(path, &target, expected.as_deref(), cancelled, &mut report)
+                {
+                    if error.kind() == io::ErrorKind::AlreadyExists {
+                        if let Some(expected) = windows_replace::version(&target)? {
+                            result.conflicts.push(CopyConflict {
+                                merge: None,
+                                source: source.clone(),
+                                destination: output,
+                                expected,
+                            });
+                            return Ok(());
+                        }
+                    }
+                    return Err(error);
+                }
+                result.changed_destinations.push(target.clone());
+            }
+            if let Some(plan) = plan {
+                pending.push((source.clone(), target, plan));
+            }
+            result.completed.push(output);
+            Ok(())
         })();
-        match outcome {
-            Ok(Some((path, cleanup))) => {
-                if let Some(message) = cleanup {
-                    result.review_sources.push(source.clone());
-                    result.failures.push(CopyFailure {
-                        source: source.clone(),
-                        message,
-                    });
-                } else if move_sources {
-                    result.moved_sources.push(source.clone());
-                }
-                result.completed.push(path.to_string_lossy().into_owned());
-                result.changed_destinations.push(path);
+        if let Err(error) = outcome {
+            if cancelled.load(Ordering::Acquire) {
+                break;
             }
-            Ok(None) => {}
-            Err(error)
-                if error.kind() == io::ErrorKind::Interrupted
-                    && cancelled.load(Ordering::Acquire) =>
-            {
-                break
-            }
-            Err(error) => result.failures.push(CopyFailure {
+            result.failures.push(CopyFailure {
                 source: source.clone(),
                 message: error.to_string(),
-            }),
+            });
         }
         progress(index + 1, bytes);
     }
+    if !pending.is_empty() {
+        if !cancelled.load(Ordering::Acquire)
+            && pending.len() + result.moved_sources.len() == sources.len()
+        {
+            for (source, _, plan) in &pending {
+                if let Err(error) = plan.verify_destination(destination, cancelled) {
+                    if !cancelled.load(Ordering::Acquire) {
+                        result.failures.push(CopyFailure {
+                            source: source.clone(),
+                            message: error.to_string(),
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+        if pending.len() + result.moved_sources.len() == sources.len()
+            && result.failures.is_empty()
+            && !cancelled.load(Ordering::Acquire)
+        {
+            for (source, target, plan) in pending {
+                if cancelled.load(Ordering::Acquire) {
+                    break;
+                }
+                match finish_move(plan, Path::new(&source), &target, cancelled)? {
+                    None => result.moved_sources.push(source),
+                    Some(message) => {
+                        result.review_sources.push(source.clone());
+                        result.failures.push(CopyFailure { source, message });
+                        break;
+                    }
+                }
+            }
+        } else {
+            result.recovery.push(
+                "Move incomplete. Sources for the copied items were kept. Check both locations before retrying."
+                    .into(),
+            );
+        }
+    }
     result.cancelled = cancelled.load(Ordering::Acquire);
     Ok(result)
+}
+
+fn local_drive(path: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return None;
+    };
+    let root = [letter as u16, ':' as u16, b'\\' as u16, 0];
+    const DRIVE_FIXED: u32 = 3;
+    (unsafe { GetDriveTypeW(root.as_ptr()) } == DRIVE_FIXED).then_some(letter)
 }
 
 fn source_name(source: &Path) -> io::Result<&str> {
@@ -177,115 +289,6 @@ fn path_exists(path: &Path) -> io::Result<bool> {
     }
 }
 
-fn transfer(
-    source: &Path,
-    destination: &Path,
-    move_source: bool,
-    cancelled: &AtomicBool,
-    mut written: impl FnMut(u64),
-) -> io::Result<(PathBuf, Option<String>)> {
-    let name = source_name(source)?;
-    transfer_to(
-        source,
-        &destination.join(name),
-        move_source,
-        cancelled,
-        &mut written,
-    )
-}
-
-fn transfer_to(
-    source: &Path,
-    target: &Path,
-    move_source: bool,
-    cancelled: &AtomicBool,
-    mut written: impl FnMut(u64),
-) -> io::Result<(PathBuf, Option<String>)> {
-    let parent = source
-        .parent()
-        .ok_or_else(|| io::Error::other("Expected a source folder"))?;
-    let _source_parent = hold_directory(parent, cancelled)?;
-    if move_source {
-        let entry = open_entry(source, DELETE | FILE_READ_ATTRIBUTES)?;
-        if cancelled.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
-        }
-        let renamed = rename_open_without_replace(&entry, target);
-        drop(entry);
-        let cleanup = match renamed {
-            Ok(()) => None,
-            Err(error) if error.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {
-                copy_then_remove(source, target, cancelled, &mut written)?
-            }
-            Err(error) => return Err(error),
-        };
-        return Ok((target.to_path_buf(), cleanup));
-    }
-    copy_source(source, target, cancelled, &mut written)?;
-    Ok((target.to_path_buf(), None))
-}
-
-fn overwrite(
-    source: &Path,
-    target: &Path,
-    expected: &str,
-    moving: bool,
-    cancelled: &AtomicBool,
-    written: &mut impl FnMut(u64),
-) -> io::Result<Option<String>> {
-    let parent = source
-        .parent()
-        .ok_or_else(|| io::Error::other("Expected a source folder"))?;
-    let _source = hold_directory(parent, cancelled)?;
-    let plan = moving
-        .then(|| scan_for_move(source, cancelled))
-        .transpose()?;
-    let backup = windows_replace::publish(Some(source), target, expected, cancelled, |incoming| {
-        copy_file(source, incoming, cancelled, written)
-    })?;
-    match plan {
-        Some(plan) => {
-            drop(backup);
-            finish_move(plan, source, target, cancelled)
-        }
-        None => Ok(backup.discard().err().map(|error| {
-            format!(
-                "Copied {} but could not remove the overwrite backup: {error}",
-                target.display()
-            )
-        })),
-    }
-}
-
-fn copy_source(
-    source: &Path,
-    target: &Path,
-    cancelled: &AtomicBool,
-    written: &mut impl FnMut(u64),
-) -> io::Result<()> {
-    let metadata = fs::symlink_metadata(source)?;
-    if metadata.is_dir() {
-        copy_folder(source, target, cancelled, written)
-    } else {
-        copy_file(source, target, cancelled, written)
-    }
-}
-
-fn copy_then_remove(
-    source: &Path,
-    target: &Path,
-    cancelled: &AtomicBool,
-    written: &mut impl FnMut(u64),
-) -> io::Result<Option<String>> {
-    let destination = target
-        .parent()
-        .ok_or_else(|| io::Error::other("Expected a destination folder"))?;
-    let _destination = hold_directory(destination, cancelled)?;
-    let plan = scan_for_move(source, cancelled)?;
-    copy_source(source, target, cancelled, written)?;
-    finish_move(plan, source, target, cancelled)
-}
-
 fn scan_for_move(
     source: &Path,
     cancelled: &AtomicBool,
@@ -333,7 +336,9 @@ fn copy_folder(
     target: &Path,
     cancelled: &AtomicBool,
     mut written: impl FnMut(u64),
-) -> io::Result<()> {
+    changed: &mut Vec<PathBuf>,
+    merge: Option<&crate::copy_result::MergeChoices>,
+) -> io::Result<bool> {
     let destination = target
         .parent()
         .ok_or_else(|| io::Error::other("Expected a destination folder"))?;
@@ -343,71 +348,109 @@ fn copy_folder(
     {
         return Err(io::Error::other("A folder cannot be copied into itself"));
     }
-    let staging = tempfile::Builder::new()
-        .prefix(".sfm-copy-")
-        .tempdir_in(destination)?;
-    let mut remaining = 100_000;
-    copy_folder_contents(
-        source,
-        staging.path(),
+    if merge.is_none() {
+        fs::create_dir(target)?;
+    }
+    changed.push(target.to_owned());
+    let mut state = FolderCopy {
+        root: target,
+        merge,
+        remaining: 100_000,
+        skipped: false,
         cancelled,
-        &mut written,
-        0,
-        &mut remaining,
-    )?;
+        written: &mut written,
+    };
+    state.copy_contents(source, target, 0)?;
     if cancelled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    move_without_replace(staging.path(), target)?;
-    let _ = staging.keep();
-    Ok(())
+    Ok(state.skipped)
 }
 
-fn copy_folder_contents(
-    source: &Path,
-    staging: &Path,
-    cancelled: &AtomicBool,
-    written: &mut impl FnMut(u64),
-    depth: usize,
-    remaining: &mut usize,
-) -> io::Result<()> {
-    if depth >= 128 {
-        return Err(io::Error::other("Folder copy exceeds the depth limit"));
-    }
-    let directory = open_entry(source, FILE_READ_ATTRIBUTES)?;
-    let metadata = directory.metadata()?;
-    if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::other("Expected a folder outside reparse points"));
-    }
-    for child in fs::read_dir(source)? {
-        if cancelled.load(Ordering::Acquire) {
-            return Err(io::ErrorKind::Interrupted.into());
+struct FolderCopy<'a> {
+    root: &'a Path,
+    merge: Option<&'a crate::copy_result::MergeChoices>,
+    remaining: usize,
+    skipped: bool,
+    cancelled: &'a AtomicBool,
+    written: &'a mut dyn FnMut(u64),
+}
+
+impl FolderCopy<'_> {
+    fn copy_contents(&mut self, source: &Path, destination: &Path, depth: usize) -> io::Result<()> {
+        if depth >= 128 {
+            return Err(io::Error::other("Folder copy exceeds the depth limit"));
         }
-        *remaining = remaining
-            .checked_sub(1)
-            .ok_or_else(|| io::Error::other("Folder copy exceeds the entry limit"))?;
-        let child = child?;
-        let name = child.file_name();
-        let name = name
-            .to_str()
-            .ok_or_else(|| io::Error::other("Unsupported entry name"))?;
-        crate::validate_entry_name(name).map_err(io::Error::other)?;
-        let target = staging.join(name);
-        if child.file_type()?.is_dir() {
-            fs::create_dir(&target)?;
-            copy_folder_contents(
-                &child.path(),
-                &target,
-                cancelled,
-                written,
-                depth + 1,
-                remaining,
-            )?;
-        } else {
-            copy_file(&child.path(), &target, cancelled, &mut *written)?;
+        let output = open_entry(destination, FILE_READ_ATTRIBUTES)?;
+        if !output.metadata()?.is_dir()
+            || output.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
+            return Err(io::Error::other("Destination folder changed during copy"));
         }
+        let directory = open_entry(source, FILE_READ_ATTRIBUTES)?;
+        let metadata = directory.metadata()?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::other("Expected a folder outside reparse points"));
+        }
+        for child in fs::read_dir(source)? {
+            if self.cancelled.load(Ordering::Acquire) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
+            self.remaining = self
+                .remaining
+                .checked_sub(1)
+                .ok_or_else(|| io::Error::other("Folder copy exceeds the entry limit"))?;
+            let child = child?;
+            let name = child.file_name();
+            let name = name
+                .to_str()
+                .ok_or_else(|| io::Error::other("Unsupported entry name"))?;
+            crate::validate_entry_name(name).map_err(io::Error::other)?;
+            let target = destination.join(name);
+            let directory = child.file_type()?.is_dir();
+            let mut expected = None;
+            let mut existing_folder = false;
+            if let Some(choices) = self.merge {
+                let relative = target.strip_prefix(self.root).map_err(io::Error::other)?;
+                let token = windows_replace::transfer_version(&target)?;
+                if let Some((approved, replace)) = choices.get(relative) {
+                    if token.as_ref() != Some(approved) {
+                        return Err(io::Error::other("Destination changed during merge"));
+                    }
+                    if !replace {
+                        self.skipped = true;
+                        continue;
+                    }
+                    if directory || approved.starts_with("tree:") {
+                        return Err(io::Error::other("Incompatible folder merge choice"));
+                    }
+                    expected = Some(approved.as_str());
+                } else if let Some(token) = token {
+                    if !directory || !token.starts_with("tree:") {
+                        return Err(io::Error::other(
+                            "New conflict during merge. Review the folder again.",
+                        ));
+                    }
+                    existing_folder = true;
+                }
+            }
+            if directory {
+                if !existing_folder {
+                    fs::create_dir(&target)?;
+                }
+                self.copy_contents(&child.path(), &target, depth + 1)?;
+            } else {
+                publish_file(
+                    &child.path(),
+                    &target,
+                    expected,
+                    self.cancelled,
+                    &mut *self.written,
+                )?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 // The caller holds the source and destination directories until publication.
@@ -417,16 +460,16 @@ pub(crate) fn copy_file(
     cancelled: &AtomicBool,
     mut written: impl FnMut(u64),
 ) -> io::Result<()> {
-    match fs::symlink_metadata(&target) {
-        Ok(_) => {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "The copy destination already exists",
-            ))
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    publish_file(source, target, None, cancelled, &mut written)
+}
+
+fn publish_file(
+    source: &Path,
+    target: &Path,
+    expected: Option<&str>,
+    cancelled: &AtomicBool,
+    mut written: impl FnMut(u64),
+) -> io::Result<()> {
     let mut file = open_entry(source, FILE_GENERIC_READ)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
@@ -457,9 +500,30 @@ pub(crate) fn copy_file(
     if cancelled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
-    staged
-        .persist_noclobber(target)
-        .map_err(|error| error.error)?;
+    file.rewind()?;
+    staged.as_file_mut().rewind()?;
+    if file.metadata()?.len() != metadata.len()
+        || staged.as_file().metadata()?.len() != metadata.len()
+    {
+        return Err(io::Error::other("Copy size changed during transfer"));
+    }
+    crate::delete_worker::compare_bytes(&file, staged.as_file(), metadata.len(), cancelled)?;
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if let Some(token) = expected {
+        if windows_replace::version(target)?.as_deref() != Some(token) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Destination changed during copy",
+            ));
+        }
+        staged.persist(target).map_err(|error| error.error)?;
+    } else {
+        staged
+            .persist_noclobber(target)
+            .map_err(|error| error.error)?;
+    }
     Ok(())
 }
 
@@ -503,13 +567,21 @@ mod tests {
         assert_eq!(fs::read(source.join(relative))?, bytes);
         fs::remove_file(&target)?;
 
-        let interrupted = transfer(&source, destination.path(), true, &cancelled, |_| {
-            cancelled.store(true, Ordering::Release);
-        })
-        .unwrap_err();
-        assert_eq!(interrupted.kind(), io::ErrorKind::Interrupted);
+        let interrupted = run(
+            &sources,
+            destination.path(),
+            &[],
+            true,
+            &cancelled,
+            |count, _| {
+                if count == 1 {
+                    cancelled.store(true, Ordering::Release);
+                }
+            },
+        )?;
+        assert!(interrupted.cancelled);
         assert_eq!(fs::read(source.join(relative))?, bytes);
-        assert_eq!(fs::read_dir(destination.path())?.count(), 0);
+        fs::remove_dir_all(&target)?;
 
         cancelled.store(false, Ordering::Release);
         let moved = run(
@@ -530,6 +602,50 @@ mod tests {
     }
 
     #[test]
+    fn verifies_every_destination_before_removing_any_source() -> io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let destination = root.path().join("out");
+        fs::create_dir(&destination)?;
+        let sources =
+            ["first", "second"].map(|name| root.path().join(name).to_string_lossy().into_owned());
+        fs::write(&sources[0], b"first")?;
+        fs::write(&sources[1], b"second")?;
+        fs::write(destination.join("second"), b"old")?;
+        let flag = AtomicBool::new(false);
+        let review = run(&sources, &destination, &[], true, &flag, |_, _| {})?;
+        assert_eq!(review.deferred_sources, [sources[0].clone()]);
+        assert!(!destination.join("first").exists());
+        let failed = run(
+            &sources,
+            &destination,
+            &review.conflicts,
+            true,
+            &flag,
+            |count, _| {
+                if count == 2 {
+                    fs::write(destination.join("first"), b"other").unwrap();
+                }
+            },
+        )?;
+        assert_eq!(failed.failures.len(), 1);
+        assert!(failed.moved_sources.is_empty());
+        assert_eq!(fs::read(&sources[0])?, b"first");
+        assert_eq!(fs::read(&sources[1])?, b"second");
+        let review = run(&sources, &destination, &[], true, &flag, |_, _| {})?;
+        let moved = run(
+            &sources,
+            &destination,
+            &review.conflicts,
+            true,
+            &flag,
+            |_, _| {},
+        )?;
+        assert_eq!(moved.moved_sources, sources);
+        assert_eq!(fs::read_dir(&destination)?.count(), 2);
+        Ok(())
+    }
+
+    #[test]
     fn staged_move_verifies_and_removes_a_nested_source() -> io::Result<()> {
         let root = tempfile::tempdir()?;
         let source = root.path().join("Source");
@@ -539,10 +655,10 @@ mod tests {
         fs::write(source.join("Nested/report.txt"), b"report")?;
         let target = destination.join("Source");
         let cancelled = AtomicBool::new(false);
-        assert_eq!(
-            copy_then_remove(&source, &target, &cancelled, &mut |_| {})?,
-            None
-        );
+        let plan = scan_for_move(&source, &cancelled)?;
+        copy_folder(&source, &target, &cancelled, |_| {}, &mut Vec::new(), None)?;
+        plan.verify_destination(&destination, &cancelled)?;
+        assert_eq!(finish_move(plan, &source, &target, &cancelled)?, None);
         assert!(!source.exists());
         assert_eq!(fs::read(target.join("Nested/report.txt"))?, b"report");
         Ok(())
@@ -558,11 +674,9 @@ mod tests {
         fs::write(source.with_file_name("source.txt:Extra"), b"extra")?;
         let target = destination.join("source.txt");
         let cancelled = AtomicBool::new(false);
-        let review = copy_then_remove(&source, &target, &cancelled, &mut |_| {})?;
-        assert!(
-            review.is_some(),
-            "named streams must prevent source cleanup"
-        );
+        let plan = scan_for_move(&source, &cancelled)?;
+        copy_file(&source, &target, &cancelled, |_| {})?;
+        assert!(plan.verify_destination(&destination, &cancelled).is_err());
         assert_eq!(
             fs::read(source.with_file_name("source.txt:Extra"))?,
             b"extra"
@@ -595,7 +709,47 @@ mod tests {
         );
         assert_eq!(fs::read(nested.join("Report.txt"))?, b"report");
         let collision = run(&sources, &destination, &[], false, &cancelled, |_, _| {})?;
-        assert_eq!(collision.failures.len(), 1);
+        assert_eq!(collision.conflicts.len(), 1);
+        let mut choices = collision.conflicts;
+        assert_eq!(choices[0].merge.as_ref().unwrap().len(), 1);
+        fs::write(nested.join("Report.txt"), b"incoming")?;
+        fs::write(nested.join("New.txt"), b"new")?;
+        fs::write(destination.join("Source/Nested/Only.txt"), b"only")?;
+        let kept = run(
+            &sources,
+            &destination,
+            &choices,
+            false,
+            &cancelled,
+            |_, _| {},
+        )?;
+        assert_eq!(kept.completed.len(), 1);
+        assert_eq!(
+            fs::read(destination.join("Source/Nested/Report.txt"))?,
+            b"report"
+        );
+        assert_eq!(fs::read(destination.join("Source/Nested/New.txt"))?, b"new");
+        choices = run(&sources, &destination, &[], false, &cancelled, |_, _| {})?.conflicts;
+        for item in choices[0].merge.as_mut().unwrap() {
+            item.replace = true;
+        }
+        let merged = run(
+            &sources,
+            &destination,
+            &choices,
+            false,
+            &cancelled,
+            |_, _| {},
+        )?;
+        assert_eq!(merged.completed.len(), 1);
+        assert_eq!(
+            fs::read(destination.join("Source/Nested/Report.txt"))?,
+            b"incoming"
+        );
+        assert_eq!(
+            fs::read(destination.join("Source/Nested/Only.txt"))?,
+            b"only"
+        );
         assert_eq!(fs::read_dir(destination)?.count(), 1);
         Ok(())
     }
