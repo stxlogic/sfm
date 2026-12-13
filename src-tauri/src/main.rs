@@ -241,6 +241,7 @@ struct FileWindow {
     deletes: Arc<DeleteJobs>,
     searches: Arc<common::search::Searches>,
     folder_size: Mutex<FolderSizeScan>,
+    previews: common::preview_worker::Requests,
     normal_size: Mutex<Option<WindowSize>>,
     #[cfg(target_os = "linux")]
     watch_request: Arc<AtomicU64>,
@@ -1361,18 +1362,25 @@ async fn folder_size(window: WebviewWindow, path: String, id: u64) -> Result<u64
 }
 
 #[tauri::command]
-async fn image_preview(window: WebviewWindow, path: String) -> Result<Option<String>, String> {
+async fn image_preview(
+    window: WebviewWindow,
+    path: String,
+    id: u64,
+) -> Result<Option<String>, String> {
     validate_caller(&window)?;
     validate_local_path(&path)?;
-    let Some(permit) = common::image_preview::PreviewPermit::acquire() else {
-        return Ok(None);
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        let _permit = permit;
-        common::image_preview::read_preview(Path::new(&path))
-    })
-    .await
-    .map_err(|error| format!("Image preview task failed: {error}"))
+    file_window(&window)?
+        .previews
+        .run(id, &path)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn cancel_image_preview(window: WebviewWindow, id: u64) -> Result<(), String> {
+    validate_caller(&window)?;
+    file_window(&window)?.previews.cancel(id);
+    Ok(())
 }
 
 #[derive(Serialize)]
@@ -2899,10 +2907,11 @@ async fn drag_files_out(window: WebviewWindow, paths: Vec<String>) -> Result<(),
     Err("Dragging to other apps is currently available on Linux.".into())
 }
 
+const HOMEPAGE: &str = "https://github.com/stxlogic/sfm";
+
 #[tauri::command]
 async fn open_project_homepage(window: WebviewWindow) -> Result<(), String> {
     validate_caller(&window)?;
-    const HOMEPAGE: &str = "https://github.com/michael-vanderford/sfm";
     #[cfg(target_os = "linux")]
     {
         gio::AppInfo::launch_default_for_uri(HOMEPAGE, None::<&gio::AppLaunchContext>)
@@ -2952,7 +2961,7 @@ async fn list_recent(window: WebviewWindow) -> Result<common::libfs::Progressive
             .map_err(|error| error.to_string())?
     }
     #[cfg(not(any(target_os = "linux", windows)))]
-    Err("Recent is currently available on Linux".into())
+    Err("Recent is unavailable on this platform".into())
 }
 
 #[tauri::command]
@@ -2967,10 +2976,24 @@ async fn load_recent_entry(
             .await
             .map_err(|error| error.to_string())?
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        validate_filesystem_location(&uri)?;
+        static RECENT_READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
+        filesystem::read_with_timeout(
+            &RECENT_READS,
+            "load remote Recent entry",
+            uri,
+            std::time::Duration::from_secs(5),
+            |path| Ok(common::windows_shell::deferred_entry(path)),
+        )
+        .await
+        .map_err(|error| error.to_string())
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = uri;
-        Err("Recent is currently available on Linux".into())
+        Err("Recent is unavailable on this platform".into())
     }
 }
 
@@ -3008,6 +3031,10 @@ async fn list_dashboard(
             seen.extend(listing.entries.iter().map(|entry| entry.path.to_owned()));
             for path in workspace_paths {
                 if !seen.insert(path.clone()) {
+                    continue;
+                }
+                #[cfg(windows)]
+                if common::windows_shell::defer_remote(&mut listing, &path) {
                     continue;
                 }
                 match common::libfs::get_file(Path::new(&path)) {
@@ -3569,6 +3596,7 @@ fn file_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
             }
         }
         tauri::WindowEvent::Destroyed => {
+            state.previews.clear();
             registry.windows.lock().unwrap().remove(window.label());
             if let Some((_, flag)) = &state.folder_size.lock().unwrap().active {
                 flag.store(true, Ordering::Release);
@@ -3586,6 +3614,12 @@ fn file_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
  * The main entry point for the Tauri application.
  */
 fn main() {
+    if std::env::args_os().nth(1).as_deref()
+        == Some(std::ffi::OsStr::new(common::preview_worker::ARG))
+    {
+        let _ = common::preview_worker::serve();
+        return;
+    }
     #[cfg(target_os = "linux")]
     {
         // Match the desktop launcher when the binary is run directly.
@@ -3641,6 +3675,7 @@ fn main() {
             load_config,
             save_config,
             image_preview,
+            cancel_image_preview,
             home_directory,
             user_places,
             list_devices,
@@ -3828,6 +3863,15 @@ mod security_tests {
         assert!(flag.load(Ordering::Acquire));
         assert!(other_flag.load(Ordering::Acquire));
         assert!(jobs.close_requested.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn project_homepage_matches_about_and_stays_outside_the_webview() {
+        let page = include_str!("../../frontend/renderer/index.html");
+        assert!(page.contains(&format!(r#"id="project-homepage" href="{}""#, super::HOMEPAGE)));
+        let url = Url::parse(super::HOMEPAGE).unwrap();
+        assert_eq!(url.as_str(), "https://github.com/stxlogic/sfm");
+        assert!(!is_trusted_navigation(&url, None));
     }
 
     #[test]

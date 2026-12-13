@@ -14,6 +14,8 @@ pub mod libfs;
 pub mod operation_queue;
 
 pub mod image_preview;
+mod preview_cache;
+pub mod preview_worker;
 #[cfg(target_os = "linux")]
 mod video_preview;
 pub mod search;

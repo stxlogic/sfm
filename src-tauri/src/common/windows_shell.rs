@@ -1,4 +1,4 @@
-use super::libfs::{get_file, ProgressiveListing};
+use super::libfs::{get_file, DeferredEntry, FileEntry, ProgressiveListing};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use std::collections::HashSet;
 use std::ffi::OsString;
@@ -45,26 +45,66 @@ pub(crate) fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-pub(crate) fn fixed_drive(path: &Path) -> bool {
+fn drive_type(path: &Path) -> Option<u32> {
     if !path.is_absolute() {
-        return false;
+        return None;
     }
-    let Some(Component::Prefix(prefix)) = path.components().next() else {
-        return false;
+    let Component::Prefix(prefix) = path.components().next()? else {
+        return None;
     };
     let drive = match prefix.kind() {
         Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => drive,
-        _ => return false,
+        _ => return None,
     };
     let root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    Some(unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) })
+}
+
+pub(crate) fn fixed_drive(path: &Path) -> bool {
     const DRIVE_FIXED: u32 = 3;
-    unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) == DRIVE_FIXED }
+    drive_type(path) == Some(DRIVE_FIXED)
+}
+
+fn remote_target(path: &Path) -> bool {
+    const DRIVE_REMOTE: u32 = 4;
+    crate::windows_paths::validate_filesystem_path(path).is_ok()
+        && (!crate::windows_paths::is_drive_path(path) || drive_type(path) == Some(DRIVE_REMOTE))
+}
+
+pub fn defer_remote(listing: &mut ProgressiveListing, path: &str) -> bool {
+    if !remote_target(Path::new(path)) {
+        return false;
+    }
+    if !listing
+        .deferred
+        .iter()
+        .any(|item| item.path.eq_ignore_ascii_case(path))
+    {
+        listing.deferred.push(DeferredEntry {
+            uri: path.to_owned(),
+            path: path.to_owned(),
+        });
+    }
+    true
+}
+
+pub fn deferred_entry(path: &str) -> Option<FileEntry> {
+    let path = Path::new(path);
+    if !remote_target(path) {
+        return None;
+    }
+    let _held = hold_entry(path)?;
+    get_file(path).ok()
 }
 
 fn hold_local_entry(path: &Path) -> Option<(Vec<File>, File)> {
     if !fixed_drive(path) {
         return None;
     }
+    hold_entry(path)
+}
+
+fn hold_entry(path: &Path) -> Option<(Vec<File>, File)> {
     crate::validate_entry_name(path.file_name()?.to_str()?).ok()?;
     let parents =
         crate::windows_paths::hold_directory(path.parent()?, &AtomicBool::new(false)).ok()?;
@@ -133,7 +173,13 @@ fn read_recent(folder: &Path) -> std::io::Result<ProgressiveListing> {
         let Some(target) = shortcut_target(&link).ok().flatten() else {
             continue;
         };
-        let key = target.to_string_lossy().to_lowercase();
+        let Some(path) = target.to_str() else {
+            continue;
+        };
+        if defer_remote(&mut listing, path) {
+            continue;
+        }
+        let key = path.to_lowercase();
         if seen.contains(&key) {
             continue;
         }
@@ -375,6 +421,23 @@ mod tests {
         };
         unsafe { data.QueryGetData(&format).ok()? };
         Ok(())
+    }
+
+    #[test]
+    fn recent_defers_unc_without_opening_the_target() {
+        let mut listing = ProgressiveListing::default();
+        let path = r"\\offline.invalid\share\Report.txt";
+        assert!(defer_remote(&mut listing, path));
+        assert!(defer_remote(&mut listing, &path.to_lowercase()));
+        assert!(!defer_remote(&mut listing, r"\\offline.invalid\pipe\test"));
+        assert!(!defer_remote(
+            &mut listing,
+            r"\\offline.invalid\share\..\test"
+        ));
+        assert!(!defer_remote(&mut listing, "relative"));
+        assert_eq!(listing.deferred.len(), 1);
+        assert_eq!(listing.deferred[0].uri, path);
+        assert!(listing.entries.is_empty());
     }
 
     #[test]

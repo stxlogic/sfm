@@ -7,6 +7,7 @@ fn main() {
         "load_config",
         "save_config",
         "image_preview",
+        "cancel_image_preview",
         "home_directory",
         "user_places",
         "list_devices",

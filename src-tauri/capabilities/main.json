@@ -14,6 +14,7 @@
     "allow-load-config",
     "allow-save-config",
     "allow-image-preview",
+    "allow-cancel-image-preview",
     "allow-home-directory",
     "allow-user-places",
     "allow-list-devices",

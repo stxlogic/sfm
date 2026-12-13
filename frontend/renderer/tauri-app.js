@@ -532,14 +532,14 @@ function loadNativeIcon(wrap, { args }) {
     });
 }
 
-function refreshNativeIcons() {
+function refreshNativeIcons(root = document) {
     nativeIconGeneration++;
     nativeIconCache.clear();
     for (const request of nativeIconQueue.splice(0)) {
         request.targets.clear();
         request.resolve(null);
     }
-    for (const wrap of document.querySelectorAll('.tauri-icon-wrap')) {
+    for (const wrap of root.querySelectorAll('.tauri-icon-wrap')) {
         const request = nativeIconTargets.get(wrap);
         const icon = wrap.querySelector('.tauri-entry-icon');
         if (!request || !icon || icon.classList.contains('tauri-image-preview')) continue;
@@ -557,14 +557,51 @@ const previewQueue = [];
 const previewTargets = new WeakMap();
 let previewCacheBytes = 0;
 let previewActive = 0;
+let previewId = 0;
+let pruneTimer;
+const pendingPreview = new WeakMap();
 const previewObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
-    for (const observed of entries) {
-        if (!observed.isIntersecting) continue;
-        previewObserver.unobserve(observed.target);
-        const entry = previewTargets.get(observed.target);
-        if (entry) loadImagePreview(observed.target, entry);
+    for (const { target, isIntersecting } of entries) {
+        const entry = previewTargets.get(target);
+        if (isIntersecting && entry && target.isConnected) loadImagePreview(target, entry);
+        else detachPreview(target);
     }
 }, { root: main, rootMargin: '100px' }) : null;
+
+function detachPreview(target) {
+    if (pendingPreview.get(target)?.targets.delete(target)) schedulePreviewPrune();
+}
+
+function unobservePreview(target) {
+    previewObserver?.unobserve(target);
+    detachPreview(target);
+}
+
+function disconnectPreviews() {
+    previewObserver?.disconnect();
+    schedulePreviewPrune();
+}
+
+function schedulePreviewPrune() {
+    // A grid/list switch can immediately reuse the same in-flight request.
+    if (pruneTimer || !previewRequests.size) return;
+    pruneTimer = setTimeout(() => {
+        pruneTimer = null;
+        for (const request of previewRequests.values()) {
+            for (const target of request.targets) {
+                if (!target.isConnected) request.targets.delete(target);
+            }
+            if (request.targets.size) continue;
+            previewRequests.delete(request.key);
+            if (request.id) {
+                request.controller.abort();
+                void invoke('cancel_image_preview', { id: request.id }).catch(() => {});
+            } else {
+                previewQueue.splice(previewQueue.indexOf(request), 1);
+            }
+        }
+    }, 80);
+}
 
 function cachePreview(key, source) {
     if (previewCache.has(key)) {
@@ -580,7 +617,8 @@ function cachePreview(key, source) {
     }
 }
 
-function decodePreview(source) {
+function decodePreview(source, signal) {
+    if (signal.aborted) return null;
     if (typeof source !== 'string' || source.length > 1_500_000
         || !/^data:image\/(?:png|svg\+xml);base64,[A-Za-z0-9+/]+={0,2}$/.test(source)) return Promise.resolve(null);
     return new Promise(resolve => {
@@ -593,6 +631,7 @@ function decodePreview(source) {
             resolve(value);
         };
         const timer = setTimeout(() => finish(null), 5000);
+        signal.addEventListener('abort', () => finish(null), { once: true });
         image.onload = () => finish(source);
         image.onerror = () => finish(null);
         image.src = source;
@@ -604,55 +643,59 @@ function drainImagePreviews() {
         const request = previewQueue.shift();
         if (![...request.targets].some(target => target.isConnected)) {
             previewRequests.delete(request.key);
-            request.resolve(null);
             continue;
         }
         previewActive++;
-        invoke('image_preview', { path: request.path }).then(decodePreview, () => null).then(source => {
-            cachePreview(request.key, source);
-            request.resolve(source);
-        }).finally(() => {
-            previewRequests.delete(request.key);
-            request.targets.clear();
-            previewActive--;
-            drainImagePreviews();
-        });
+        request.id = ++previewId;
+        request.controller = new AbortController();
+        const { signal } = request.controller;
+        invoke('image_preview', { path: request.path, id: request.id })
+            .then(source => decodePreview(source, signal), () => null)
+            .then(source => {
+                if (signal.aborted) return;
+                cachePreview(request.key, source);
+                for (const target of request.targets) showPreview(target, source);
+            }).finally(() => {
+                if (previewRequests.get(request.key) === request) previewRequests.delete(request.key);
+                request.targets.clear();
+                previewActive--;
+                drainImagePreviews();
+            });
     }
 }
 
 function loadImagePreview(wrap, entry) {
-    // Each fresh directory listing gets a new identity; refresh retries failures
-    // and same-size edits even when filesystem timestamps have coarse precision.
     const key = JSON.stringify([entry.path, entry.previewGeneration, entry.size, entry.mtime]);
-    let promise;
     if (previewCache.has(key)) {
         const source = previewCache.get(key);
         cachePreview(key, source);
-        promise = Promise.resolve(source);
-    } else {
-        let request = previewRequests.get(key);
-        if (!request) {
-            if (previewQueue.length >= 128) return;
-            request = { key, path: entry.path, targets: new Set() };
-            request.promise = new Promise(resolve => { request.resolve = resolve; });
-            previewRequests.set(key, request);
-            previewQueue.push(request);
-        }
-        request.targets.add(wrap);
-        promise = request.promise;
-        drainImagePreviews();
+        showPreview(wrap, source);
+        return;
     }
-    promise.then(source => {
-        if (!source || !wrap.isConnected) return;
-        const image = new Image();
-        image.className = 'tauri-entry-icon tauri-image-preview';
-        image.alt = '';
-        image.decoding = 'async';
-        image.onload = () => {
-            if (wrap.isConnected) wrap.querySelector('.tauri-entry-icon')?.replaceWith(image);
-        };
-        image.src = source;
-    });
+    let request = previewRequests.get(key);
+    if (!request) {
+        if (previewQueue.length >= 128) return;
+        request = { key, path: entry.path, targets: new Set() };
+        previewRequests.set(key, request);
+        previewQueue.push(request);
+    }
+    pendingPreview.set(wrap, request);
+    request.targets.add(wrap);
+    drainImagePreviews();
+}
+
+function showPreview(wrap, source) {
+    previewObserver?.unobserve(wrap);
+    pendingPreview.delete(wrap);
+    if (!source || !wrap.isConnected) return;
+    const image = new Image();
+    image.className = 'tauri-entry-icon tauri-image-preview';
+    image.alt = '';
+    image.decoding = 'async';
+    image.onload = () => {
+        if (wrap.isConnected) wrap.querySelector('.tauri-entry-icon')?.replaceWith(image);
+    };
+    image.src = source;
 }
 
 let previewGeneration = 0;
@@ -2935,7 +2978,7 @@ function renderVirtualRows(reusableCards = new Map()) {
         }
         if (wanted.has(index)) continue;
         const icon = card.querySelector('.tauri-icon-wrap');
-        previewObserver?.unobserve(icon);
+        unobservePreview(icon);
         nativeIconObserver?.unobserve(icon);
         unobserveFolderSizeCard(card);
         card.remove();
@@ -2996,11 +3039,21 @@ function navigateVirtualView(tab, event) {
     renderVirtualRows();
 }
 
+const providerVideoTypes = new Map([
+    ['mp4', 'video/mp4'], ['mov', 'video/quicktime'], ['webm', 'video/webm'],
+    ['mkv', 'video/x-matroska'], ['avi', 'video/x-msvideo']
+]);
+
 function makeFileIcon(entry, workspaceShortcut = false) {
     const wrap = document.createElement('span');
     wrap.className = 'tauri-icon-wrap';
     wrap.setAttribute('aria-hidden', 'true');
-    const type = typeof entry.contentType === 'string' ? entry.contentType.toLowerCase() : '';
+    let type = typeof entry.contentType === 'string' ? entry.contentType.toLowerCase() : '';
+    // Provider listings may omit MIME data. Infer only the icon, without opening the URL.
+    if (!entry.isDirectory && (!type || type === 'application/octet-stream') && providerURL(entry.path)) {
+        const extension = entry.name?.match(/\.([a-z0-9]+)$/i)?.[1].toLowerCase();
+        type = providerVideoTypes.get(extension) || type;
+    }
     let icon;
     if (entry.isDirectory || type.startsWith('image/') || !type || type === 'application/octet-stream') {
         icon = document.createElement('img');
@@ -3716,7 +3769,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     if (tab.path === PROPERTIES_LOCATION && tab.propertiesView) {
         if (main.firstElementChild !== tab.propertiesView) {
             nativeIconObserver?.disconnect();
-            previewObserver?.disconnect();
+            disconnectPreviews();
             disconnectFolderSizeCards();
             main.replaceChildren(tab.propertiesView);
             main.scrollTop = tab.scrollTop;
@@ -3731,7 +3784,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     if (tab.path === NETWORK_LOCATION && tab.status === 'ready') {
         if (main.firstElementChild !== networkView) {
             nativeIconObserver?.disconnect();
-            previewObserver?.disconnect();
+            disconnectPreviews();
             disconnectFolderSizeCards();
             renderNetworkShares();
             main.replaceChildren(networkView);
@@ -3754,7 +3807,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
         settingsView.querySelector('.tauri-list-columns').hidden = viewMode !== 'list';
         if (main.firstElementChild !== settingsView) {
             nativeIconObserver?.disconnect();
-            previewObserver?.disconnect();
+            disconnectPreviews();
             disconnectFolderSizeCards();
             main.replaceChildren(settingsView);
             main.scrollTop = tab.scrollTop;
@@ -3769,7 +3822,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
         virtualView = savedView.virtualView;
         if (main.lastElementChild !== savedView.element) {
             nativeIconObserver?.disconnect();
-            previewObserver?.disconnect();
+            disconnectPreviews();
             disconnectFolderSizeCards();
             main.replaceChildren(savedView.element);
             for (const wrap of main.querySelectorAll('.tauri-icon-wrap')) {
@@ -3790,7 +3843,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     }
     if (!reuseEntries) {
         nativeIconObserver?.disconnect();
-        previewObserver?.disconnect();
+        disconnectPreviews();
         disconnectFolderSizeCards();
     }
     tab.renderedView = null;
@@ -3964,7 +4017,7 @@ function renderActiveTab({ reuseEntries, preserveStatus = false, keepFileMenu = 
     for (const card of oldCards) {
         if (card.isConnected) continue;
         const icon = card.querySelector('.tauri-icon-wrap');
-        previewObserver?.unobserve(icon);
+        unobservePreview(icon);
         nativeIconObserver?.unobserve(icon);
         unobserveFolderSizeCard(card);
     }
@@ -4303,7 +4356,7 @@ function renderDashboardWorkspace() {
     dashboardWorkspace.className = `tauri-dashboard-shortcuts ${viewMode === 'grid' ? 'grid_view grid3' : 'list_view'}`;
     for (const card of dashboardWorkspace.querySelectorAll('.tauri-workspace-card')) {
         const icon = card.querySelector('.tauri-icon-wrap');
-        previewObserver?.unobserve(icon);
+        unobservePreview(icon);
         nativeIconObserver?.unobserve(icon);
         unobserveFolderSizeCard(card);
     }
@@ -4452,6 +4505,8 @@ async function refreshDirectory() {
     const hadFileFocus = main.contains(document.activeElement) && document.activeElement.matches('.tauri-entry');
     rememberView();
     if (hadFileFocus) main.focus({ preventScroll: true });
+    // The directory reload rebuilds its cards. Only sidebar icons need reobserving.
+    refreshNativeIcons(sidebar);
     await loadDirectory(tab, path, { addHistory: false });
     if (hadFileFocus && activeTab() === tab && ownsRequest(tab, path, requestId) && document.activeElement === main) {
         const card = [...main.querySelectorAll('.tauri-entry')].find(item => item.dataset.path === tab.focusedPath);
@@ -5046,7 +5101,7 @@ async function start() {
     try {
         if (nativeConfig) {
             void watchSystemTheme().catch(() => {});
-            window.sfmBridge.onIconThemeChanged(refreshNativeIcons)
+            window.sfmBridge.onIconThemeChanged(() => refreshNativeIcons())
                 .then(unlisten => { stopWatchingIconTheme = unlisten; }).catch(() => {});
         }
         homePath = await invoke('home_directory');
@@ -5869,9 +5924,11 @@ const networkProfilesKey = 'sfm.network.profiles';
 function readNetworkProfiles() {
     try {
         const profiles = JSON.parse(configValue(networkProfilesKey) ?? '{}');
-        return new Map(Array.isArray(profiles)
+        const entries = Array.isArray(profiles)
             ? profiles.map(address => [address, false])
-            : Object.entries(profiles));
+            : Object.entries(profiles);
+        return new Map(entries.filter(([address, reconnect]) =>
+            typeof reconnect === 'boolean' && providerURL(address)));
     } catch {
         return new Map();
     }
@@ -6291,7 +6348,7 @@ networkForm.addEventListener('submit', async event => {
     let address;
     try {
         const uri = new URL(/^[a-z][a-z\d+.-]*:\/\//i.test(server) ? server : `${networkProtocol.value}://${server}`);
-        if (windowsNetwork() && uri.protocol !== 'smb:') throw new Error();
+        if (!savedNetworkEndpoint(uri.href)) throw new Error();
         if (uri.protocol === 'nfs:') uri.username = '';
         else if (username && !networkUsername.disabled) uri.username = encodeURIComponent(username);
         address = uri.href;
@@ -6307,8 +6364,8 @@ networkForm.addEventListener('submit', async event => {
     status.textContent = 'Connecting…';
     try {
         const password = ['nfs:', 'sftp:'].includes(new URL(address).protocol) ? '' : networkPassword.value;
-        const path = await invoke('connect_network', { address, ...(password && { password }) });
         networkPassword.value = '';
+        const path = await invoke('connect_network', { address, ...(password && { password }) });
         status.dataset.state = 'success';
         status.textContent = validBrowsePath(path) ? 'Connected.' : 'Connected. A browseable location is unavailable.';
         scheduleDeviceRefresh();

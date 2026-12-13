@@ -126,9 +126,36 @@ async function smoke() {
             }), { command, args });
             const transfer = args => runJob('start_copy', args);
 
+            const previewPath = path.join(fixture, 'Templates', 'Preview.png');
+            await fs.copyFile(path.join(__dirname, '../frontend/renderer/icons/file.png'), previewPath);
+            const thumbnail = id => invoke('image_preview', { path: previewPath, id });
+            const firstPreview = await thumbnail(900001);
+            assert.match(firstPreview, /^data:image\/png;base64,/);
+            assert.equal(await thumbnail(900002), firstPreview);
+            await fs.writeFile(previewPath, 'invalid PNG');
+            assert.equal(await thumbnail(900003), null);
+            await fs.unlink(previewPath);
+
+            const svgPath = path.join(fixture, 'Templates', 'Preview.svg');
+            const drawing = '<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>';
+            await fs.writeFile(svgPath, drawing);
+            assert.equal(await invoke('image_preview', { path: svgPath, id: 900004 }),
+                'data:image/svg+xml;base64,' + Buffer.from(drawing).toString('base64'));
+            await fs.writeFile(svgPath, '<svg>' + '<g/>'.repeat(4096) + '</svg>');
+            assert.equal(await invoke('image_preview', { path: svgPath, id: 900005 }), null);
+            await fs.unlink(svgPath);
+
             const listing = await invoke('list_directory', { path: fixture });
             assert(listing.entries.some(entry => entry.name === 'Hello Windows.txt'));
             assert.equal(await invoke('recent_supported'), true);
+            const remote = '\\\\offline.invalid\\share\\Report.txt';
+            const local = path.join(fixture, 'Hello Windows.txt');
+            const dashboard = await invoke('list_dashboard', {
+                workspacePaths: [remote, local, remote.toLowerCase()]
+            });
+            assert(dashboard.entries.some(entry => entry.path === local));
+            assert.deepEqual(dashboard.deferred.filter(item => item.path.toLowerCase() === remote.toLowerCase()),
+                [{ path: remote, uri: remote }]);
             const created = await invoke('create_folder', { parent: fixture });
             assert((await fs.stat(created.path)).isDirectory());
             const renamed = await invoke('rename_entry', {

@@ -151,18 +151,19 @@ pub async fn read<T: Send + 'static>(
     path: String,
     work: impl FnOnce(&str) -> Result<T, FsError> + Send + 'static,
 ) -> Result<T, FsError> {
-    read_with_timeout(operation, path, Duration::from_secs(20), work).await
+    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
+    read_with_timeout(&READS, operation, path, Duration::from_secs(20), work).await
 }
 
-async fn read_with_timeout<T: Send + 'static>(
+pub(crate) async fn read_with_timeout<T: Send + 'static>(
+    reads: &'static tokio::sync::Semaphore,
     operation: &'static str,
     path: String,
     timeout: Duration,
     work: impl FnOnce(&str) -> Result<T, FsError> + Send + 'static,
 ) -> Result<T, FsError> {
     // A timed-out syscall may still be blocked. Its permit stays with the worker.
-    static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
-    let permit = READS.try_acquire().map_err(|_| {
+    let permit = reads.try_acquire().map_err(|_| {
         FsError::new(
             FsErrorCode::Busy,
             operation,
@@ -198,7 +199,9 @@ mod tests {
     #[test]
     fn blocked_read_returns_a_status_error_before_the_worker_finishes() {
         let (release, wait) = std::sync::mpsc::channel();
+        static READS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
         let result = tauri::async_runtime::block_on(read_with_timeout(
+            &READS,
             "list folder",
             "/blocked".into(),
             Duration::from_millis(10),
@@ -207,7 +210,11 @@ mod tests {
                 Ok(())
             },
         ));
+        assert_eq!(READS.available_permits(), 0);
+        let local =
+            tauri::async_runtime::block_on(read("list folder", "/local".into(), |_| Ok(42)));
         release.send(()).unwrap();
+        assert_eq!(local.unwrap(), 42);
         let error = result.unwrap_err();
         assert_eq!(error.code, FsErrorCode::TimedOut);
         assert!(error.message.contains("/blocked"));

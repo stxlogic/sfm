@@ -1118,6 +1118,49 @@ test('Dashboard combines files and folders in the standard listing', async ({ pa
     await expect(stats).toHaveCount(0);
 });
 
+test('Windows Recent and Dashboard show local files first and ignore stale remote replies', async ({ page }) => {
+    await page.addInitScript(() => {
+        const home = 'C:\\Users\\Test';
+        window.pendingRecent = [];
+        window.__TAURI__ = { core: { invoke: async (command, args) => {
+            if (command === 'home_directory') return home;
+            if (command === 'filesystem_root') return 'C:\\';
+            if (command === 'user_places' || command === 'list_devices') return [];
+            if (command === 'recent_supported') return true;
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            if (command === 'list_recent' || command === 'list_dashboard') {
+                const paths = ['\\\\server\\share\\Remote.txt', 'Z:\\Late.txt', 'Z:\\Missing.txt'];
+                return {
+                    entries: [{ name: 'Local.txt', path: home + '\\Local.txt' }], failures: [],
+                    deferred: paths.map(path => ({ path, uri: path }))
+                };
+            }
+            if (command === 'load_recent_entry') {
+                if (args.uri.endsWith('Missing.txt')) return null;
+                return new Promise(resolve => window.pendingRecent.push(() => resolve({
+                    name: args.uri.split('\\').pop(), path: args.uri
+                })));
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const files = page.locator('.tauri-directory .tauri-entry-name');
+    for (const view of ['Recent', 'Dashboard']) {
+        await page.getByRole('button', { name: view, exact: true }).click();
+        await expect.poll(() => page.evaluate(() => window.pendingRecent.length)).toBe(2);
+        await expect(files).toHaveText(['Local.txt']);
+        await files.first().click();
+        await page.evaluate(() => window.pendingRecent.shift()());
+        await expect(files).toHaveText(['Local.txt', 'Remote.txt']);
+        await expect(page.locator('.tauri-directory .highlight_select')).toHaveCount(1);
+        await page.getByRole('button', { name: 'Back', exact: true }).click();
+        await expect(files).toHaveCount(0);
+        await page.evaluate(() => window.pendingRecent.shift()());
+        await expect(files).toHaveCount(0);
+    }
+});
+
 test('Recent uses the shared view, grouping, and filter controls', async ({ page }) => {
     await page.addInitScript(() => {
         window.recentOpened = [];
@@ -1378,7 +1421,7 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
                 : [];
             if (command === 'connect_network') {
                 window.connections.push(args);
-                if (args.address.startsWith('sftp:')) throw new Error('Server unavailable');
+                if (args.address.startsWith('sftp:') || args.address === 'smb://test/offline') throw new Error('Server unavailable');
                 window.mountedShare = true;
                 return path;
             }
@@ -1445,12 +1488,22 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await expect(connectionStatus).toHaveText('Could not connect: Server unavailable');
     await network.getByLabel('Connection Type').selectOption('smb');
     await network.getByLabel('Username (optional)').clear();
+    await network.getByLabel('Server Address').fill('smb://user:secret@test/docs');
+    await network.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(connectionStatus).toHaveText('Enter a valid server address and username.');
+    await network.getByLabel('Server Address').fill('smb://test/offline');
+    await network.getByLabel('Password (optional)').fill('temporary-password');
+    await network.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(connectionStatus).toHaveText('Could not connect: Server unavailable');
+    await expect(network.getByLabel('Password (optional)')).toBeEmpty();
+    expect(await page.evaluate(() => localStorage.getItem('sfm.network.profiles'))).toBeNull();
     await network.getByLabel('Server Address').fill('smb://test/docs');
     await network.getByLabel('Password (optional)').fill('fixture-password');
     await network.getByRole('button', { name: 'Connect', exact: true }).click();
     await expect(connectionStatus).toHaveText('Connected.');
     expect(await page.evaluate(() => window.connections)).toEqual([
         { address: 'sftp://test%40example.org@test:2222/folder' },
+        { address: 'smb://test/offline', password: 'temporary-password' },
         { address: 'smb://test/docs', password: 'fixture-password' }
     ]);
     await expect(network.getByLabel('Password (optional)')).toBeEmpty();
@@ -2752,13 +2805,14 @@ test('native Workspace drops create shortcuts using real entry types without cop
     ]);
 });
 
-test('directory watches share a snapshot, preserve cards, and ignore a stale listing after navigation', async ({ page }) => {
-    await page.addInitScript(() => {
+async function directoryWatchFixture(page, provider = '/home/test') {
+    await page.addInitScript(provider => {
         const callbacks = new Map();
         let watcher;
         window.watchRequests = [];
         window.watchedListingCalls = [];
         window.watchedNames = ['Alpha', 'Beta', 'Keep'];
+        localStorage.setItem('sfm.view.sort', 'name:asc');
         window.notifyDirectory = (path, renames = []) => callbacks.get(watcher)({
             event: 'directory-changed', payload: { path, renames }, id: watcher
         });
@@ -2769,12 +2823,14 @@ test('directory watches share a snapshot, preserve cards, and ignore a stale lis
                 watcher = args.handler;
                 return watcher;
             }
+            if (command === 'resolve_mounted_location') return args.address;
             if (command === 'watch_directories') window.watchRequests.push(args.paths);
             if (command === 'list_directory') {
                 window.watchedListingCalls.push(args.path);
-                const names = args.path === '/home/test' ? window.watchedNames : ['Elsewhere'];
+                const names = args.path === provider ? window.watchedNames : args.path === '/home/test' ? ['Alpha', 'Beta', 'Keep'] : ['Elsewhere'];
                 const listing = { entries: names.map(name => ({ name, path: `${args.path}/${name}` })), failures: [] };
-                if (args.path === '/home/test' && window.delayWatch) {
+                if (window.partial) listing.failures.push({ path: args.path, message: 'Interrupted enumeration' });
+                if (args.path === provider && window.delayWatch) {
                     return new Promise(resolve => { window.releaseWatch = () => resolve(listing); });
                 }
                 return listing;
@@ -2786,10 +2842,67 @@ test('directory watches share a snapshot, preserve cards, and ignore a stale lis
             callbacks.set(id, callback);
             return id;
         };
-    });
+    }, provider);
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     await expect(page.locator('.tauri-entry')).toHaveCount(3);
     await expect.poll(() => page.evaluate(() => window.watchRequests.at(-1))).toEqual(['/home/test']);
+}
+
+for (const [provider, paired] of [['dav://server/docs', true], ['smb://server/share', false]]) {
+    test(`provider watches share updates across tabs for ${provider}`, async ({ page }) => {
+        await directoryWatchFixture(page, provider);
+        await page.keyboard.press('Control+t');
+        await page.keyboard.press('Control+l');
+        const location = page.getByRole('combobox', { name: 'Location', exact: true });
+        await location.fill(provider);
+        await location.press('Enter');
+        const names = page.locator('.tauri-entry-name');
+        await expect(names).toHaveText(['Alpha', 'Beta', 'Keep']);
+        await expect.poll(() => page.evaluate(() => window.watchRequests.at(-1))).toEqual(['/home/test', provider]);
+        const card = name => page.getByRole('button', { name, exact: true });
+        await card('Keep').click();
+        await page.keyboard.press('Control+t');
+        await expect(page.getByRole('tab')).toHaveCount(3);
+        await card('Alpha').click();
+
+        const refresh = async (entries, { partial = false, rename = false, repeat = false } = {}) => {
+            const reads = await page.evaluate(({ provider, entries, paired, partial, rename, repeat }) => {
+                const before = window.watchedListingCalls.length;
+                window.watchedNames = entries;
+                window.partial = partial;
+                const pairs = rename && paired ? [[provider + '/Alpha', provider + '/Gamma']] : [];
+                window.notifyDirectory(provider, pairs);
+                if (repeat) {
+                    window.notifyDirectory(provider, pairs);
+                    window.notifyDirectory(provider, pairs);
+                }
+                return before;
+            }, { provider, entries, paired, partial, rename, repeat });
+            expect(await page.evaluate(start => window.watchedListingCalls.slice(start), reads))
+                .toEqual(repeat ? [provider, provider] : [provider]);
+        };
+
+        await refresh(['Alpha', 'Beta', 'Keep', 'New'], { repeat: true });
+        await expect(names).toHaveText(['Alpha', 'Beta', 'Keep', 'New']);
+        await refresh(['Beta', 'Gamma', 'Keep', 'New'], { rename: true });
+        await expect(names).toHaveText(['Beta', 'Gamma', 'Keep', 'New']);
+        await expect(card('Gamma')).toHaveAttribute('aria-pressed', String(paired));
+        if (paired) await expect(card('Gamma')).toBeFocused();
+        await refresh(['Gamma'], { partial: true });
+        await expect(names).toHaveText(['Beta', 'Gamma', 'Keep', 'New']);
+        await refresh(['Gamma', 'Keep', 'New'], { repeat: true });
+        await expect(names).toHaveText(['Gamma', 'Keep', 'New']);
+        await page.keyboard.press('Control+Shift+Tab');
+        await expect(names).toHaveText(['Gamma', 'Keep', 'New']);
+        await expect(card('Keep')).toHaveAttribute('aria-pressed', 'true');
+        await expect(card('Gamma')).toHaveAttribute('aria-pressed', 'false');
+        await page.keyboard.press('Control+Shift+Tab');
+        await expect(names).toHaveText(['Alpha', 'Beta', 'Keep']);
+    });
+}
+
+test('directory watches share a snapshot, preserve cards, and ignore a stale listing after navigation', async ({ page }) => {
+    await directoryWatchFixture(page);
     await page.keyboard.press('Control+t');
     await expect(page.getByRole('tab')).toHaveCount(2);
     await expect(page.locator('.tauri-entry')).toHaveCount(3);
@@ -4413,12 +4526,23 @@ async function keyboardFixture(page, delayFolderSizes = false) {
         window.opens = []; window.listCalls = []; window.copiedSources = [];
         window.folderSizeCalls = [];
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'image_preview') {
+                (window.videoRequests ??= []).push(args.path);
+                return null;
+            }
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
             if (command === 'user_places') return [];
             if (command === 'delete_supported' || command === 'copy_supported') return true;
             if (command === 'list_directory') {
                 window.listCalls.push(args.path);
+                if (args.path === 'dav://server/videos') return { entries: [
+                    { name: 'Movie.MP4', isWritable: false, isSymlink: true },
+                    { name: 'Film.mkv', contentType: 'application/octet-stream' },
+                    { name: 'Other.mov' }, { name: 'Show.avi' }, { name: 'Clip.webm' },
+                    { name: 'Stream', contentType: 'video/mp4' },
+                    { name: 'Notes.mp4', contentType: 'text/plain' }
+                ].map(entry => ({ ...entry, path: args.path + '/' + entry.name })), failures: [] };
                 if (args.path === 'dav://server/share') return { entries: [
                     { name: 'Nested folder', path: 'dav://server/share/Nested%20folder', isDirectory: true }
                 ], failures: [] };
@@ -5527,6 +5651,7 @@ test('About uses Tauri package data literally and handles unavailable version in
     const homepage = dialog.getByRole('link', { name: 'Project Homepage' });
     await page.keyboard.press('Tab');
     await expect(homepage).toBeFocused();
+    await expect(homepage).toHaveAttribute('href', 'https://github.com/stxlogic/sfm');
     await page.keyboard.press('Enter');
     await expect.poll(() => page.evaluate(() => window.homepageOpens)).toBe(1);
     await page.evaluate(() => { window.failHomepage = true; });
@@ -5548,7 +5673,7 @@ const previewPng = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAIAAAABACAYAAA
 async function previewFixture(page, { count = 0, delayed = false, video = false } = {}) {
     const svg = 'data:image/svg+xml;base64,' + Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40" onload="window.svgExecuted=true"><rect width="80" height="40" fill="orange"/><script>window.svgExecuted=true</script><image href="https://preview-invalid.example/leak"/></svg>`).toString('base64');
     await page.addInitScript(({ png, svg, count, delayed, video }) => {
-        window.previewCalls = []; window.previewPending = []; window.previewBusy = 0; window.previewPeak = 0;
+        window.previewCalls = []; window.previewPending = []; window.previewCancelled = []; window.previewBusy = 0; window.previewPeak = 0;
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
             if (command === 'filesystem_root') return '/';
@@ -5569,10 +5694,18 @@ async function previewFixture(page, { count = 0, delayed = false, video = false 
             if (command === 'system_file_icon' && video && args.contentType === 'video/mp4') {
                 return new Promise(resolve => { window.finishVideoIcon = () => resolve(png); });
             }
+            if (command === 'cancel_image_preview') {
+                window.previewCancelled.push(args.id);
+                window.previewPending.find(resolve => resolve.id === args.id)?.();
+                return;
+            }
             if (command === 'image_preview') {
                 window.previewCalls.push(args.path);
                 window.previewPeak = Math.max(window.previewPeak, ++window.previewBusy);
-                if (delayed) await new Promise(resolve => window.previewPending.push(resolve));
+                if (delayed) await new Promise(resolve => {
+                    resolve.id = args.id;
+                    window.previewPending.push(resolve);
+                });
                 window.previewBusy--;
                 if (args.path.endsWith('Broken.mkv')) return null;
                 if (args.path.endsWith('Vector.svg')) return svg;
@@ -5584,8 +5717,28 @@ async function previewFixture(page, { count = 0, delayed = false, video = false 
         } } };
     }, { png: previewPng, svg, count, delayed, video });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
-    await expect(page.locator('.tauri-entry')).toHaveCount(count || (video ? 8 : 6));
+    if (count > 1000) await expect(page.locator('.tauri-entry').first()).toBeVisible();
+    else await expect(page.locator('.tauri-entry')).toHaveCount(count || (video ? 8 : 6));
 }
+
+test('provider video URLs keep video icons and emblems without requesting thumbnails', async ({ page }) => {
+    await keyboardFixture(page);
+    await page.keyboard.press('Control+l');
+    const location = page.getByRole('combobox', { name: 'Location', exact: true });
+    await location.fill('dav://server/videos');
+    await location.press('Enter');
+    const movie = page.locator('.tauri-entry').filter({ hasText: 'Movie.MP4' });
+    await movie.click();
+    for (const mode of ['List View', 'Grid View']) {
+        await page.getByRole('button', { name: mode, exact: true }).click();
+        await expect(page.locator('.tauri-entry .bi-file-earmark-play')).toHaveCount(6);
+        await expect(movie.locator('.tauri-icon-emblem')).toHaveCount(2);
+        await expect(movie).toHaveAttribute('aria-pressed', 'true');
+        await expect(page.locator('.tauri-entry .bi-file-earmark-text')).toHaveCount(1);
+        expect(await movie.locator('.tauri-icon-wrap').evaluate(node => previewTargets.has(node))).toBe(false);
+    }
+    expect(await page.evaluate(() => (window.videoRequests || []).filter(path => path.startsWith('dav://')))).toEqual([]);
+});
 
 test('video thumbnails share grid and list previews and keep the fallback for invalid videos', async ({ page }) => {
     await previewFixture(page, { video: true });
@@ -5643,12 +5796,85 @@ test('preview requests stay bounded, skip offscreen files and ignore replies aft
     await page.locator('.location').fill('/home/test/elsewhere');
     await page.locator('.location').press('Enter');
     await expect(page.locator('.tauri-entry')).toHaveCount(0);
-    await page.evaluate(() => window.previewPending.splice(0).forEach(resolve => resolve()));
+    await expect.poll(() => page.evaluate(() => window.previewCancelled.length)).toBe(4);
     await expect.poll(() => page.evaluate(() => previewActive)).toBe(0);
+    expect(await page.evaluate(() => [previewRequests.size, previewQueue.length, previewCacheBytes])).toEqual([0, 0, 0]);
     await expect(page.locator('.tauri-image-preview')).toHaveCount(0);
     expect(await page.evaluate(() => window.previewCalls.length)).toBe(4);
     expect(await page.evaluate(() => previewCacheBytes)).toBeLessThanOrEqual(12 * 1024 * 1024);
     expect(await page.evaluate(() => previewCache.size)).toBeLessThanOrEqual(128);
+});
+
+test('virtual grid and list retain usable image fallbacks and emblems after failed previews', async ({ page }) => {
+    const external = [];
+    await page.route('https://preview-invalid.example/**', route => {
+        external.push(route.request().url());
+        return route.abort();
+    });
+    await page.addInitScript(png => {
+        const names = ['A.png', 'B.tif', 'C.svg', 'D.png', 'E.png', 'F.svg', 'G.svg'];
+        const entries = Array.from({ length: 1500 }, (_, i) => {
+            const name = names[i] || `Other-${i}.txt`;
+            return { name, path: '/home/test/' + name, contentType: names[i] ? 'image/' + name.split('.')[1] : 'text/plain',
+                isWritable: i !== 0, isSymlink: i === 0 };
+        });
+        window.__TAURI__ = { core: { invoke: async (command, args) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'user_places') return [];
+            if (command === 'list_directory') return { entries, failures: [] };
+            if (command === 'image_preview') {
+                if (args.path.endsWith('A.png')) return 'data:image/png;base64,Y29ycnVwdA==';
+                if (args.path.endsWith('C.svg')) return 'data:image/svg+xml;base64,' + btoa('<svg>');
+                if (args.path.endsWith('D.png')) return 'data:image/png;base64,' + 'A'.repeat(1500000);
+                if (args.path.endsWith('E.png')) return png;
+                if (args.path.endsWith('F.svg')) {
+                    const drawing = `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="32">
+                        <script>window.svgExecuted=true</script><image href="https://preview-invalid.example/leak"/>
+                        ${'<rect width="64" height="32" fill="blue"/>'.repeat(512)}</svg>`;
+                    return 'data:image/svg+xml;base64,' + btoa(drawing);
+                }
+                if (args.path.endsWith('G.svg')) return 'data:image/svg+xml;base64,' + 'A'.repeat(1500000);
+            }
+            return null;
+        } } };
+    }, previewPng);
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const card = name => page.locator(`.tauri-virtual-rows [data-path="/home/test/${name}"]`);
+    await card('A.png').click();
+    for (const mode of ['List View', 'Grid View']) {
+        await page.getByRole('button', { name: mode, exact: true }).click();
+        const vector = card('F.svg').locator('img.tauri-image-preview');
+        await expect(vector).toBeVisible();
+        await expect.poll(() => vector.evaluate(img => img.naturalWidth)).toBe(64);
+        await expect(card('E.png').locator('.tauri-image-preview')).toBeVisible();
+        await expect.poll(() => page.evaluate(() => previewRequests.size)).toBe(0);
+        for (const name of ['A.png', 'B.tif', 'C.svg', 'D.png', 'G.svg']) {
+            await expect(card(name).locator('.tauri-entry-icon')).toHaveAttribute('src', 'icons/image-generic.svg');
+        }
+        await expect(card('A.png').locator('.tauri-icon-emblem')).toHaveCount(2);
+        await expect(card('A.png')).toHaveAttribute('aria-pressed', 'true');
+    }
+    expect(await page.evaluate(() => window.svgExecuted)).toBeUndefined();
+    expect(external).toEqual([]);
+});
+
+test('virtual preview work follows rapid scrolling without painting obsolete replies', async ({ page }) => {
+    await page.setViewportSize({ width: 760, height: 520 });
+    await previewFixture(page, { count: 5000, delayed: true });
+    await expect.poll(() => page.evaluate(() => window.previewBusy)).toBe(4);
+    for (const fraction of [1, 0.25, 0.75, 0.5, 0]) {
+        const calls = await page.evaluate(() => window.previewCalls.length);
+        await page.locator('.main').evaluate((node, end) => { node.scrollTop = end * node.scrollHeight; }, fraction);
+        await expect.poll(() => page.evaluate(() => window.previewCalls.length)).toBeGreaterThan(calls);
+        expect(await page.evaluate(() => previewQueue.length)).toBeLessThanOrEqual(128);
+        expect(await page.evaluate(() => previewRequests.size)).toBeLessThanOrEqual(132);
+        await expect(page.locator('.tauri-image-preview')).toHaveCount(0);
+    }
+    expect(await page.evaluate(() => window.previewPeak)).toBe(4);
+    await page.evaluate(() => window.previewPending.splice(0).forEach(resolve => resolve()));
+    await expect(page.locator('.tauri-image-preview').first()).toBeVisible();
+    expect(await page.evaluate(() => previewCacheBytes)).toBeLessThanOrEqual(12 * 1024 * 1024);
 });
 
 test('archive actions select formats, preserve unrelated actions, and patch the listing', async ({ page }) => {
@@ -5841,13 +6067,13 @@ test('Windows Shell icons are cached by extension and used in grid and list', as
             if (command === 'user_places') return [];
             if (command === 'list_directory') return {
                 entries: [
-                    { name: 'Alpha.TXT' }, { name: 'Beta.txt' }, { name: 'Gamma.log' },
+                    { name: 'Alpha.TXT', isSymlink: !window.updatedIcon, isWritable: !!window.updatedIcon }, { name: 'Beta.txt' }, { name: 'Gamma.log' },
                     { name: 'Folder', isDirectory: true }, { name: 'Unknown.custom' }
                 ].map(entry => ({ ...entry, path: directory + '\\' + entry.name })), failures: []
             };
             if (command === 'system_file_icon') {
                 window.iconCalls.push(args);
-                return args.extension === 'custom' ? null : icon;
+                return args.extension === 'custom' ? null : (window.updatedIcon || icon);
             }
             throw new Error(`Unexpected command: ${command}`);
         } } };
@@ -5863,6 +6089,19 @@ test('Windows Shell icons are cached by extension and used in grid and list', as
     await page.getByRole('button', { name: 'List View' }).click();
     await expect(fileIcon('Alpha.TXT')).toHaveAttribute('src', icon);
     expect(await page.evaluate(() => window.iconCalls.filter(args => args.extension === 'txt').length)).toBe(1);
+    const alpha = page.locator('.tauri-entry').filter({ hasText: 'Alpha.TXT' });
+    await expect(alpha.locator('.tauri-icon-symlink')).toBeVisible();
+    await expect(alpha.locator('.tauri-icon-readonly')).toBeVisible();
+    await page.evaluate(icon => { window.updatedIcon = icon; }, previewPng);
+    await page.keyboard.press('F5');
+    await expect(fileIcon('Alpha.TXT')).toHaveAttribute('src', previewPng);
+    await expect(fileIcon('Beta.txt')).toHaveAttribute('src', previewPng);
+    await expect(alpha.locator('.tauri-icon-emblem')).toHaveCount(0);
+    await expect(alpha).toHaveAccessibleName('Alpha.TXT');
+    expect(await page.evaluate(() => window.iconCalls.filter(args => args.extension === 'txt').length)).toBe(2);
+    await page.getByRole('button', { name: 'Grid View' }).click();
+    await expect(fileIcon('Alpha.TXT')).toHaveAttribute('src', previewPng);
+    await expect(alpha.locator('.tauri-icon-emblem')).toHaveCount(0);
 });
 
 test('Windows Network browses an entered server and opens an SMB UNC share', async ({ page }) => {

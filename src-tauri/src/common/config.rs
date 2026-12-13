@@ -11,10 +11,19 @@ pub type NetworkProfiles = BTreeMap<String, bool>;
 
 pub fn network_profiles(value: &str) -> serde_json::Result<NetworkProfiles> {
     serde_json::from_str(value).or_else(|_| {
-        serde_json::from_str::<Vec<String>>(value)
-            .map(|addresses| addresses.into_iter().map(|address| (address, false)).collect())
+        serde_json::from_str::<Vec<String>>(value).map(|addresses| {
+            addresses
+                .into_iter()
+                .map(|address| (address, false))
+                .collect()
+        })
     })
 }
+
+fn valid_profile(address: &str) -> bool {
+    crate::parse_network_location(address).is_ok_and(|url| url.scheme() != "mtp")
+}
+
 const MAX_BYTES: usize = 8 * 1024 * 1024;
 const FIRST_RUN_VIEW_DEFAULTS: &[(&str, &str)] = &[
     ("sfm.view.groupBy", "Date Modified"),
@@ -59,7 +68,8 @@ fn valid(key: &str, value: &str) -> bool {
             serde_json::from_str::<serde_json::Value>(value).is_ok_and(|value| value.is_array())
         }
         "sfm.deviceLabels" => serde_json::from_str::<BTreeMap<String, String>>(value).is_ok(),
-        "sfm.network.profiles" => network_profiles(value).is_ok(),
+        "sfm.network.profiles" => network_profiles(value)
+            .is_ok_and(|profiles| profiles.keys().all(|address| valid_profile(address))),
         "sfm.view.showTabToolbar"
         | "sfm.view.showRemoteFolderSizes"
         | "sfm.view.ctrlWheelResizeIcons"
@@ -78,8 +88,29 @@ fn read(path: &Path) -> io::Result<Values> {
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("Settings file is too large"));
     }
-    let document: BTreeMap<String, serde_json::Value> =
+    let mut document: BTreeMap<String, serde_json::Value> =
         serde_json::from_slice(&bytes).map_err(io::Error::other)?;
+    // Older builds validated the JSON shape only. Repair mixed profiles even
+    // after first-run import, preserving unrelated settings in the document.
+    if let Some(stored) = document.get_mut("sfm.network.profiles") {
+        let mut profiles = stored
+            .as_str()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_else(|| stored.clone());
+        match &mut profiles {
+            serde_json::Value::Object(map) => {
+                map.retain(|address, flag| flag.is_boolean() && valid_profile(address))
+            }
+            serde_json::Value::Array(list) => {
+                list.retain(|item| item.as_str().is_some_and(valid_profile))
+            }
+            _ => profiles = serde_json::json!({}),
+        }
+        if profiles != *stored {
+            *stored = profiles;
+            write_document(path, &document)?;
+        }
+    }
     Ok(document
         .into_iter()
         .filter_map(|(key, value)| {
@@ -107,10 +138,14 @@ fn write(path: &Path, values: &Values) -> io::Result<()> {
                 }
                 _ => serde_json::Value::String(value.clone()),
             };
-            (key, stored)
+            (key.clone(), stored)
         })
         .collect();
-    let bytes = serde_json::to_vec_pretty(&document)?;
+    write_document(path, &document)
+}
+
+fn write_document(path: &Path, document: &BTreeMap<String, serde_json::Value>) -> io::Result<()> {
+    let bytes = serde_json::to_vec_pretty(document)?;
     if bytes.len() > MAX_BYTES {
         return Err(io::Error::other("Settings file is too large"));
     }
@@ -335,6 +370,49 @@ pub fn read_electron(directory: &Path) -> (Values, Option<(u32, u32)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_profiles_reject_credentials_and_clean_existing_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let config = Config::default();
+        let key = "sfm.network.profiles";
+        config.load(&path, Values::new(), |_| Ok(())).unwrap();
+        let safe = "sftp://user%40example.org@host:2222/docs";
+        let valid = serde_json::json!({safe: true}).to_string();
+        config.save(&path, key.into(), valid.clone()).unwrap();
+        assert_eq!(read(&path).unwrap()[key], valid);
+        for profiles in [
+            r#"{"smb://user:secret@host/share":true}"#,
+            r#"["ftp://host/path?password=secret"]"#,
+            r#"{"sftp://host":{"password":"secret"}}"#,
+            r#"["https://host/path"]"#,
+        ] {
+            assert!(config.save(&path, key.into(), profiles.into()).is_err());
+            assert_eq!(read(&path).unwrap()[key], valid);
+        }
+        for profiles in [
+            serde_json::json!({safe: true, "smb://user:secret@host/share": false, "ftp://host": {"password":"secret"}}),
+            serde_json::json!([safe, "dav://host/share#secret"]),
+        ] {
+            let original = serde_json::json!({"sfm.import.electron":"true", "sfm.view.theme":"dark", (key):profiles});
+            fs::write(&path, original.to_string()).unwrap();
+            let loaded = config
+                .load(&path, Values::new(), |_| panic!("already imported"))
+                .unwrap();
+            assert_eq!(loaded["sfm.view.theme"], "dark");
+            let saved = network_profiles(&loaded[key]).unwrap();
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[safe], profiles.is_object());
+            let clean = fs::read_to_string(&path).unwrap();
+            assert!(!clean.contains("secret"));
+            assert!(clean.contains(safe));
+            assert!(config
+                .save(&path, key.into(), r#"["smb://u:secret@host/share"]"#.into())
+                .is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), clean);
+        }
+    }
 
     #[test]
     fn imports_supported_electron_settings_once_without_writing_the_source() {

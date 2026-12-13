@@ -11,7 +11,22 @@ const PREVIEW_TIMEOUT: Duration = Duration::from_secs(5);
 pub(super) fn frame(file: File) -> Option<Vec<u8>> {
     // Pass an already checked, seekable file descriptor. Limit demuxers and
     // protocols so a playlist or external media reference cannot open another file.
-    let mut child = Command::new(FFMPEG)
+    use std::os::unix::process::CommandExt;
+    let mut command = Command::new(FFMPEG);
+    // A cancelled thumbnail kills the worker while FFmpeg may still be reading.
+    let parent = std::process::id();
+    unsafe {
+        command.pre_exec(move || {
+            if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if libc::getppid() as u32 != parent {
+                return Err(io::Error::from_raw_os_error(libc::ECANCELED));
+            }
+            Ok(())
+        });
+    }
+    let mut child = command
         .args([
             "-nostdin",
             "-hide_banner",

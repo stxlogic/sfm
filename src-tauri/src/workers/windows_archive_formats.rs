@@ -9,7 +9,10 @@ struct CheckedRead<'a, R> {
 
 impl<R: Read> Read for CheckedRead<'_, R> {
     fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
-        check_cancelled(self.cancelled)?;
+        // io::copy retries Interrupted, but a cancelled job cannot resume.
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err(io::Error::other("Archive operation cancelled"));
+        }
         self.input.read(bytes)
     }
 }
@@ -255,7 +258,8 @@ fn extract_tar(
                         if kind.is_pax_global_extensions() || extended_name.is_some() {
                             return Err(io::Error::other("Invalid extended TAR name"));
                         }
-                        extended_name = Some(extension.value().map_err(io::Error::other)?.to_owned());
+                        extended_name =
+                            Some(extension.value().map_err(io::Error::other)?.to_owned());
                     }
                 }
             }
@@ -292,6 +296,7 @@ fn extract_tar(
         }
         output.entry(name, kind.is_dir(), &mut entry)?;
         progress(output.entries, output.bytes, 0, 0);
+        check_cancelled(output.cancelled)?;
     }
     if extended_name.is_some() {
         return Err(io::Error::other("TAR entry is missing"));
@@ -328,9 +333,35 @@ fn extract_7z(
 }
 
 #[cfg(test)]
+#[path = "archive_samples.rs"]
+mod archive_samples;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::STANDARD, Engine};
+
+    #[test]
+    fn cancelled_archive_reader_returns_a_non_retryable_error() {
+        let cancelled = AtomicBool::new(false);
+        let mut reader = CheckedRead {
+            input: &b"abc"[..],
+            cancelled: &cancelled,
+        };
+        let mut byte = [0];
+        reader.read_exact(&mut byte).unwrap();
+        assert_eq!(byte, [b'a']);
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(
+            reader.read(&mut byte).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(
+            io::copy(&mut reader, &mut io::sink()).unwrap_err().kind(),
+            io::ErrorKind::Other
+        );
+        assert_eq!(reader.input, b"bc");
+    }
 
     #[test]
     fn extra_formats_extract_bounded_files() -> io::Result<()> {
@@ -367,6 +398,52 @@ mod tests {
                 b"keep"
             );
             assert_eq!(fs::read(target.join(member))?, b"fixture\n", "{name}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn independent_tar_samples_preserve_output_on_cancel_and_publication_race() -> io::Result<()> {
+        for (name, bytes) in archive_samples::tar_samples() {
+            let root = tempfile::tempdir()?;
+            let source = root.path().join(name);
+            fs::write(&source, &bytes)?;
+            let previous = extract_other(
+                &source,
+                root.path(),
+                &AtomicBool::new(false),
+                |_, _, _, _| {},
+            )?;
+            let member = previous.join("nested/report.txt");
+            assert_eq!(fs::read(&member)?, b"fixture\n");
+            fs::write(&member, b"keep")?;
+            let target = root.path().join("bundle (1)");
+            for cancel in [true, false] {
+                let flag = AtomicBool::new(false);
+                let mut staged = false;
+                let result = extract_other(&source, root.path(), &flag, |_, _, _, _| {
+                    staged = true;
+                    if cancel {
+                        flag.store(true, Ordering::Release);
+                    } else {
+                        fs::write(&target, b"other writer").unwrap();
+                    }
+                });
+                assert!(staged);
+                let error = result.unwrap_err();
+                if cancel {
+                    assert_eq!(error.kind(), io::ErrorKind::Interrupted);
+                    assert!(!target.exists());
+                } else {
+                    assert_eq!(fs::read(&target)?, b"other writer");
+                }
+                assert_eq!(fs::read(&member)?, b"keep");
+                assert_eq!(fs::read(&source)?, bytes);
+                assert_eq!(
+                    fs::read_dir(root.path())?.count(),
+                    if cancel { 2 } else { 3 }
+                );
+            }
         }
         Ok(())
     }

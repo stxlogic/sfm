@@ -88,3 +88,18 @@ xvfb-run -a -s '-screen 0 1280x900x24' dbus-run-session -- \
 The script alternates launch order, waits three seconds after resizing the visible window, then samples idle and scrolling for six seconds each. During scrolling it injects four wheel steps every quarter second and reverses direction after each batch of six. For each phase it outputs average CPU, median and peak PSS, and the maximum number of sampled processes. Take the median of the three trial values for each app and metric to reproduce the summary.
 
 CPU comes from user and system ticks in `/proc/<pid>/stat`. Memory comes from PSS in `/proc/<pid>/smaps_rollup`, which apportions shared pages. Totals cover the app's process group, including SFM's WebKit helpers. The X server and separately launched desktop services are outside the measurement. The benchmark uses virtual X11, so results can differ on a normal Wayland desktop. The script records window titles when windows first appear. Nautilus may still show “Loading…” at that point. The settle time precedes the timed phases.
+
+## Media preview benchmark
+
+On December 13, 2026, the Linux debug build at `58a9bc7` and the updated two-worker build each ran three times under XWayland. A temporary version of the Wayland runner used SFM alone, the debug executable, and 1,000 PNGs in place of text files. The fixture used a 1024 × 768 blue-to-red gradient with a distinct four-byte big-endian index appended to each file. Each build started with an empty cache and retained it between launches. Other profile directories were fresh for each launch. Output size, compositor, settling time, sampling and wheel input followed the Wayland procedure above.
+
+| Metric | Baseline | Updated |
+| --- | ---: | ---: |
+| First scroll CPU, % of one core | 61.33 | 62.31 |
+| Second scroll CPU | 60.77 | 42.55 |
+| Third scroll CPU | 70.47 | 43.38 |
+| Median idle PSS, MiB | 228.1 | 219.7 |
+| Median scrolling PSS, MiB | 244.6 | 255.5 |
+| Highest scrolling PSS, MiB | 256.1 | 274.7 |
+
+The updated build created 86 cache entries over the visible and prefetched portion of the folder. The median scrolling CPU fell 29.3% across all three launches. The first launch showed no CPU saving. The process group includes decoder helpers, which raised median scrolling memory by 10.9 MiB. This fixture measures repeat scrolling over small, easily compressed images. Large photographs, videos and network reads may behave differently. See [all six samples](media-preview-results.jsonl).

@@ -818,6 +818,10 @@ fn unpack(
 }
 
 #[cfg(test)]
+#[path = "archive_samples.rs"]
+mod archive_samples;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1321,6 +1325,53 @@ mod tests {
         let error = extract_fixture(&root, &archive).unwrap_err();
         assert!(error.contains("Invalid gzip stream"), "{error}");
         assert!(!root.path.join("bad").exists());
+    }
+
+    #[test]
+    fn independent_tar_samples_preserve_output_on_cancel_and_publication_race() {
+        for (name, bytes) in archive_samples::tar_samples() {
+            let root = fixture();
+            let source = root.path.join(name);
+            fs::write(&source, &bytes).unwrap();
+            let previous = extract_fixture(&root, &source).unwrap();
+            let member = previous.join("nested/report.txt");
+            assert_eq!(fs::read(&member).unwrap(), b"fixture\n");
+            fs::write(&member, b"keep").unwrap();
+            let sources = paths(&source);
+            let mode = ArchiveMode::Extract;
+            let target = destination(mode, &sources, &root.path).unwrap();
+            assert_eq!(target, root.path.join("bundle (1)"));
+            for cancel in [true, false] {
+                let flag = AtomicBool::new(false);
+                let mut finalizing = false;
+                let result = run(mode, &sources, &root.path, &target, &[], &flag, |event| {
+                    if matches!(event, ArchiveProgress::Finalizing { .. }) {
+                        finalizing = true;
+                        if cancel {
+                            flag.store(true, Ordering::Release);
+                        } else {
+                            fs::write(&target, b"other writer").unwrap();
+                        }
+                    }
+                });
+                assert!(finalizing);
+                if cancel {
+                    assert_eq!(result.err().as_deref(), Some("Archive operation cancelled"));
+                    assert!(!target.exists());
+                } else {
+                    let outcome = result.unwrap();
+                    assert!(outcome.changed_destinations.is_empty());
+                    assert!(!outcome.failures.is_empty() || !outcome.conflicts.is_empty());
+                    assert_eq!(fs::read(&target).unwrap(), b"other writer");
+                }
+                assert_eq!(fs::read(&member).unwrap(), b"keep");
+                assert_eq!(fs::read(&source).unwrap(), bytes);
+                assert_eq!(
+                    fs::read_dir(&root.path).unwrap().count(),
+                    if cancel { 2 } else { 3 }
+                );
+            }
+        }
     }
 
     #[test]

@@ -241,3 +241,26 @@ fn rename_paths(
     };
     Some((child(from)?, child(to?)?))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_rename_pairs_preserve_escaped_names_and_exclude_other_folders() {
+        let path = "dav://example.invalid/docs";
+        let directory = gio::File::for_uri(path);
+        let from = directory.child("Before #1.txt");
+        let to = directory.child("After 1.txt");
+        assert_eq!(
+            rename_paths(path, &directory, &from, Some(&to)),
+            Some((
+                format!("{path}/Before%20%231.txt"),
+                format!("{path}/After%201.txt")
+            ))
+        );
+        let elsewhere = directory.child("nested").child("After 1.txt");
+        assert!(rename_paths(path, &directory, &from, Some(&elsewhere)).is_none());
+        assert!(rename_paths(path, &directory, &from, None).is_none());
+    }
+}
