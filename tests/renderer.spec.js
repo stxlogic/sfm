@@ -332,6 +332,61 @@ test('Move to Trash and Undo restore the listing without permanent deletion', as
     expect(await page.evaluate(() => window.trashCalls)).toEqual([['/home/test/Alpha'], ['/home/test/Alpha'], []]);
 });
 
+async function windowsPropertyFixture(page) {
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'platform', { value: 'Win32' });
+        const entry = { name: 'Alpha', path: 'C:\\Alpha', size: 2 };
+        window.operations = [];
+        window.__TAURI__ = { core: { invoke: async (command, args) => {
+            if (command === 'home_directory' || command === 'filesystem_root') return 'C:\\';
+            if (command === 'user_places') return [];
+            if (command === 'delete_supported') return true;
+            if (command === 'list_directory') return { entries: [entry], failures: [] };
+            if (command === 'entry_properties') return {
+                ...entry, windowsAccess: { read: true, write: Boolean(window.granted), delete: false }
+            };
+            if (command === 'edit_windows_permissions') {
+                window.operations.push(args.path);
+                if (window.operations.length === 1) throw new Error('Access denied');
+                window.granted = true;
+            }
+            if (command === 'start_delete') window.operations.push('permanent');
+            if (command === 'trash_action') {
+                window.operations.push(args.paths);
+                return { completed: [entry.path], errors: [], canUndo: !args.undo };
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    await page.locator('.tauri-entry').click();
+}
+
+test('Windows Recycle Bin and Undo restore a drive-root card without permanent deletion', async ({ page }) => {
+    await windowsPropertyFixture(page);
+    await page.keyboard.press('Delete');
+    await page.getByRole('button', { name: 'Move to Recycle Bin', exact: true }).click();
+    await expect(page.locator('.tauri-entry')).toHaveCount(0);
+    await page.keyboard.press('Control+z');
+    await expect(page.locator('.tauri-entry-name')).toHaveText('Alpha');
+    expect(await page.evaluate(() => window.operations)).toEqual([['C:\\Alpha'], []]);
+});
+
+test('Windows permission editor retains denied access and refreshes after a successful edit', async ({ page }) => {
+    await windowsPropertyFixture(page);
+    await page.locator('.tauri-properties').click();
+    const edit = page.getByRole('button', { name: 'Edit permissions…' });
+    const write = page.getByText('Write for current user', { exact: true }).locator('+ dd');
+    await expect(write).toHaveText('No');
+    await edit.click();
+    await expect(page.getByText('Access denied', { exact: true })).toBeVisible();
+    await expect(write).toHaveText('No');
+    await edit.click();
+    await expect(write).toHaveText('Yes');
+    await expect(edit).toBeEnabled();
+    expect(await page.evaluate(() => window.operations)).toEqual(['C:\\Alpha', 'C:\\Alpha']);
+});
+
 test('delete requires confirmation and removes completed cards in place', async ({ page }) => {
     await page.addInitScript(() => {
         window.deleteCalls = [];
@@ -376,47 +431,63 @@ test('delete requires confirmation and removes completed cards in place', async 
     expect(await page.evaluate(() => window.deleteCalls)).toEqual([{ parent: '/home/test', names: ['Alpha'] }]);
 });
 
-test('delete progress can be cancelled and retains unfinished entries', async ({ page }) => {
-    await page.clock.install();
-    await page.addInitScript(() => {
-        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
-            if (command === 'home_directory') return '/home/test';
-            if (command === 'filesystem_root') return '/';
-            if (command === 'user_places') return [];
-            if (command === 'delete_supported') return true;
-            if (command === 'list_directory') return { entries: [
-                { name: 'Alpha', path: '/home/test/Alpha', mtime: 10 },
-                { name: 'Beta', path: '/home/test/Beta', mtime: 20 }
-            ], failures: [] };
-            if (command === 'start_delete') {
-                window.deleteProgress = args.progress;
-                args.progress.onmessage({ phase: 'deleting', removed: 1, total: 2 });
-                return '42';
-            }
-            if (command === 'cancel_delete') {
-                if (args.id !== '42') throw new Error('Wrong operation');
-                window.deleteProgress.onmessage({ phase: 'finished', result: { completed: ['Alpha'], failures: [], cancelled: true, removed: 1, total: 2 } });
-                return;
-            }
-            throw new Error(`Unexpected command: ${command}`);
-        } } };
+for (const outcome of ['cancellation', 'partial failure', 'partial failure with filter focused']) {
+    test(`delete retains selection and focus after ${outcome}`, async ({ page }) => {
+        await page.clock.install();
+        await page.addInitScript(() => {
+            window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+                if (command === 'home_directory') return '/home/test';
+                if (command === 'filesystem_root') return '/';
+                if (command === 'user_places') return [];
+                if (command === 'delete_supported') return true;
+                if (command === 'list_directory') return { entries: [
+                    { name: 'Alpha', path: '/home/test/Alpha', mtime: 10 },
+                    { name: 'Beta', path: '/home/test/Beta', mtime: 20 }
+                ], failures: [] };
+                if (command === 'start_delete') {
+                    window.deleteProgress = args.progress;
+                    args.progress.onmessage({ phase: 'deleting', removed: 1, total: 2 });
+                    return '42';
+                }
+                if (command === 'cancel_delete') {
+                    if (args.id !== '42') throw new Error('Wrong operation');
+                    window.deleteProgress.onmessage({ phase: 'finished', result: { completed: ['Alpha'], failures: [], cancelled: true, removed: 1, total: 2 } });
+                    return;
+                }
+                throw new Error(`Unexpected command: ${command}`);
+            } } };
+        });
+        await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+        await expect(page.locator('.tauri-entry')).toHaveCount(2);
+        await page.keyboard.press('Control+a');
+        await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
+        await page.getByRole('button', { name: 'Delete', exact: true }).click();
+        await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+        await expect(page.locator('.progress_status')).toHaveText('Deleting: 1 of 2');
+        const filter = page.getByRole('textbox', { name: 'Filter files' });
+        const changedFocus = outcome.endsWith('filter focused');
+        if (changedFocus) await filter.focus();
+        if (outcome === 'cancellation') {
+            await page.clock.fastForward(20001);
+            await expect(page.locator('.footer .msg')).toHaveAttribute('data-state', 'error');
+            await expect(page.locator('.footer .msg')).toContainText('The filesystem is taking too long to respond.');
+            await expect(page.locator('.progress_cancel')).toBeEnabled();
+            await page.locator('.progress_cancel').click();
+        } else {
+            await page.evaluate(() => window.deleteProgress.onmessage({ phase: 'finished', result: {
+                completed: ['Alpha'], failures: [{ name: 'Beta', message: 'Access denied' }],
+                cancelled: false, removed: 1, total: 2
+            } }));
+        }
+        await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
+        await expect(page.locator('.tauri-entry')).toHaveAttribute('aria-pressed', 'true');
+        await expect(changedFocus ? filter : page.locator('.tauri-entry')).toBeFocused();
+        await expect(page.locator('.footer .msg')).toHaveText(outcome === 'cancellation'
+            ? 'Delete cancelled after removing 1 item.'
+            : 'Delete incomplete after removing 1 item. Beta: Access denied');
+        await expect(page.locator('.progress')).toBeHidden();
     });
-    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
-    await expect(page.locator('.tauri-entry')).toHaveCount(2);
-    await page.keyboard.press('Control+a');
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
-    await page.getByRole('button', { name: 'Delete', exact: true }).click();
-    await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
-    await expect(page.locator('.progress_status')).toHaveText('Deleting: 1 of 2');
-    await page.clock.fastForward(20001);
-    await expect(page.locator('.footer .msg')).toHaveAttribute('data-state', 'error');
-    await expect(page.locator('.footer .msg')).toContainText('The filesystem is taking too long to respond.');
-    await expect(page.locator('.progress_cancel')).toBeEnabled();
-    await page.locator('.progress_cancel').click();
-    await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
-    await expect(page.locator('.footer .msg')).toHaveText('Delete cancelled after removing 1 item.');
-    await expect(page.locator('.progress')).toBeHidden();
-});
+}
 
 test('early cancellation failure keeps delete active and allows retry', async ({ page }) => {
     await page.addInitScript(() => {
@@ -2337,6 +2408,24 @@ async function dragFileTo(page, source, target) {
     await expect(page.locator('.tauri-file-drag-ghost')).toBeVisible();
 }
 
+test('card tooltips stay hidden during Move and Copy and return on Escape', async ({ page }) => {
+    await installFileDragFixture(page);
+    const source = page.getByRole('button', { name: 'Alpha', exact: true });
+    const folder = page.getByRole('button', { name: 'Folder', exact: true });
+    await expect(folder).toHaveAttribute('title', '/home/test/Folder');
+    await dragFileTo(page, source, folder);
+    await expect(source).not.toHaveAttribute('title');
+    await expect(folder).not.toHaveAttribute('title');
+    await page.keyboard.down('Control');
+    await expect(page.locator('.tauri-file-drag-ghost')).toHaveText('Copy Alpha');
+    await expect(folder).not.toHaveAttribute('title');
+    await page.keyboard.press('Escape');
+    await page.mouse.up();
+    await page.keyboard.up('Control');
+    await expect(folder).toHaveAttribute('title', '/home/test/Folder');
+    await expect(source).toHaveAttribute('title', '/home/test/Alpha');
+});
+
 test('dragging selected items to a folder moves them and keeps the overwrite destination', async ({ page }) => {
     await installFileDragFixture(page);
     const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
@@ -2347,7 +2436,9 @@ test('dragging selected items to a folder moves them and keeps the overwrite des
     await dragFileTo(page, alpha, folder);
     await expect(page.locator('.tauri-file-drag-ghost')).toHaveText('Move 2 items');
     await expect(folder).toHaveClass(/tauri-drop-target/);
+    await expect(folder).not.toHaveAttribute('title');
     await page.mouse.up();
+    await expect(folder).toHaveAttribute('title', '/home/test/Folder');
     await expect(page.locator('.tauri-file-drag-ghost')).toHaveCount(0);
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/home/test');
     expect(await page.evaluate(() => window.dragTransferCalls)).toEqual([{
@@ -2585,12 +2676,14 @@ for (const [platform, scale] of [['Linux x86_64', 1], ['Win32', 2]]) {
         };
         const paths = ['/native/report.pdf', '/native/report.pdf', 'https://invalid.example/item'];
         await events('enter', folder, paths);
+        await expect(folder).not.toHaveAttribute('title');
         await expect(folder).toHaveClass(/tauri-drop-target/);
         await events('over', sidebar);
         await expect(folder).not.toHaveClass(/tauri-drop-target/);
         await expect(sidebar).toHaveClass(/tauri-drop-target/);
         await page.evaluate(() => window.fireNativeDrag('tauri://drag-leave'));
         await expect(sidebar).not.toHaveClass(/tauri-drop-target/);
+        await expect(folder).toHaveAttribute('title', '/home/test/Folder');
         expect(await page.evaluate(() => window.dragTransferCalls)).toEqual([]);
 
         await events('drop', folder, paths);

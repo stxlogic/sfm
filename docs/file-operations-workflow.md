@@ -9,7 +9,7 @@ Reclaiming disk space must work when the filesystem is already full. Use **Move 
 | Copy | Creates folders in place and verifies one temporary sibling file at a time. MTP uses exclusive direct creation. | Creates folders in place and verifies one temporary sibling file at a time. |
 | Move | Eligible local moves rename each entry without replacing existing names. Copy-based moves verify the entire batch before source cleanup. Cancellation during cleanup can leave some sources in place after others have been removed. | Can rename within a fixed local drive. Copy-based moves verify the entire batch before source cleanup. |
 | Overwrite and Merge | Rechecks approved replacements before publication. Folder Merge preserves destination-only children and prompts separately for matching files. | Same. |
-| Trash and Undo | GIO moves local entries to system Trash. The Edit menu and Ctrl+Z restore the latest recorded action in the window. | Recycle Bin integration remains open. |
+| Trash and Undo | GIO moves local entries to system Trash. The Edit menu and Ctrl+Z restore the latest recorded action in the window. | Move to Recycle Bin and Ctrl+Z use the Windows Shell on fixed local drives. |
 | Permanent Delete | Removes verified entries relative to open directory handles. Move cleanup still uses isolation where supported. | Removes entries through verified handles. |
 
 [Linux transfer worker](../src-tauri/src/workers/copy_worker.rs) · [Windows transfer worker](../src-tauri/src/workers/windows_transfer.rs) · [Linux Delete worker](../src-tauri/src/workers/delete_worker.rs) · [Windows Delete worker](../src-tauri/src/workers/windows_delete_worker.rs)
@@ -25,7 +25,7 @@ This comparison is based on the GNOME Nautilus source. GIO handles the actual fi
 | Copy | Passes each file and its final destination to GIO and recurses into folders. | Creates folders in place. For each regular file, SFM writes and verifies a temporary sibling before renaming it into place. GVfs MTP uses exclusive direct creation. | Verify Windows capacity checks on local and network drives. |
 | Move | Tries a native move first. For entries that require copying, it checks space and uses a recursive transfer. | Linux can rename a selection on the same supported local filesystem. Windows can rename entries on the same fixed local drive. Linux and Windows verify the entire copied batch before removing sources. Cancellation during cleanup can leave some sources in place. | Verify Windows fallback behavior on mapped drives and UNC paths. |
 | Overwrite and merge | Uses GIO overwrite for approved replacements. Recursively merges folders, resolving conflicts as it encounters them. | Both platforms preserve destination-only children and prompt separately for matching files before merging. SFM rechecks approved replacements before publication. Keeping a nested item during a move retains the entire source batch for review. | Verify Rename on Windows shares. |
-| Move to Trash and Undo | Records successful Trash operations. Undo uses the original path and deletion time to locate items. If Trash is unavailable, Nautilus offers permanent deletion separately. | Linux uses GIO Trash. Undo checks the recorded item and parent identity and keeps conflicting items in Trash for retry. | Add native Windows Recycle Bin and restore support. |
+| Move to Trash and Undo | Records successful Trash operations. Undo uses the original path and deletion time to locate items. If Trash is unavailable, Nautilus offers permanent deletion separately. | Linux uses GIO Trash. Undo checks the recorded item and parent identity and keeps conflicting items in Trash for retry. | Verify Windows file and folder restore collisions and retry. |
 | Permanent Delete | Deletes in place through GIO. For a nonempty folder, it deletes the children and retries the folder. | Both platforms delete in place. Linux tests cover full block and inode capacity. | Verify native Windows and physical MTP behavior. |
 
 **After a move in SFM**, open listings reflect the completed transfers. For example, cutting a file from a subfolder and pasting it into its parent triggers a fresh size scan for the subfolder. Neither listing needs a full reload. The [renderer test](../tests/renderer.spec.js) checks both the size change and the directory requests.
@@ -44,6 +44,8 @@ Choose **Move to Trash** in the Linux Delete dialog. **Edit → Undo Move to Tra
 
 Trash needs metadata space and a working GIO Trash backend. Failed attempts never trigger permanent deletion. If a successful move cannot be uniquely matched, restore that item from the system Trash. The isolated D-Bus test used a temporary home and verified that a folder restores while an occupied filename remains in Trash, then succeeds on retry.
 
+On Windows, choose **Move to Recycle Bin** and use **Ctrl+Z** in the same window to undo. The [Windows worker](../src-tauri/src/workers/windows_trash.rs) uses a recycle-only Shell operation for fixed local drives. It rejects reparse points and network locations. If the original folder changed or the name is occupied, the item stays in the Recycle Bin for retry. Clearing the name allows another Undo attempt.
+
 ### Permanent Delete
 
 **Delete Permanently** has no Undo. Linux verifies the parent and ancestors, avoids following symlinks, and rechecks each entry immediately before directory-relative unlink. Another process can still replace a name between that check and unlink. Copy-based Move cleanup keeps its separate isolation and recovery path.
@@ -52,7 +54,7 @@ The Linux test on a private 128 KiB tmpfs with 32 inodes exhausted blocks and in
 
 ### Outstanding platform checks
 
-- Native Windows requires a Windows host for local volumes, mapped drives, UNC, interrupted moves, Rename and low-space checks. Recycle Bin and Undo still need implementation.
+- Native Windows requires a Windows host for local volumes, mapped drives, UNC, interrupted moves, Rename and low-space checks. Run the Recycle Bin and Undo smoke cases on Windows.
 - Physical Android MTP and native Wayland drag-out to an external receiver remain unverified. Use disposable fixtures on the target devices.
 - Worker tests cover forced shutdown and restart recovery. A graphical multi-operation shutdown and relaunch during cleanup remains open.
 

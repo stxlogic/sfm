@@ -6,7 +6,10 @@ use common::filesystem::{self, FsError, FsErrorCode};
 mod workers;
 
 #[cfg(target_os = "linux")]
-use workers::delete_worker;
+use workers::{delete_worker, trash};
+#[cfg(windows)]
+#[path = "workers/windows_trash.rs"]
+mod trash;
 #[cfg(windows)]
 #[path = "workers/windows_delete_worker.rs"]
 mod delete_worker;
@@ -232,8 +235,8 @@ struct CopyJobs {
 
 #[derive(Default)]
 struct FileWindow {
-    #[cfg(target_os = "linux")]
-    trash_history: Mutex<Vec<Vec<workers::trash::Record>>>,
+    #[cfg(any(target_os = "linux", windows))]
+    trash_history: Mutex<Vec<Vec<trash::Record>>>,
     copies: Arc<CopyJobs>,
     deletes: Arc<DeleteJobs>,
     searches: Arc<common::search::Searches>,
@@ -1229,6 +1232,19 @@ async fn rename_entry(
     .map_err(|error| FsError::new(FsErrorCode::Io, OPERATION, &target, error.to_string()))?
 }
 
+#[cfg(windows)]
+#[tauri::command]
+async fn edit_windows_permissions(window: WebviewWindow, path: String) -> Result<(), String> {
+    validate_caller(&window)?;
+    validate_local_path(&path)?;
+    let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
+    tauri::async_runtime::spawn_blocking(move || {
+        common::windows_shell::edit_permissions(owner, Path::new(&path))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 async fn entry_properties(
     window: WebviewWindow,
@@ -1582,14 +1598,14 @@ fn system_color_scheme(window: WebviewWindow) -> Result<Option<&'static str>, St
     Ok(None)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 #[tauri::command]
 async fn trash_action(
     window: WebviewWindow,
     queue: State<'_, common::operation_queue::OperationQueue>,
     paths: Vec<String>,
     undo: bool,
-) -> Result<workers::trash::Outcome, String> {
+) -> Result<trash::Outcome, String> {
     validate_caller(&window)?;
     let state = file_window(&window)?;
     if paths.len() > 100_000 || undo != paths.is_empty() {
@@ -1597,6 +1613,10 @@ async fn trash_action(
     }
     for path in &paths {
         validate_local_path(path)?;
+        #[cfg(windows)]
+        if path.ends_with('\\') || path.ends_with("\\.") {
+            return Err("Invalid Recycle Bin path".into());
+        }
         if path.ends_with("/.")
             || path.ends_with('/')
             || Path::new(path)
@@ -1609,7 +1629,7 @@ async fn trash_action(
     let permit = queue.try_start()?;
     tauri::async_runtime::spawn_blocking(move || {
         let _permit = permit;
-        workers::trash::run(paths, &mut state.trash_history.lock().unwrap())
+        trash::run(paths, &mut state.trash_history.lock().unwrap())
     })
     .await
     .map_err(|e| e.to_string())?
@@ -3629,7 +3649,7 @@ fn main() {
             unmount_device,
             eject_device,
             format_device,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(target_os = "linux", windows))]
             trash_action,
             recover_interrupted_deletes,
             list_directory,
@@ -3642,6 +3662,8 @@ fn main() {
             resolve_mounted_location,
             connect_network,
             browse_network,
+            #[cfg(windows)]
+            edit_windows_permissions,
             entry_properties,
             folder_contents,
             set_entry_executable,

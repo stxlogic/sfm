@@ -213,9 +213,14 @@ function isAggregateLocation(path) {
 }
 
 function entryParent({ path, name }) {
+    if (!name) return null;
+    return pathParent(path, name);
+}
+
+function pathParent(path, expectedName) {
     if (!validSessionPath(path)) return null;
     const separator = path.startsWith('/') ? path.lastIndexOf('/') : Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
-    if (path.slice(separator + 1) !== name || !name) return null;
+    if (expectedName && path.slice(separator + 1) !== expectedName) return null;
     const parent = path.slice(0, separator);
     const location = !parent || /^[A-Za-z]:$/.test(parent) ? path.slice(0, separator + 1) : parent;
     return validSessionPath(location) ? location : null;
@@ -3254,11 +3259,12 @@ async function renderProperties(content, selected, path) {
             });
             basic.append(openWith);
         }
-        const permissionFields = entry.windowsAccess ? [
-            ['Read for current user', access(entry.windowsAccess.read)],
-            ['Write for current user', access(entry.windowsAccess.write)],
-            ['Delete for current user', access(entry.windowsAccess.delete)]
-        ] : unixPermissionFields(entry.unixPermissions);
+        const windowsFields = rights => [
+            ['Read for current user', access(rights.read)],
+            ['Write for current user', access(rights.write)],
+            ['Delete for current user', access(rights.delete)]
+        ];
+        const permissionFields = entry.windowsAccess ? windowsFields(entry.windowsAccess) : unixPermissionFields(entry.unixPermissions);
         if (permissionFields.length) {
             const permissions = document.createElement('section');
             const heading = document.createElement('h3');
@@ -3266,6 +3272,37 @@ async function renderProperties(content, selected, path) {
             const modes = document.createElement('dl');
             propertyFields(modes, permissionFields);
             permissions.append(heading, modes);
+            if (windows && entry.windowsAccess && !entry.isSymlink && !entry.isLossy && /^[A-Za-z]:[\\/].+/.test(entry.path)) {
+                const edit = document.createElement('button');
+                edit.type = 'button';
+                edit.textContent = 'Edit permissions…';
+                const message = document.createElement('p');
+                message.setAttribute('role', 'status');
+                const refreshAccess = async () => {
+                    if (!modes.isConnected) return;
+                    try {
+                        const updated = await invoke('entry_properties', { path: entry.path });
+                        propertyFields(modes, windowsFields(updated.windowsAccess));
+                    } catch (error) {
+                        message.textContent = error?.message || String(error);
+                    }
+                };
+                edit.addEventListener('click', async () => {
+                    edit.disabled = true;
+                    message.textContent = '';
+                    try {
+                        await invoke('edit_windows_permissions', { path: entry.path });
+                        // The Shell may return while its property sheet still owns focus.
+                        if (document.hasFocus()) await refreshAccess();
+                        else window.addEventListener('focus', refreshAccess, { once: true });
+                    } catch (error) {
+                        message.textContent = error?.message || String(error);
+                    } finally {
+                        edit.disabled = false;
+                    }
+                });
+                permissions.append(edit, message);
+            }
             if (entry.unixPermissions && !entry.isDirectory && !entry.isSymlink && !entry.isLossy && validSessionPath(entry.path)) {
                 const label = document.createElement('label');
                 const toggle = document.createElement('input');
@@ -4813,6 +4850,11 @@ async function submitRename(session, edit) {
 
 const undoTrash = document.querySelector('[data-action="undo-trash"]');
 const trashButton = document.querySelector('.tauri-trash');
+const trashName = navigator.platform.startsWith('Win') ? 'Recycle Bin' : 'Trash';
+if (trashName === 'Recycle Bin') {
+    trashButton.textContent = 'Move to Recycle Bin';
+    undoTrash.firstChild.textContent = 'Undo Move to Recycle Bin';
+}
 let trashBusy = false;
 
 async function runTrash(undo) {
@@ -4822,16 +4864,17 @@ async function runTrash(undo) {
     const paths = undo ? [] : selection.entries.map(entry => entry.path);
     if (!undo) deleteDialog.close();
     trashBusy = true;
-    showMessage(undo ? 'Restoring from Trash…' : 'Moving to Trash…');
+    showMessage(undo ? `Restoring from ${trashName}…` : `Moving to ${trashName}…`);
     try {
         const { completed, errors, canUndo } = await invoke('trash_action', { paths, undo });
         undoTrash.hidden = !canUndo;
         const removed = new Set(undo ? [] : completed);
-        const parents = new Set(completed.map(path => path.slice(0, path.lastIndexOf('/')) || '/'));
+        const parentKey = path => devicePathKey(pathParent(path) || '');
+        const parents = new Set(completed.map(parentKey));
         const restored = [];
         if (undo) {
-            const open = new Set(tabs.map(tab => tab.path));
-            const visible = completed.filter(path => open.has(path.slice(0, path.lastIndexOf('/')) || '/'));
+            const open = new Set(tabs.map(tab => devicePathKey(tab.path)));
+            const visible = completed.filter(path => open.has(parentKey(path)));
             for (let i = 0; i < visible.length; i += 16) {
                 restored.push(...await Promise.all(visible.slice(i, i + 16).map(path =>
                     invoke('entry_properties', { path }).catch(() => null))));
@@ -4839,7 +4882,7 @@ async function runTrash(undo) {
         }
         for (const tab of tabs) {
             if (tab.status !== 'ready') continue;
-            const additions = restored.filter(entry => entry && entryParent(entry) === tab.path);
+            const additions = restored.filter(entry => entry && parentKey(entry.path) === devicePathKey(tab.path));
             patchTransferEntries(tab, removedListingPaths(tab, removed), additions, [], { movedParents: parents });
         }
         invalidateRemovedLocations(removed);
@@ -4848,10 +4891,10 @@ async function runTrash(undo) {
             showMessage(summary + errors[0], 'error');
         } else {
             showMessage(undo ? `Restored ${itemCount(completed.length)}.`
-                : `Moved ${itemCount(completed.length)} to Trash. Ctrl+Z to undo.`, 'success');
+                : `Moved ${itemCount(completed.length)} to ${trashName}. Ctrl+Z to undo.`, 'success');
         }
     } catch (error) {
-        showMessage(`${undo ? 'Undo' : 'Move to Trash'} failed: ${error?.message || String(error)}`, 'error');
+        showMessage(`${undo ? 'Undo' : `Move to ${trashName}`} failed: ${error?.message || String(error)}`, 'error');
     } finally {
         trashBusy = false;
         updateActionButtons();
@@ -4863,11 +4906,13 @@ function requestDelete() {
     const entries = tab && selectedSafeEntries(tab);
     if (deleteButton.disabled || !entries?.length || deleteDialog.open) return;
     deleteConfirmation = { tab, path: tab.path, requestId: tab.requestId, entries: [...entries], returnFocus: document.activeElement };
-    trashButton.hidden = !navigator.platform.startsWith('Linux') || entries.some(entry => !entry.path.startsWith('/'));
+    trashButton.hidden = windowsNetwork()
+        ? entries.some(entry => !/^[A-Za-z]:[\\/]/.test(entry.path) || entry.isSymlink)
+        : !navigator.platform.startsWith('Linux') || entries.some(entry => !entry.path.startsWith('/'));
     const target = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} selected items`;
     deleteDescription.textContent = trashButton.hidden
         ? `Permanently delete ${target}? This cannot be undone.`
-        : `Move ${target} to Trash? Permanent deletion cannot be undone.`;
+        : `Move ${target} to ${trashName}? Permanent deletion cannot be undone.`;
     deleteDialog.showModal();
     document.querySelector('.tauri-delete-cancel').focus();
 }
@@ -4892,6 +4937,11 @@ function finishDelete(session, event) {
     const result = event.result;
     updateActionButtons();
     if (activeTab() !== session.tab || !ownsRequest(session.tab, session.path, session.requestId)) return;
+    if ((result?.cancelled || result?.failures.length) &&
+        (document.activeElement === document.body || document.activeElement === session.returnFocus)) {
+        const remaining = main.querySelector('.tauri-entry[aria-pressed="true"]');
+        remaining?.focus({ preventScroll: true });
+    }
     if (event.phase === 'failed') {
         showMessage(event.cancelled ? 'Delete cancelled.' : `Delete failed: ${event.message}`, event.cancelled ? 'notice' : 'error');
     } else if (result.cancelled) {
@@ -5664,7 +5714,7 @@ deleteDialog.addEventListener('close', () => {
     if (deleteDialog.open) return;
     const confirmation = deleteConfirmation;
     deleteConfirmation = null;
-    if (confirmation?.returnFocus?.isConnected) confirmation.returnFocus.focus();
+    if (confirmation?.returnFocus?.isConnected && document.activeElement === document.body) confirmation.returnFocus.focus();
 });
 
 document.addEventListener('focusin', event => {

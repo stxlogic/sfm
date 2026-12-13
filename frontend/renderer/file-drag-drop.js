@@ -1,3 +1,20 @@
+// Native title popups can cover the Copy/Move preview even under pointer capture.
+function suppressDragTooltips(node, titles) {
+    for (let element = node; element; element = element.parentElement) {
+        const title = element.getAttribute('title');
+        if (!title) continue;
+        titles.set(element, title);
+        element.removeAttribute('title');
+    }
+}
+
+function restoreDragTooltips(titles) {
+    for (const [element, title] of titles) {
+        if (!element.hasAttribute('title')) element.setAttribute('title', title);
+    }
+    titles.clear();
+}
+
 /* Pointer events keep the Copy modifier available on Wayland during an internal drag. */
 function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOutside }) {
     const threshold = 5;
@@ -7,6 +24,7 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOut
     function updateTarget(event) {
         const mode = event.ctrlKey || event.metaKey ? 'copy' : 'move';
         const node = document.elementFromPoint(gesture.x, gesture.y);
+        suppressDragTooltips(node, gesture.titles);
         const target = resolveTarget(node, gesture.payload, mode);
         if (gesture.target?.element !== target?.element) {
             gesture.target?.element.classList.remove('tauri-drop-target');
@@ -31,6 +49,7 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOut
         suppressClick = true;
         state.target?.element.classList.remove('tauri-drop-target');
         state.ghost.remove();
+        restoreDragTooltips(state.titles);
         viewport.classList.remove('tauri-file-dragging');
         if (viewport.hasPointerCapture(state.pointerId)) viewport.releasePointerCapture(state.pointerId);
     }
@@ -64,6 +83,8 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOut
             return;
         }
         if (!gesture.ghost) {
+            gesture.titles = new Map();
+            suppressDragTooltips(gesture.card, gesture.titles);
             gesture.ghost = document.createElement('div');
             gesture.ghost.className = 'tauri-file-drag-ghost';
             const list = gesture.card.closest('.list_view')?.closest('.tauri-directory');
@@ -132,6 +153,7 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOut
 }
 
 function watchExternalFileDrops({ listen, getPayload, resolveTarget, drop }) {
+    const titles = new Map();
     let entries = [];
     let highlight = null;
 
@@ -148,6 +170,7 @@ function watchExternalFileDrops({ listen, getPayload, resolveTarget, drop }) {
             // Wry forwards GTK widget coordinates directly on Linux.
             const scale = navigator.platform.startsWith('Linux') ? 1 : window.devicePixelRatio;
             const hit = document.elementFromPoint(x / scale, y / scale);
+            suppressDragTooltips(hit, titles);
             target = resolveTarget(hit, payload, 'copy');
         }
 
@@ -157,7 +180,10 @@ function watchExternalFileDrops({ listen, getPayload, resolveTarget, drop }) {
             highlight = ended ? null : target?.element;
             highlight?.classList.add('tauri-drop-target');
         }
-        if (ended) entries = [];
+        if (ended) {
+            restoreDragTooltips(titles);
+            entries = [];
+        }
         if (event.type === 'drop' && target) drop(payload, target.path, 'copy', target);
     });
 }

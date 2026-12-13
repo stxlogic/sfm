@@ -27,6 +27,7 @@ fn main() {
         "resolve_mounted_location",
         "connect_network",
         "browse_network",
+        "edit_windows_permissions",
         "entry_properties",
         "folder_contents",
         "set_entry_executable",

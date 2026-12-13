@@ -661,6 +661,8 @@ impl FileTransfer<'_> {
             // The name is free again. Do not unlink a later occupant on drop.
             let _ = temporary.keep();
         }
+        #[cfg(test)]
+        crash_checkpoint("file_published");
         self.created = true;
         Ok(())
     }
@@ -2484,6 +2486,74 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_nested_merge_requires_fresh_approval_on_retry() {
+        for moving in [false, true] {
+            let root = CleanupPath(fixture("merge-retry"));
+            let source = root.0.join("source/tree");
+            let destination = root.0.join("destination");
+            let nested = destination.join("tree/nested");
+            fs::create_dir_all(source.join("nested")).unwrap();
+            fs::create_dir_all(&nested).unwrap();
+            for name in ["a", "b"] {
+                fs::write(source.join("nested").join(name), "incoming").unwrap();
+                fs::write(nested.join(name), "original").unwrap();
+            }
+            fs::write(nested.join("only"), "destination only").unwrap();
+            crash_process(&root.0, Some("file_published"), false, moving);
+            crash_process(&root.0, None, true, false);
+
+            // Directory traversal order varies. Exactly one replacement reached disk.
+            let [a, b] = ["a", "b"].map(|name| nested.join(name));
+            let (published, pending) = if fs::read(&a).unwrap() == b"incoming" {
+                (a, b)
+            } else {
+                (b, a)
+            };
+            assert_eq!(fs::read(&published).unwrap(), b"incoming");
+            assert_eq!(fs::read(&pending).unwrap(), b"original");
+
+            let sources = [source.to_string_lossy().into_owned()];
+            let flag = AtomicBool::new(false);
+            let run = |choices: &[super::CopyConflict]| {
+                super::transfer(&sources, &destination, choices, moving, &flag, |_| {})
+            };
+            let mut review = run(&[]).conflicts;
+            assert_eq!(review.len(), 1);
+            let choices = review[0].merge.as_mut().unwrap();
+            assert_eq!(choices.len(), 2);
+            for file in choices {
+                file.replace = true;
+            }
+            fs::write(&pending, "concurrent edit").unwrap();
+            let stale = run(&review);
+            assert!(stale.completed.is_empty());
+            assert!(stale.moved_sources.is_empty());
+            assert!(stale.failures[0].message.contains("since the conflict"));
+            assert_eq!(fs::read(&pending).unwrap(), b"concurrent edit");
+            for name in ["a", "b"] {
+                assert_eq!(
+                    fs::read(source.join("nested").join(name)).unwrap(),
+                    b"incoming"
+                );
+            }
+
+            // The stale approval must not carry over to the fresh review.
+            let mut fresh = run(&[]).conflicts;
+            for file in fresh[0].merge.as_mut().unwrap() {
+                assert!(!file.replace);
+                file.replace = true;
+            }
+            let retry = run(&fresh);
+            assert!(retry.failures.is_empty());
+            assert_eq!(retry.completed.len(), 1);
+            assert_eq!(source.exists(), !moving);
+            assert_eq!(fs::read(published).unwrap(), b"incoming");
+            assert_eq!(fs::read(pending).unwrap(), b"incoming");
+            assert_eq!(fs::read(nested.join("only")).unwrap(), b"destination only");
+        }
+    }
+
+    #[test]
     fn sigkill_recovery_is_repeatable_and_preserves_concurrent_destination() {
         for racing in [false, true] {
             let root = crash_fixture();
@@ -3458,15 +3528,22 @@ mod tests {
             .set_len(space.f_bavail * space.f_frsize + 1024 * 1024 * 1024)
             .unwrap();
         let flag = AtomicBool::new(false);
-        let review = super::transfer(&sources, &dest, &[], true, &flag, |_| {});
-        assert_eq!(review.conflicts.len(), 1);
-        let result = super::transfer(&sources, &dest, &review.conflicts, true, &flag, |_| {});
-        assert!(result.failures[0].message.contains("bytes short"));
-        assert!(!dest.join("first").exists());
-        assert_eq!(fs::read(dest.join("second")).unwrap(), b"old");
-        assert!(sources
-            .iter()
-            .all(|path| std::path::Path::new(path).exists()));
+        for moving in [false, true] {
+            // Copy publishes unrelated files during review. Request approval for
+            // the replacement alone before testing the approved batch.
+            let review_sources = if moving { &sources[..] } else { &sources[1..] };
+            let review = super::transfer(review_sources, &dest, &[], moving, &flag, |_| {});
+            assert_eq!(review.conflicts.len(), 1);
+            let result = super::transfer(&sources, &dest, &review.conflicts, moving, &flag, |_| {});
+            assert!(result.completed.is_empty());
+            assert!(result.moved_sources.is_empty());
+            assert!(result.failures[0].message.contains("bytes short"));
+            assert!(!dest.join("first").exists());
+            assert_eq!(fs::read(dest.join("second")).unwrap(), b"old");
+            assert!(sources
+                .iter()
+                .all(|path| std::path::Path::new(path).exists()));
+        }
     }
 
     #[test]

@@ -229,6 +229,10 @@ async function smoke() {
             assert(links.entries.some(entry => entry.path === junction && entry.isDirectory));
             const linkedContents = await invoke('list_directory', { path: junction });
             assert(linkedContents.entries.some(entry => entry.name === 'Note.txt'));
+            const beforeEdit = await invoke('entry_properties', { path: renamed.path });
+            await assert.rejects(invoke('edit_windows_permissions', { path: junction }), /reparse points/);
+            const afterEdit = await invoke('entry_properties', { path: renamed.path });
+            assert.deepEqual(afterEdit.windowsAccess, beforeEdit.windowsAccess);
             const guarded = await runJob('start_delete', { parent: destination, names: ['Contains junction'] });
             assert.equal(guarded.removed, 0);
             assert.match(guarded.failures[0].message, /reparse points/);
@@ -252,6 +256,30 @@ async function smoke() {
                 await fs.unlink(target);
             }
             await exerciseMove(fixture, destination);
+            const recycled = [path.join(fixture, 'Recycle.txt'), path.join(fixture, 'Recycle folder')];
+            await fs.writeFile(recycled[0], 'original');
+            await fs.mkdir(recycled[1]);
+            const child = path.join(recycled[1], 'child');
+            await fs.writeFile(child, 'nested');
+            const undo = () => invoke('trash_action', { paths: [], undo: true });
+            const trashed = await invoke('trash_action', { paths: recycled, undo: false });
+            assert.deepEqual(trashed.errors, []);
+            assert.deepEqual(trashed.completed, recycled);
+            await fs.writeFile(recycled[0], 'occupied', { flag: 'wx' });
+            await fs.mkdir(recycled[1]);
+            await fs.writeFile(child, 'occupied');
+            const blocked = await undo();
+            assert.equal(blocked.canUndo, true);
+            assert.equal(blocked.errors.length, 2);
+            assert.deepEqual(blocked.completed, []);
+            assert.equal(await fs.readFile(recycled[0], 'utf8'), 'occupied');
+            assert.equal(await fs.readFile(child, 'utf8'), 'occupied');
+            for (const name of recycled) await fs.rename(name, name + '.other');
+            const undoResult = await undo();
+            assert.deepEqual(undoResult.errors, []);
+            assert.deepEqual(undoResult.completed, recycled);
+            assert.equal(await fs.readFile(recycled[0], 'utf8'), 'original');
+            assert.equal(await fs.readFile(child, 'utf8'), 'nested');
             console.log('Local file-operation cases passed');
             for (const [kind, root] of [['UNC', uncRoot], ['mapped drive', mappedRoot]]) {
                 if (!root) {
@@ -312,6 +340,7 @@ async function smoke() {
             const props = page.getByRole('region', { name: 'Properties', exact: true });
             await props.getByText(sample, { exact: true }).waitFor({ timeout: 5000 });
             await props.getByText('Write for current user', { exact: true }).waitFor({ timeout: 5000 });
+            await expect(props.getByRole('button', { name: 'Edit permissions…' })).toBeEnabled();
             await page.getByRole('button', { name: 'Close Properties tab', exact: true }).click();
             const external = path.join(fixture, 'External update.txt');
             await fs.writeFile(external, 'refresh');

@@ -16,7 +16,7 @@ const MAX_ENTRIES: usize = 100_000;
 const MAX_DEPTH: usize = 128;
 
 #[derive(PartialEq, Eq)]
-struct Identity {
+pub(crate) struct Identity {
     volume: u32,
     index: u64,
     created: u64,
@@ -70,7 +70,7 @@ pub fn scan(
     })
 }
 
-fn identity(file: &File) -> io::Result<Identity> {
+pub(crate) fn identity(file: &File) -> io::Result<Identity> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
         return Err(io::Error::last_os_error());

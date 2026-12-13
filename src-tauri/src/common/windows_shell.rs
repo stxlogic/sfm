@@ -26,10 +26,10 @@ use windows::Win32::{
 };
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
 
-struct Apartment;
+pub(crate) struct Apartment;
 
 impl Apartment {
-    fn enter() -> windows::core::Result<Self> {
+    pub(crate) fn enter() -> windows::core::Result<Self> {
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()? };
         Ok(Self)
     }
@@ -41,11 +41,11 @@ impl Drop for Apartment {
     }
 }
 
-fn wide(path: &Path) -> Vec<u16> {
+pub(crate) fn wide(path: &Path) -> Vec<u16> {
     path.as_os_str().encode_wide().chain([0]).collect()
 }
 
-fn fixed_drive(path: &Path) -> bool {
+pub(crate) fn fixed_drive(path: &Path) -> bool {
     if !path.is_absolute() {
         return false;
     }
@@ -73,6 +73,25 @@ fn hold_local_entry(path: &Path) -> Option<(Vec<File>, File)> {
         return None;
     }
     Some((parents, file))
+}
+
+pub fn edit_permissions(owner: isize, path: &Path) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{SHObjectProperties, SHOP_FILEPATH};
+    let _apartment = Apartment::enter().map_err(|e| e.to_string())?;
+    crate::windows_paths::validate_filesystem_path(path).map_err(|e| e.to_string())?;
+    let _held =
+        hold_local_entry(path).ok_or("Select a local file or folder outside reparse points.")?;
+    // Let Windows authorize and apply ACL edits. Never synthesize an ACL from access probes.
+    let opened = unsafe {
+        SHObjectProperties(
+            Some(HWND(owner as *mut _)),
+            SHOP_FILEPATH,
+            PCWSTR(wide(path).as_ptr()),
+            windows::core::w!("Security"),
+        )
+    };
+    opened.ok().map_err(|e| e.to_string())
 }
 
 pub fn recent() -> Result<ProgressiveListing, String> {

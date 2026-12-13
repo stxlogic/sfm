@@ -34,6 +34,7 @@
     "allow-resolve-mounted-location",
     "allow-connect-network",
     "allow-browse-network",
+    "allow-edit-windows-permissions",
     "allow-entry-properties",
     "allow-folder-contents",
     "allow-set-entry-executable",

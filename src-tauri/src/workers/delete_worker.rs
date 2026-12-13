@@ -684,6 +684,15 @@ mod tests {
     }
 
     #[test]
+    fn delete_refuses_to_open_a_child_mount() {
+        // Probe the same openat2 boundary as the scanner, without running a deletion.
+        let root = fs::File::open("/").unwrap().into();
+        let child = std::ffi::CString::new("proc").unwrap();
+        let error = super::open_child(&root, &child, true).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EXDEV));
+    }
+
+    #[test]
     #[ignore = "requires a disposable tmpfs capped at 128 KiB and 32 inodes"]
     fn permanent_delete_on_exhausted_tmpfs() {
         let mount = std::path::PathBuf::from(std::env::var_os("SFM_TEST_TMPFS").unwrap());
