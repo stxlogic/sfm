@@ -14,6 +14,10 @@ body {
     background: transparent;
 }
 
+body.tauri-starting {
+    visibility: hidden;
+}
+
 :is(input:not(.location, .placeholder, [type="checkbox"], [type="radio"]), select, textarea) {
     background: var(--input);
     color: var(--text);
@@ -1417,7 +1421,7 @@ html.window-maximized {
     padding: 10px 20px;
 }
 
-:is(.tauri-settings, .tauri-network-connect, .tauri-network-browse-server) {
+:is(.tauri-settings, .tauri-network-connect, .tauri-network-browse-server, .tauri-properties-body) {
     max-width: 620px;
 }
 
@@ -1539,7 +1543,7 @@ html.window-maximized {
     font-weight: normal;
 }
 
-.tauri-properties-body {
+:is(.tauri-properties-body, .tauri-network-form) {
     min-width: 0;
     padding: clamp(14px, 2.5vw, 24px);
     border: 1px solid var(--border);

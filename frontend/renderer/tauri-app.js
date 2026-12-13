@@ -3979,6 +3979,10 @@ async function loadDirectory(tab, path, options = {}) {
     if (tab.id === activeTabId) renderActiveTab();
 
     try {
+        if (directoryWatch?.beforeRead && validBrowsePath(path)) {
+            await directoryWatch.beforeRead();
+            if (tab.requestId !== requestId) return;
+        }
         let listing = path === DASHBOARD_LOCATION ? await dashboardListing()
             : path === RECENT_LOCATION ? await invoke('list_recent')
             : isUtilityLocation(path) ? { entries: [], failures: [] } : await invoke('list_directory', { path });
@@ -5019,7 +5023,8 @@ async function start() {
         }).then(unlisten => { stopWatchingFileDrops = unlisten; }).catch(() => {});
         directoryWatch = watchOpenDirectories({
             listen: window.sfmBridge.onDirectoryChanged,
-            watch: paths => invoke('watch_directories', { paths }),
+            watch: paths => invoke('watch_directories', { paths, beforeRead: nativeConfig && pollWindows }),
+            registerBeforeRead: nativeConfig && pollWindows,
             list: path => invoke('list_directory', { path }),
             tabs: path => tabs.filter(tab => (tab.status === 'ready' || tab.status === 'loading')
                 && validBrowsePath(tab.path) && (path === undefined || path === tab.path)),
@@ -5034,6 +5039,7 @@ async function start() {
         if (pollWindows) devicePollTimer = setInterval(scheduleDeviceRefresh, 10000);
         renderSidebar();
         restoreSession();
+        document.body.classList.remove('tauri-starting');
         if (!secondaryWindow) void initialDevices.then(reconnectSavedProfiles);
         if (Array.isArray(recovery) && recovery.length) {
             const list = document.getElementById('operation-recovery-messages');
@@ -5077,6 +5083,7 @@ async function start() {
             sidebar.title = `Could not load user folders: ${error?.message || String(error)}`;
         }
     } catch (error) {
+        document.body.classList.remove('tauri-starting');
         renderState('Could not start the file browser', error?.message || String(error));
         showMessage(error?.message || String(error), 'error');
     }

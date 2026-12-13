@@ -19,6 +19,8 @@ use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED
 
 const POLL_INTERVAL: Duration = Duration::from_secs(10);
 const CHECK_INTERVAL: Duration = Duration::from_millis(150);
+const CHANGE_QUIET_PERIOD: Duration = Duration::from_millis(300);
+const MAX_CHANGE_DELAY: Duration = Duration::from_secs(1);
 
 type Renames = Vec<(String, String)>;
 
@@ -29,7 +31,8 @@ struct Notification {
     request: Box<OVERLAPPED>,
     pending: bool,
     old_name: Option<String>,
-    rename_deadline: Option<Instant>,
+    batch_started: Option<Instant>,
+    batch_deadline: Option<Instant>,
     renames: Renames,
 }
 
@@ -46,7 +49,8 @@ impl Notification {
             request: Box::default(),
             pending: false,
             old_name: None,
-            rename_deadline: None,
+            batch_started: None,
+            batch_deadline: None,
             renames: Vec::new(),
         };
         notification.arm().ok()?;
@@ -78,7 +82,7 @@ impl Notification {
         Ok(())
     }
 
-    fn changes(&mut self, path: &str) -> io::Result<Option<Renames>> {
+    fn changes(&mut self, path: &str, now: Instant) -> io::Result<Option<Renames>> {
         let mut length = 0;
         let finished = unsafe {
             GetOverlappedResult(
@@ -91,15 +95,7 @@ impl Notification {
         if finished == 0 {
             let error = io::Error::last_os_error();
             if error.raw_os_error() == Some(ERROR_IO_INCOMPLETE as i32) {
-                if self
-                    .rename_deadline
-                    .is_some_and(|deadline| Instant::now() >= deadline)
-                {
-                    self.rename_deadline = None;
-                    self.old_name = None;
-                    return Ok(Some(std::mem::take(&mut self.renames)));
-                }
-                return Ok(None);
+                return Ok(self.flush_batch(now));
             }
             self.pending = false;
             return Err(error);
@@ -121,13 +117,21 @@ impl Notification {
             &mut self.renames,
         );
         self.arm()?;
-        if self.old_name.is_some() {
-            self.rename_deadline
-                .get_or_insert_with(|| Instant::now() + CHECK_INTERVAL * 2);
-            return Ok(None);
+        // An earlier write can trigger a listing that already reflects a later rename.
+        // Give the rename records time to arrive before publishing that first change.
+        let started = *self.batch_started.get_or_insert(now);
+        self.batch_deadline = Some((now + CHANGE_QUIET_PERIOD).min(started + MAX_CHANGE_DELAY));
+        Ok(self.flush_batch(now))
+    }
+
+    fn flush_batch(&mut self, now: Instant) -> Option<Renames> {
+        if self.batch_deadline.is_none_or(|deadline| now < deadline) {
+            return None;
         }
-        self.rename_deadline = None;
-        Ok(Some(std::mem::take(&mut self.renames)))
+        self.batch_started = None;
+        self.batch_deadline = None;
+        self.old_name = None;
+        Some(std::mem::take(&mut self.renames))
     }
 }
 
@@ -219,7 +223,7 @@ impl Watch {
 
     fn changed(&mut self, path: &str, now: Instant) -> Option<Renames> {
         match self {
-            Self::Native(notification) => match notification.changes(path) {
+            Self::Native(notification) => match notification.changes(path, now) {
                 Ok(changes) => changes,
                 Err(_) => {
                     *self = Self::Poll(now + POLL_INTERVAL);
@@ -242,7 +246,11 @@ struct DirectoryChange<'a> {
 }
 
 enum Request {
-    Sync(WebviewWindow, Vec<String>),
+    Sync(
+        WebviewWindow,
+        Vec<String>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    ),
     Clear(String),
 }
 
@@ -258,8 +266,19 @@ fn submit(request: Request) -> Result<(), String> {
         .map_err(|error| error.to_string())
 }
 
-pub fn sync(window: &WebviewWindow, paths: Vec<String>) -> Result<(), String> {
-    submit(Request::Sync(window.clone(), paths))
+pub async fn sync(
+    window: &WebviewWindow,
+    paths: Vec<String>,
+    before_read: bool,
+) -> Result<(), String> {
+    if !before_read {
+        return submit(Request::Sync(window.clone(), paths, None));
+    }
+    let (ready, registration) = tokio::sync::oneshot::channel();
+    submit(Request::Sync(window.clone(), paths, Some(ready)))?;
+    // Slow registration can finish after the initial listing. The worker then requests a catch-up.
+    let _ = tokio::time::timeout(Duration::from_millis(350), registration).await;
+    Ok(())
 }
 
 pub fn clear(label: &str) -> Result<(), String> {
@@ -275,23 +294,28 @@ fn run(requests: mpsc::Receiver<Request>) {
                 let mut latest = HashMap::new();
                 for request in std::iter::once(first).chain(requests.try_iter()) {
                     let label = match &request {
-                        Request::Sync(window, _) => window.label(),
+                        Request::Sync(window, ..) => window.label(),
                         Request::Clear(label) => label,
                     };
                     latest.insert(label.to_owned(), request);
                 }
                 for (label, request) in latest {
                     match request {
-                        Request::Sync(window, paths) => {
+                        Request::Sync(window, paths, registration) => {
                             let (_, watches) = subscriptions
                                 .entry(label)
                                 .or_insert_with(|| (window.clone(), HashMap::new()));
                             let paths: HashSet<_> = paths.into_iter().collect();
                             watches.retain(|path, _| paths.contains(path));
+                            let mut added = Vec::new();
                             for path in paths {
-                                watches.entry(path.clone()).or_insert_with(|| {
-                                    let watch = Watch::open(&path);
-                                    // Close the gap between the initial listing and registration.
+                                if !watches.contains_key(&path) {
+                                    watches.insert(path.clone(), Watch::open(&path));
+                                    added.push(path);
+                                }
+                            }
+                            if !registration.is_some_and(|ready| ready.send(()).is_ok()) {
+                                for path in added {
                                     let _ = window.emit_to(
                                         window.label(),
                                         "directory-changed",
@@ -300,8 +324,7 @@ fn run(requests: mpsc::Receiver<Request>) {
                                             renames: Vec::new(),
                                         },
                                     );
-                                    watch
-                                });
+                                }
                             }
                         }
                         Request::Clear(_) => {
@@ -397,23 +420,30 @@ mod tests {
         let new = directory.path().join("After.txt");
         std::fs::write(&old, b"file")?;
         let mut notification = Notification::open(path).unwrap();
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        std::fs::write(directory.path().join("Unrelated.txt"), b"file")?;
+        while notification.batch_deadline.is_none() {
+            assert!(notification.changes(path, now)?.is_none());
+            assert!(
+                Instant::now() < deadline,
+                "no write notification was delivered"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
         std::fs::rename(&old, &new)?;
-        let deadline = Instant::now() + Duration::from_secs(3);
-        loop {
-            if let Some(renames) = notification.changes(path)? {
-                if !renames.is_empty() {
-                    assert_eq!(
-                        renames,
-                        [(
-                            old.to_str().unwrap().to_owned(),
-                            new.to_str().unwrap().to_owned()
-                        )]
-                    );
-                    return Ok(());
-                }
-            }
+        while notification.renames.is_empty() {
+            assert!(notification.changes(path, now)?.is_none());
             assert!(Instant::now() < deadline, "no paired rename was delivered");
             std::thread::sleep(Duration::from_millis(25));
         }
+        assert_eq!(
+            notification.flush_batch(now + CHANGE_QUIET_PERIOD),
+            Some(vec![(
+                old.to_str().unwrap().to_owned(),
+                new.to_str().unwrap().to_owned()
+            )])
+        );
+        Ok(())
     }
 }

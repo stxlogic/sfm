@@ -422,7 +422,6 @@ mod tests {
             "smb://server/",
             "smb://server/Projects%5CLocal",
             "smb://server/Projects%2FLocal",
-            "smb://server/Projects%00",
             "sftp://server/Projects",
         ] {
             assert!(
@@ -430,5 +429,8 @@ mod tests {
                 "{address}"
             );
         }
+        let nul = "smb://server/Projects%00";
+        assert!(crate::parse_network_location(nul).is_err());
+        assert!(resolve(&Url::parse(nul).unwrap()).is_err());
     }
 }

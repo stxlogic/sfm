@@ -466,6 +466,10 @@ pub fn list_directory(path: &str) -> Result<DirectoryListing, FsError> {
         match entry {
             Ok(entry) => {
                 let path = entry.path();
+                #[cfg(windows)]
+                if is_protected_directory_link(&entry) {
+                    continue;
+                }
                 #[cfg(target_os = "linux")]
                 if crate::workers::copy_worker::is_active_workspace(&path) {
                     continue;
@@ -678,6 +682,10 @@ pub fn complete_directories(input: &str) -> io::Result<Vec<String>> {
     };
     let mut matches = Vec::new();
     for entry in fs::read_dir(directory)?.take(4096).flatten() {
+        #[cfg(windows)]
+        if is_protected_directory_link(&entry) {
+            continue;
+        }
         #[cfg(target_os = "linux")]
         if crate::workers::copy_worker::is_active_workspace(&entry.path()) {
             continue;
@@ -814,6 +822,30 @@ pub fn folder_size(path: &Path, cancelled: &std::sync::atomic::AtomicBool) -> io
     Ok(bytes)
 }
 
+#[cfg(windows)]
+fn is_protected_directory_link(entry: &fs::DirEntry) -> bool {
+    use std::os::windows::fs::MetadataExt;
+
+    entry
+        .metadata()
+        .is_ok_and(|metadata| protected_directory_link_attributes(metadata.file_attributes()))
+}
+
+#[cfg(windows)]
+pub(super) fn protected_directory_link_attributes(attributes: u32) -> bool {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SYSTEM,
+    };
+
+    // Windows uses hidden system junctions for compatibility with old profile paths.
+    const PROTECTED_LINK: u32 = FILE_ATTRIBUTE_DIRECTORY
+        | FILE_ATTRIBUTE_HIDDEN
+        | FILE_ATTRIBUTE_REPARSE_POINT
+        | FILE_ATTRIBUTE_SYSTEM;
+    attributes & PROTECTED_LINK == PROTECTED_LINK
+}
+
 fn is_link_or_reparse_point(metadata: &Metadata) -> bool {
     #[cfg(windows)]
     {
@@ -829,6 +861,28 @@ fn is_link_or_reparse_point(metadata: &Metadata) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn protected_directory_links_require_all_four_windows_attributes() {
+        use super::protected_directory_link_attributes;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_SYSTEM,
+        };
+
+        let flags = [
+            FILE_ATTRIBUTE_DIRECTORY,
+            FILE_ATTRIBUTE_HIDDEN,
+            FILE_ATTRIBUTE_REPARSE_POINT,
+            FILE_ATTRIBUTE_SYSTEM,
+        ];
+        let protected = flags.iter().fold(0, |mask, flag| mask | flag);
+        assert!(protected_directory_link_attributes(protected));
+        for flag in flags {
+            assert!(!protected_directory_link_attributes(protected & !flag));
+        }
+    }
+
     #[cfg(unix)]
     use super::perms_from_stats;
     use super::{
@@ -977,40 +1031,48 @@ mod tests {
 
     #[test]
     fn directory_symlink_uses_target_metadata_and_retains_link_identity() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after Unix epoch")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("efm-tauri-symlink-{nonce}"));
-        let target = root.join("target");
-        let link = root.join("directory-link");
-        fs::create_dir_all(&target).expect("create temporary target directory");
-        create_symlink(&target, &link).expect("create temporary directory symlink");
+        let root = tempfile::tempdir().expect("create symlink fixture");
+        let target = root.path().join("target");
+        let link = root.path().join("directory-link");
+        fs::create_dir(&target).expect("create temporary target directory");
+        if !create_symlink_fixture(&target, &link) {
+            return;
+        }
 
         let (metadata, is_symlink) = entry_metadata(&link).expect("read symlink metadata");
 
         assert!(metadata.is_dir());
         assert!(is_symlink);
-        fs::remove_dir_all(root).expect("remove temporary fixture");
     }
 
     #[test]
     fn broken_symlink_remains_a_symlink_and_is_not_a_directory() {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock should be after Unix epoch")
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("efm-tauri-broken-link-{nonce}"));
-        fs::create_dir_all(&root).expect("create temporary directory");
-        let target = root.join("missing");
-        let link = root.join("broken-link");
-        create_symlink(&target, &link).expect("create temporary broken symlink");
+        let root = tempfile::tempdir().expect("create broken symlink fixture");
+        let target = root.path().join("missing");
+        let link = root.path().join("broken-link");
+        if !create_symlink_fixture(&target, &link) {
+            return;
+        }
 
         let (metadata, is_symlink) = entry_metadata(&link).expect("read broken symlink metadata");
 
         assert!(!metadata.is_dir());
         assert!(is_symlink);
-        fs::remove_dir_all(root).expect("remove temporary fixture");
+    }
+
+    fn create_symlink_fixture(target: &Path, link: &Path) -> bool {
+        match create_symlink(target, link) {
+            Ok(()) => true,
+            #[cfg(windows)]
+            Err(error)
+                if error.raw_os_error()
+                    == Some(windows_sys::Win32::Foundation::ERROR_PRIVILEGE_NOT_HELD as i32) =>
+            {
+                eprintln!("Skipping symlink assertions: Windows denied symlink creation");
+                false
+            }
+            Err(error) => panic!("create temporary symlink: {error}"),
+        }
     }
 
     #[test]

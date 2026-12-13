@@ -1,10 +1,11 @@
 /* A directory watch can cover several tabs. Reread once and patch each owned listing. */
-function watchOpenDirectories({ listen, watch, list, tabs, apply, reportError }) {
+function watchOpenDirectories({ listen, watch, list, tabs, apply, reportError, registerBeforeRead }) {
     const pending = new Map();
     const running = new Set();
     let subscribed = null;
     let watchKey = null;
     let stopped = false;
+    let registration = Promise.resolve();
 
     function record(path, renames) {
         const changes = pending.get(path) || [];
@@ -53,12 +54,16 @@ function watchOpenDirectories({ listen, watch, list, tabs, apply, reportError })
             watchKey = key;
             const active = new Set(paths);
             for (const path of pending.keys()) if (!active.has(path)) pending.delete(path);
-            void watch(paths).catch(() => {});
+            if (registerBeforeRead) {
+                registration = registration.then(() => !stopped && watch(paths)).catch(() => {});
+            } else {
+                void watch(paths).catch(() => {});
+            }
         }
         run();
     }
 
-    void listen(change => {
+    const listening = listen(change => {
         if (stopped || typeof change?.path !== 'string' || !tabs(change.path).length) return;
         record(change.path, Array.isArray(change.renames) ? change.renames : []);
         run();
@@ -72,11 +77,16 @@ function watchOpenDirectories({ listen, watch, list, tabs, apply, reportError })
 
     return {
         sync,
+        beforeRead: registerBeforeRead ? async () => {
+            await listening;
+            sync();
+            await registration;
+        } : null,
         close() {
             stopped = true;
             pending.clear();
             void subscribed?.().catch(() => {});
-            void watch([]).catch(() => {});
+            void registration.then(() => watch([])).catch(() => {});
         }
     };
 }

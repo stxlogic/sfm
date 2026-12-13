@@ -120,12 +120,20 @@ pub(super) fn perms_from_stats(_path: &Path, metadata: &Metadata) -> (bool, bool
  */
 #[cfg(windows)]
 pub(super) fn perms_from_stats(path: &Path, metadata: &Metadata) -> (bool, bool) {
-    let readable = if metadata.is_dir() {
-        fs::read_dir(path).is_ok()
+    if metadata.is_dir() {
+        use windows_sys::Win32::Storage::FileSystem::FILE_ADD_FILE;
+
+        // Windows uses the read-only attribute on folders without restricting file creation.
+        (
+            fs::read_dir(path).is_ok(),
+            probe_windows_access(path, FILE_ADD_FILE) != Some(false),
+        )
     } else {
-        fs::File::open(path).is_ok()
-    };
-    (readable, !metadata.permissions().readonly())
+        (
+            fs::File::open(path).is_ok(),
+            !metadata.permissions().readonly(),
+        )
+    }
 }
 
 #[cfg(windows)]
@@ -138,16 +146,28 @@ pub struct WindowsAccess {
 
 #[cfg(windows)]
 pub fn windows_access(path: &Path) -> WindowsAccess {
+    use windows_sys::Win32::Storage::FileSystem::{
+        DELETE, FILE_APPEND_DATA, FILE_READ_DATA, FILE_WRITE_DATA,
+    };
+
+    WindowsAccess {
+        read: probe_windows_access(path, FILE_READ_DATA),
+        write: probe_windows_access(path, FILE_WRITE_DATA | FILE_APPEND_DATA),
+        delete: probe_windows_access(path, DELETE),
+    }
+}
+
+#[cfg(windows)]
+fn probe_windows_access(path: &Path, rights: u32) -> Option<bool> {
     use std::io::ErrorKind;
     use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        DELETE, FILE_APPEND_DATA, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_DATA, FILE_SHARE_DELETE,
-        FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     };
 
     // These access masks are read/list and write/create on files and directories respectively.
     // Opening an existing entry with those rights asks Windows and the share server to authorize it.
-    let check = |rights| match fs::OpenOptions::new()
+    match fs::OpenOptions::new()
         .access_mode(rights)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
@@ -156,10 +176,36 @@ pub fn windows_access(path: &Path) -> WindowsAccess {
         Ok(_) => Some(true),
         Err(error) if error.kind() == ErrorKind::PermissionDenied => Some(false),
         Err(_) => None,
-    };
-    WindowsAccess {
-        read: check(FILE_READ_DATA),
-        write: check(FILE_WRITE_DATA | FILE_APPEND_DATA),
-        delete: check(DELETE),
     }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn readonly_attribute_blocks_file_writes_but_not_file_creation() -> std::io::Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let folder = fixture.path().join("Folder");
+    fs::create_dir(&folder)?;
+    let mut folder_permissions = fs::metadata(&folder)?.permissions();
+    folder_permissions.set_readonly(true);
+    fs::set_permissions(&folder, folder_permissions)?;
+    let file = folder.join("Report.txt");
+    fs::write(&file, b"report")?;
+    let mut file_permissions = fs::metadata(&file)?.permissions();
+    file_permissions.set_readonly(true);
+    fs::set_permissions(&file, file_permissions)?;
+
+    let folder_metadata = fs::metadata(&folder)?;
+    let file_metadata = fs::metadata(&file)?;
+    let folder_writable = perms_from_stats(&folder, &folder_metadata).1;
+    let file_writable = perms_from_stats(&file, &file_metadata).1;
+    for (path, metadata) in [(&file, &file_metadata), (&folder, &folder_metadata)] {
+        let mut permissions = metadata.permissions();
+        permissions.set_readonly(false);
+        fs::set_permissions(path, permissions)?;
+    }
+
+    assert!(folder_metadata.permissions().readonly());
+    assert!(folder_writable);
+    assert!(!file_writable);
+    Ok(())
 }

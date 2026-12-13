@@ -5,6 +5,7 @@ const fs = require('node:fs/promises');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const readline = require('node:readline');
 const { setTimeout: delay } = require('node:timers/promises');
 const { chromium } = require('playwright');
 const { expect } = require('@playwright/test');
@@ -30,6 +31,31 @@ async function connectToWebView(port, signal) {
     throw new Error('WebView2 did not expose its debugging endpoint');
 }
 
+async function exerciseExplorerDrag(page, appPid, card, destination) {
+    const driver = spawn('powershell.exe', [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File',
+        path.join(__dirname, 'windows-explorer-drag.ps1'), '-AppPid', String(appPid),
+        '-Destination', destination
+    ], { stdio: ['pipe', 'pipe', 'inherit'] });
+    const exited = once(driver, 'close');
+    const output = readline.createInterface({ input: driver.stdout })[Symbol.asyncIterator]();
+    try {
+        assert.equal((await output.next()).value, 'READY', 'Explorer drag driver did not start');
+        const point = await card.evaluate(element => {
+            const bounds = element.getBoundingClientRect();
+            return {
+                x: Math.round((bounds.left + bounds.width / 2) * devicePixelRatio),
+                y: Math.round((bounds.top + bounds.height / 2) * devicePixelRatio)
+            };
+        });
+        driver.stdin.end(`${point.x} ${point.y}\n`);
+        assert.equal((await exited)[0], 0, 'Native Explorer drag driver failed');
+    } finally {
+        driver.stdin.end();
+        await exited;
+    }
+}
+
 async function smoke() {
     assert.equal(process.platform, 'win32', 'Windows is required');
     const [executable, openFile] = process.argv.slice(2);
@@ -43,6 +69,8 @@ async function smoke() {
     if (legacyRoot) assert(uncPath.test(legacyRoot) || drivePath.test(legacyRoot), 'Use an absolute UNC or mapped-drive path');
     if (uncRoot) assert(uncPath.test(uncRoot), 'SFM_SMOKE_SMB_UNC must be a UNC path');
     if (mappedRoot) assert(drivePath.test(mappedRoot), 'SFM_SMOKE_SMB_MAPPED must be an absolute mapped-drive path');
+    const requireFixtures = process.env.SFM_SMOKE_REQUIRE_FIXTURES === '1';
+    if (requireFixtures) assert(uncRoot && mappedRoot, 'Required SMB fixtures are missing');
     const fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'sfm-smoke-'));
     const sample = path.join(fixture, 'Hello Windows.txt');
     const shareFixtures = [];
@@ -73,6 +101,8 @@ async function smoke() {
         await page.keyboard.press('Control+l');
         await page.locator('.location').fill(folder);
         await page.locator('.location').press('Enter');
+        await expect(page.getByRole('tab', { name: folder, exact: true, selected: true })).toBeVisible();
+        await expect(page.locator('.main')).toHaveAttribute('aria-busy', 'false');
     }
     try {
         await fs.writeFile(sample, 'SFM Windows smoke test\n');
@@ -83,6 +113,7 @@ async function smoke() {
         });
         await Promise.race([timeout, (async () => {
             const page = await launch('webview');
+            await navigate(page, fixture);
             const invoke = (command, args) => page.evaluate(({ command, args }) => {
                 return window.sfmBridge.invoke(command, args);
             }, { command, args });
@@ -192,7 +223,12 @@ async function smoke() {
             await exerciseTransfers(destination);
             const linkedFolder = path.join(destination, 'Contains junction');
             await fs.mkdir(linkedFolder);
-            await fs.symlink(renamed.path, path.join(linkedFolder, 'junction'), 'junction');
+            const junction = path.join(linkedFolder, 'junction');
+            await fs.symlink(renamed.path, junction, 'junction');
+            const links = await invoke('list_directory', { path: linkedFolder });
+            assert(links.entries.some(entry => entry.path === junction && entry.isDirectory));
+            const linkedContents = await invoke('list_directory', { path: junction });
+            assert(linkedContents.entries.some(entry => entry.name === 'Note.txt'));
             const guarded = await runJob('start_delete', { parent: destination, names: ['Contains junction'] });
             assert.equal(guarded.removed, 0);
             assert.match(guarded.failures[0].message, /reparse points/);
@@ -238,6 +274,15 @@ async function smoke() {
             await navigate(page, fixture);
             const sampleCard = page.getByRole('button', { name: 'Hello Windows.txt', exact: true });
             await expect(sampleCard).toBeVisible();
+            if (requireFixtures) {
+                const explorerDrop = path.join(fixture, 'Explorer drop');
+                await fs.mkdir(explorerDrop);
+                await exerciseExplorerDrag(page, app.pid, sampleCard.locator('.tauri-entry-icon'), explorerDrop);
+                await expect.poll(() => fs.readFile(path.join(explorerDrop, path.basename(sample)), 'utf8')
+                    .catch(error => { if (error.code !== 'ENOENT') throw error; })).toBe(await fs.readFile(sample, 'utf8'));
+                assert.equal(await fs.readFile(sample, 'utf8'), 'SFM Windows smoke test\n');
+                console.log('SFM-to-Explorer native drag copied the file and preserved the source');
+            }
             const listView = page.getByRole('button', { name: 'List View', exact: true });
             if (await listView.isVisible()) await listView.click();
             const header = page.locator('.tauri-list-header').first();
@@ -247,10 +292,18 @@ async function smoke() {
             await expect(modifiedHeading).toBeVisible();
             const headers = header.locator('[data-column]');
             const order = await headers.evaluateAll(cells => cells.map(cell => cell.dataset.column));
-            const target = order.indexOf('mtime');
+            const before = order.indexOf('size') > order.indexOf('mtime');
             const [size] = order.splice(order.indexOf('size'), 1);
+            const target = order.indexOf('mtime') + Number(!before);
             order.splice(target, 0, size);
-            await sizeHeading.dragTo(modifiedHeading);
+            const bounds = await modifiedHeading.boundingBox();
+            await sizeHeading.hover();
+            await page.mouse.down();
+            const x = bounds.x + bounds.width * (before ? 0.25 : 0.75);
+            const y = bounds.y + bounds.height / 2;
+            await page.mouse.move(x, y, { steps: 8 });
+            await page.mouse.move(x + 1, y);
+            await page.mouse.up();
             await expect.poll(() => headers.evaluateAll(cells => cells.map(cell => cell.dataset.column))).toEqual(order);
             await expect.poll(() => sampleCard.locator('[data-column]').evaluateAll(cells =>
                 cells.map(cell => cell.dataset.column))).toEqual(order.slice(1));
@@ -267,16 +320,13 @@ async function smoke() {
             assert.equal(await originalCard.getAttribute('aria-pressed'), 'true');
             await fs.rename(external, path.join(fixture, 'External rename.txt'));
             const renamedCard = page.getByRole('button', { name: 'External rename.txt', exact: true });
-            await renamedCard.waitFor({ timeout: 5000 });
-            assert.equal(await renamedCard.getAttribute('aria-pressed'), 'true');
+            await expect(renamedCard).toHaveAttribute('aria-pressed', 'true', { timeout: 5000 });
             if (openFile === '--open-file') await invoke('open_entry', { path: sample });
 
             await page.locator('.tauri-new-tab').click();
             await navigate(page, renamed.path);
-            await page.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor();
             const templatesPath = path.join(fixture, 'Templates');
             await navigate(page, templatesPath);
-            await page.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor();
             const closed = once(app, 'exit');
             await page.locator('.titlebar-close').click();
             assert.equal((await closed)[0], 0);
@@ -284,6 +334,7 @@ async function smoke() {
 
             const restored = await launch('webview-restart');
             await restored.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor({ timeout: 10000 });
+            await expect(restored.locator('.main')).toHaveAttribute('aria-busy', 'false');
             await restored.getByRole('tab', { name: fixture, exact: true }).waitFor({ timeout: 5000 });
             await restored.getByRole('button', { name: 'Back', exact: true }).click();
             await restored.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor({ timeout: 5000 });
@@ -302,11 +353,13 @@ async function smoke() {
             await secondary.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor({ timeout: 10000 });
             assert.equal(await secondary.getByRole('tab').count(), 1);
             await secondary.locator('.tauri-new-tab').click();
+            await expect(secondary.getByRole('tab')).toHaveCount(2);
+            await expect(secondary.locator('.main')).toHaveAttribute('aria-busy', 'false');
             await navigate(secondary, templatesPath);
-            await secondary.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor();
             await secondary.reload();
             await secondary.getByRole('tab', { name: templatesPath, exact: true, selected: true }).waitFor();
-            assert.equal(await secondary.getByRole('tab').count(), 2);
+            await expect(secondary.locator('.main')).toHaveAttribute('aria-busy', 'false');
+            await expect(secondary.getByRole('tab')).toHaveCount(2);
             await secondary.getByRole('button', { name: 'Back', exact: true }).click();
             await secondary.getByRole('tab', { name: renamed.path, exact: true, selected: true }).waitFor();
             assert.equal(await restored.getByRole('tab', { selected: true }).getAttribute('aria-label'), fixture);

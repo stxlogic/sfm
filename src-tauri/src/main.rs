@@ -1775,7 +1775,11 @@ fn configured_home_directory() -> Option<String> {
  * * `Err` with an error message if the caller is not trusted, the path is invalid, or an error occurred.
  */
 #[tauri::command]
-fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), String> {
+async fn watch_directories(
+    window: WebviewWindow,
+    paths: Vec<String>,
+    before_read: Option<bool>,
+) -> Result<(), String> {
     validate_caller(&window)?;
     if paths.len() > 100 {
         return Err("Too many folders to watch".to_owned());
@@ -1785,11 +1789,12 @@ fn watch_directories(window: WebviewWindow, paths: Vec<String>) -> Result<(), St
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = before_read;
         let request = file_window(&window)?.watch_request.clone();
         common::directory_watch::sync(&window, paths, request);
     }
     #[cfg(windows)]
-    common::directory_watch::sync(&window, paths)?;
+    common::directory_watch::sync(&window, paths, before_read.unwrap_or(false)).await?;
     Ok(())
 }
 

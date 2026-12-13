@@ -280,11 +280,17 @@ impl Cursor<ReadDir> {
             let name = child.file_name();
             let name = name.to_string_lossy();
             #[cfg(windows)]
-            let hidden = name.starts_with('.') || {
+            let hidden = {
                 use std::os::windows::fs::MetadataExt;
-                child
+                use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_HIDDEN;
+
+                let attributes = child
                     .metadata()
-                    .is_ok_and(|metadata| metadata.file_attributes() & 2 != 0)
+                    .map_or(0, |metadata| metadata.file_attributes());
+                if super::libfs::protected_directory_link_attributes(attributes) {
+                    continue;
+                }
+                name.starts_with('.') || attributes & FILE_ATTRIBUTE_HIDDEN != 0
             };
             #[cfg(not(windows))]
             let hidden = name.starts_with('.');

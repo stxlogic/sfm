@@ -71,6 +71,10 @@ jobs:
           npx playwright install chromium --with-deps
           npm run test:renderer
       - run: npm run ${{ matrix.build_script }} -- -- --locked
+      - name: Validate installed Windows packages, SMB, cross-volume Move, and Explorer drag
+        if: runner.os == 'Windows'
+        shell: powershell
+        run: ./scripts/windows-release-validation.ps1
       - name: Verify Linux artifacts
         if: runner.os == 'Linux'
         run: |
