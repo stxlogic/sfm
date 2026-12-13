@@ -1289,10 +1289,10 @@ function renderConflictChoices(state) {
 }
 
 function patchTransferEntries(tab, removed, entries = [], unreadable = [], {
-    failures, preserveStatus = false, searchPage = false
+    failures, preserveStatus = false, searchPage = false, movedParents
 } = {}) {
     if (tab.search && !searchPage) {
-        patchTransferEntries(tab.search.base, removed, entries, unreadable, { failures });
+        patchTransferEntries(tab.search.base, removed, entries, unreadable, { failures, movedParents });
         const shown = new Set(tab.entries.map(entry => entry.path));
         entries = entries.filter(entry => shown.has(entry.path));
         unreadable = unreadable.filter(path => shown.has(path));
@@ -1300,6 +1300,13 @@ function patchTransferEntries(tab, removed, entries = [], unreadable = [], {
     }
     const changed = new Map(entries.map(entry => [entry.path, entry]));
     const replacements = new Set([...changed.keys(), ...unreadable]);
+    // Replacing the source folder entry drops its cached size and schedules a fresh scan.
+    if (movedParents?.size) {
+        const folders = tab.entries.filter(entry => entry.isDirectory && movedParents.has(devicePathKey(entry.path))
+            && !removed.has(entry.path) && !replacements.has(entry.path));
+        for (const folder of folders) replacements.add(folder.path);
+        entries = entries.concat(folders);
+    }
     const failuresChanged = failures && JSON.stringify(failures) !== JSON.stringify(tab.failures);
     if (!removed.size && !replacements.size && !failuresChanged) return;
     const previous = tab.visiblePaths;
@@ -1423,12 +1430,17 @@ function finishCopy(session, event) {
     const summary = `${copySummary(event, session)}${review}${recovery.length ? ` ${recovery.join(' ')}` : ''}`;
     if (event.phase === 'finished') {
         const entries = event.entries || [];
+        const movedParents = new Set();
+        for (const path of removed) {
+            const key = devicePathKey(path);
+            movedParents.add(key.slice(0, key.lastIndexOf('/')));
+        }
         for (const tab of tabs) {
             if (tab.status !== 'ready') continue;
             const destination = tab.path === session.path || (Object.hasOwn(archiveActions, session.mode)
                 && isAggregateLocation(session.ownerPath) && tab === session.tab
                 && ownsRequest(tab, session.ownerPath, session.requestId));
-            patchTransferEntries(tab, removedListingPaths(tab, removed), destination ? entries : [], destination ? event.entryFailures : []);
+            patchTransferEntries(tab, removedListingPaths(tab, removed), destination ? entries : [], destination ? event.entryFailures : [], { movedParents });
         }
         invalidateRemovedLocations(new Set([...removed].filter(path => !entries.some(entry => entry.path === path))));
     }
@@ -6492,22 +6504,26 @@ refreshMenu.addEventListener('click', event => {
     menu.focus();
     void refreshDirectory();
 });
-const fullscreenMenu = document.querySelector('[data-action="fullscreen"]');
-fullscreenMenu.addEventListener('click', event => {
-    event.stopPropagation();
-    const menu = fullscreenMenu.closest('.menu-item');
-    menu.classList.remove('open');
-    menu.focus();
-    void invoke('toggle_fullscreen').catch(error => {
-        showMessage(`Could not toggle full screen: ${error?.message || String(error)}`, 'error');
+function bindViewToggle(action, command, label) {
+    const item = document.querySelector(`[data-action="${action}"]`);
+    item.addEventListener('click', event => {
+        event.stopPropagation();
+        const menu = item.closest('.menu-item');
+        menu.classList.remove('open');
+        menu.focus();
+        void invoke(command).catch(error => {
+            showMessage(`Could not toggle ${label}: ${error?.message || String(error)}`, 'error');
+        });
     });
-});
-fullscreenMenu.addEventListener('keydown', event => {
-    if (!['Enter', ' '].includes(event.key)) return;
-    event.preventDefault();
-    event.stopPropagation();
-    fullscreenMenu.click();
-});
+    item.addEventListener('keydown', event => {
+        if (!['Enter', ' '].includes(event.key)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        item.click();
+    });
+}
+bindViewToggle('fullscreen', 'toggle_fullscreen', 'full screen');
+bindViewToggle('toggle-devtools', 'toggle_devtools', 'developer tools');
 document.querySelector('[data-action="reload"]').addEventListener('click', () => location.reload());
 document.querySelector('[data-action="exit"]').addEventListener('click', closeAppWindow);
 

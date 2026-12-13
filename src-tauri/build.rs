@@ -45,6 +45,7 @@ fn main() {
         "minimize_window",
         "toggle_maximize",
         "toggle_fullscreen",
+        "toggle_devtools",
         "close_window",
         "open_new_window",
         "create_folder",

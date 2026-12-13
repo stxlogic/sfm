@@ -250,17 +250,19 @@ test('move updates both open folders without relisting either one', async ({ pag
     await page.addInitScript(() => {
         window.listedFolders = [];
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
-            if (command === 'home_directory') return '/source';
+            if (command === 'home_directory') return '/destination/source';
             if (command === 'filesystem_root') return '/';
             if (command === 'copy_supported' || command === 'delete_supported') return true;
             if (command === 'list_directory') {
                 window.listedFolders.push(args.path);
-                return { entries: args.path === '/source' ? [
-                    { name: 'Alpha', path: '/source/Alpha', size: 5 },
-                    { name: 'Beta', path: '/source/Beta', size: 6 }
-                ] : [], failures: [] };
+                return { entries: args.path === '/destination/source' ? [
+                    { name: 'Alpha', path: '/destination/source/Alpha', size: 5 },
+                    { name: 'Beta', path: '/destination/source/Beta', size: 6 }
+                ] : [{ name: 'source', path: '/destination/source', isDirectory: true }], failures: [] };
             }
+            if (command === 'folder_size') return window.moved ? 6 : 11;
             if (command === 'start_copy') {
+                window.moved = true;
                 args.progress.onmessage({ phase: 'finished', entries: [
                     { name: 'Alpha', path: '/destination/Alpha', size: 5 }
                 ], result: {
@@ -277,16 +279,18 @@ test('move updates both open folders without relisting either one', async ({ pag
     await page.keyboard.press('Control+l');
     await page.getByRole('combobox', { name: 'Location' }).fill('/destination');
     await page.getByRole('combobox', { name: 'Location' }).press('Enter');
-    await expect(page.getByRole('heading', { name: 'This folder is empty' })).toBeVisible();
+    const size = page.locator('.tauri-entry[data-path="/destination/source"] [data-column="size"]');
+    await expect(size).toHaveText('11 Bytes');
     await page.keyboard.press('Control+Shift+Tab');
-    await page.locator('.tauri-entry[data-path="/source/Alpha"]').click();
+    await page.locator('.tauri-entry[data-path="/destination/source/Alpha"]').click();
     await page.keyboard.press('Control+x');
     await expect(page.locator('.footer .msg')).toHaveText('Cut 1 item.');
     await page.keyboard.press('Control+Tab');
     await expect(page.getByRole('button', { name: 'Paste', exact: true })).toBeEnabled();
     const before = await page.evaluate(() => window.listedFolders.slice());
     await page.keyboard.press('Control+v');
-    await expect(page.locator('.tauri-entry-name')).toHaveText('Alpha');
+    await expect(page.locator('.tauri-entry[data-path="/destination/Alpha"]')).toBeVisible();
+    await expect(size).toHaveText('6 Bytes');
     await page.keyboard.press('Control+Shift+Tab');
     await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
     expect(await page.evaluate(() => window.listedFolders)).toEqual(before);
@@ -4304,6 +4308,10 @@ async function keyboardFixture(page, delayFolderSizes = false) {
                 window.cancelledSearch = args.id;
                 return null;
             }
+            if (command === 'toggle_devtools') {
+                window.devtoolsToggles = (window.devtoolsToggles || 0) + 1;
+                return null;
+            }
             if (command === 'toggle_fullscreen') {
                 window.fullscreenToggles = (window.fullscreenToggles || 0) + 1;
                 return null;
@@ -5054,6 +5062,17 @@ test('View menu toggles native full screen and returns focus to View', async ({ 
     await expect(view).toBeFocused();
     await expect(fullscreen).toBeHidden();
     expect(await page.evaluate(() => window.fullscreenToggles)).toBe(1);
+});
+
+test('View menu toggles developer tools and returns focus to View', async ({ page }) => {
+    await keyboardFixture(page);
+    const view = page.locator('.titlebar .menu-item').filter({ hasText: /^View/ });
+    await view.click();
+    const devtools = page.getByRole('button', { name: 'Toggle Developer Tools' });
+    await devtools.click();
+    await expect(view).toBeFocused();
+    await expect(devtools).toBeHidden();
+    expect(await page.evaluate(() => window.devtoolsToggles)).toBe(1);
 });
 
 test('Open in Terminal uses the current or right-clicked folder', async ({ page }) => {

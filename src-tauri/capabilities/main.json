@@ -52,6 +52,7 @@
     "allow-minimize-window",
     "allow-toggle-maximize",
     "allow-toggle-fullscreen",
+    "allow-toggle-devtools",
     "allow-close-window",
     "allow-open-new-window",
     "allow-create-folder",

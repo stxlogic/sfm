@@ -9,33 +9,37 @@ Reclaiming disk space must work when the filesystem is already full. Use **Move 
 | Operation | Linux | Windows |
 | --- | --- | --- |
 | Copy | Creates folders in place and verifies one temporary sibling file at a time. MTP uses exclusive direct creation. | Creates folders in place and verifies one temporary sibling file at a time. |
-| Move | Copies and verifies the whole selection before source cleanup. | Can rename within a fixed local drive. Copy-based moves verify the whole batch before source cleanup. |
-| Permanent Delete | Creates an empty `.efm-delete-*` workspace beside the selection and records recovery metadata in the app config. It renames each verified entry into the workspace before unlinking it. A full target filesystem can prevent workspace creation. A full config filesystem can prevent a journal write. | Removes entries through verified handles. Permanent Delete creates no SFM staging directory. |
+| Move | Copy-based moves verify the entire batch before source cleanup. Cancellation during cleanup can leave some sources in place after others have been removed. | Can rename within a fixed local drive. Copy-based moves verify the entire batch before source cleanup. |
+| Overwrite and Merge | Rechecks approved replacements before publication. Folder Merge preserves destination-only children and prompts separately for matching files. | Same. |
+| Permanent Delete | GVfs MTP deletes entries in place without an isolation workspace. Other Linux paths rename verified entries into an adjacent `.efm-delete-*` workspace before unlinking and record recovery metadata in the app config. A full target or config filesystem can block that isolation path. | Removes entries through verified handles. Permanent Delete creates no SFM staging directory. |
 
 [Linux transfer worker](../src-tauri/src/workers/copy_worker.rs) · [Windows transfer worker](../src-tauri/src/workers/windows_transfer.rs) · [Linux Delete worker](../src-tauri/src/workers/delete_worker.rs) · [Windows Delete worker](../src-tauri/src/workers/windows_delete_worker.rs)
+
+See [Direct transfers and folder merging](direct-transfers-and-merge.md) for space requirements, merge choices, and remaining verification.
 
 ## Nautilus comparison
 
 This comparison is based on the GNOME Nautilus source. GIO handles the actual filesystem or provider operations, so behavior can vary by backend.
 
-| Operation | Nautilus | SFM today and proposed direction |
-| --- | --- | --- |
-| Copy | Passes individual files and their final destinations to GIO and recurses into folders. Nautilus does not stage and verify an entire copy tree before publication. | SFM stages and verifies individual files. Completed files can remain after an interruption. |
-| Move | Tries a native move first with copy fallback disabled. It sends entries that need fallback to a separate recursive transfer path and checks space when that path needs to copy data. | Windows already tries a native rename. Make eligible Linux moves rename-first too. Keep verified Copy followed by source cleanup when data has to cross filesystems. |
-| Overwrite and merge | Sends approved file replacements through GIO overwrite. For directory-on-directory conflicts, it merges into the existing folder and handles conflicts while recursing. Destination-only children remain. Nautilus does not keep an SFM-style overwrite backup. | Linux and Windows offer Merge for same-name folders. Matching files get a separate prompt and destination-only children remain. |
-| Move to Trash and Undo | Uses GIO Trash and records successfully trashed items for Undo. Undo looks up the entries using their original path and deletion time, then attempts to move them back. If Trash is unavailable, Nautilus offers permanent deletion as a separate choice. | Add **Move to Trash** and **Undo Move to Trash**. Restore only the items recorded for that action. If the original name is occupied, leave the Trash item intact and surface the conflict. |
-| Permanent Delete | Calls GIO delete on the entry in place. For a nonempty folder it enumerates and deletes the children, then retries the folder. Nautilus creates no application staging directory for this path. | Make Linux **Delete Permanently** an explicit in-place operation. Windows already deletes in place through verified handles. Give both paths progress and clear partial-failure reporting. |
+| Operation | Nautilus | SFM today | Remaining work |
+| --- | --- | --- | --- |
+| Copy | Passes each file and its final destination to GIO and recurses into folders. | Creates folders in place. For each regular file, SFM writes and verifies a temporary sibling before renaming it into place. GVfs MTP uses exclusive direct creation. | Check available space before writing, including room for the entire incoming file during replacement. |
+| Move | Tries a native move first. For entries that require copying, it checks space and uses a recursive transfer. | Windows can rename entries on the same fixed local drive. Linux and Windows verify the entire copied batch before removing sources. Cancellation during cleanup can leave some sources in place. | Add rename support for eligible Linux moves and verify Windows fallback behavior on mapped drives and UNC paths. |
+| Overwrite and merge | Uses GIO overwrite for approved replacements. Recursively merges folders, resolving conflicts as it encounters them. | Both platforms preserve destination-only children and prompt separately for matching files before merging. SFM rechecks approved replacements before publication. Keeping a nested item during a move retains the entire source batch for review. | Show sizes and modification dates in the conflict dialog when available. |
+| Move to Trash and Undo | Records successful Trash operations. Undo uses the original path and deletion time to locate items. If Trash is unavailable, Nautilus offers permanent deletion separately. | SFM offers permanent deletion only. | Add system Trash and session Undo. If the original name is occupied, keep the item in Trash and report the conflict. |
+| Permanent Delete | Deletes in place through GIO. For a nonempty folder, it deletes the children and retries the folder. | Windows and Linux GVfs MTP delete in place. Other Linux paths require an adjacent workspace and a recovery record, so a full target or config filesystem can block deletion. | Extend in-place deletion to the remaining Linux paths and verify progress and partial-failure reporting. |
+
+**After a move in SFM**, open listings reflect the completed transfers. For example, cutting a file from a subfolder and pasting it into its parent triggers a fresh size scan for the subfolder. Neither listing needs a full reload. The [renderer test](../tests/renderer.spec.js) checks both the size change and the directory requests.
 
 [Nautilus Copy and overwrite](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-operations.c#L4212) · [Directory conflicts and merge](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-operations.c#L4317) · [Move first pass](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-operations.c#L4872) · [Move fallback and space checks](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-operations.c#L5261) · [Trash operation](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-operations.c#L1370) · [Trash Undo](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-undo-operations.c#L1617) · [Permanent deletion](https://github.com/GNOME/nautilus/blob/main/src/nautilus-file-operations.c#L1170)
 
 ## Proposed workflow
 
-### Copy and Move
+### Copy and Move follow-ups
 
 1. Check known staging space requirements before writing. If there is insufficient space, report the shortfall and leave the source and any existing destination intact. Account for both the staged replacement and the time the old destination will remain on disk.
-2. Use an atomic no-replace rename for eligible same-filesystem moves. A simple rename should require no second copy of the file contents. Keep staged Copy and staged cross-filesystem Move for paths that need them.
-3. Stage and verify the replacement, then publish it. An approved overwrite rechecks the destination before publishing the current file. A copy-based Move starts source cleanup only after the entire batch passes verification.
-4. Remove disposable staging on success, cancellation, or a handled failure. If publication succeeded and source cleanup stopped, report the committed destination and any source entries that remain.
+2. Add atomic no-replace rename for eligible Linux same-filesystem moves. Verify the existing Windows rename path and the copy-based fallback on native Windows, including mapped drives and UNC paths.
+3. Exercise low-space transfers and interruption before and during source cleanup. Verify that partial results report the published destinations and any remaining source entries.
 
 ### Move to Trash and Undo
 
@@ -46,7 +50,7 @@ Use the system Trash where supported. Move to Trash remains recoverable and norm
 3. If Trash is unavailable or the operation fails for lack of space, report the failure and offer Delete Permanently as a separate choice. A failed Trash operation must never silently become permanent deletion.
 4. Keep persistent Undo history out of the first implementation. A system Trash item remains available for restoration independently of SFM’s session Undo.
 
-### Permanent Delete in place
+### Permanent Delete in place for remaining Linux paths
 
 1. After the user chooses Delete Permanently, delete the selected entries where they are. Create no workspace, backup, or journal for the operation. Permanent deletion has no Undo.
 2. Preserve protections against escaping the selected tree. On Linux, use directory-relative operations against opened parents, avoid following symlinks, and recheck entries just before removal. An identity check followed by a name-based unlink still has a small race. Review that tradeoff explicitly before replacing the current isolation path.
@@ -66,7 +70,7 @@ flowchart TD
     B -->|Missing record or uncertain ownership| G
 ```
 
-- **Overwrite policy for review.** Immediate cleanup after a verified commit frees the most space. Bounded retention gives a short undo window and adds a disk budget and maintenance work. Avoid an unlimited retention policy.
+- **Overwrite cleanup.** Successful Copy and Move replacements remove disposable overwrite backups. If cleanup cannot establish that a remaining artifact is disposable, keep it for recovery review.
 - **Older leftovers.** Start with a read-only inventory. Report path, size, journal state, and whether an original or isolated entry remains. Automatically remove a workspace only when its identity and disposable contents can be established. A directory name or age alone cannot establish that.
 - **Backups.** Exclude verified active staging when recursively copying with SFM. Keep legacy workspaces and retained originals visible for review. Backup tools outside SFM have their own inclusion rules.
 
@@ -75,7 +79,9 @@ flowchart TD
 | Case | Expected result |
 | --- | --- |
 | Copy or cross-filesystem Move fills the destination during staging | The source and the current file’s previous destination survive. Completed files and partially populated folders can remain. |
+| Cut a file from a subfolder and paste it into its parent | The file appears in the parent, disappears from the open subfolder, and the subfolder’s displayed size updates without a manual refresh. |
 | Eligible same-filesystem Move with little free space | Rename succeeds when the filesystem permits it, without staging a second copy. |
+| Merge same-name folders | Destination-only children survive. Matching files require separate choices. If a nested conflict is kept during Move, the batch's sources remain. |
 | Move to Trash, then Undo | Undo restores only items from the recorded action. If the original name is occupied, both entries survive. |
 | Trash unavailable or full | The item stays in place and SFM offers a separate permanent-delete choice. |
 | Linux permanent Delete with a full target or config filesystem | Delete proceeds without creating a workspace or journal. Unselected entries and symlink targets survive. Verify the behavior when entries or their parents change concurrently. |

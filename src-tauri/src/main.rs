@@ -2670,6 +2670,14 @@ async fn toggle_maximize(window: WebviewWindow) -> Result<(), String> {
     }
 }
 #[tauri::command]
+fn toggle_devtools(window: WebviewWindow) {
+    if window.is_devtools_open() {
+        window.close_devtools();
+    } else {
+        window.open_devtools();
+    }
+}
+#[tauri::command]
 fn toggle_fullscreen(window: WebviewWindow) -> Result<(), String> {
     validate_caller(&window)?;
     let fullscreen = window.is_fullscreen().map_err(|error| error.to_string())?;
@@ -3602,6 +3610,7 @@ fn main() {
             minimize_window,
             toggle_maximize,
             toggle_fullscreen,
+            toggle_devtools,
             close_window,
             open_new_window
         ])
