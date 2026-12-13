@@ -113,7 +113,16 @@ pub(crate) fn available_write_space(directory: &std::fs::File) -> Option<u64> {
         .then(|| space.f_bavail.saturating_mul(space.f_frsize))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(windows)]
+pub(crate) fn check_write_space(directory: &std::path::Path, required: u64) -> std::io::Result<()> {
+    let available = directory
+        .to_str()
+        .and_then(|path| disk_space(path, true).ok())
+        .map(|space| space.available);
+    check_available_space(available, required)
+}
+
+#[cfg(any(target_os = "linux", windows))]
 pub(crate) fn check_available_space(available: Option<u64>, required: u64) -> std::io::Result<()> {
     let Some(available) = available else {
         return Ok(());

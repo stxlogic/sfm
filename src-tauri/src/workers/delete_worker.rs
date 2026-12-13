@@ -478,6 +478,8 @@ fn remove_entry(
         AtFlags::empty()
     };
     let Some(workspace) = workspace else {
+        // Linux has no conditional unlink by inode. Minimize the residual
+        // name-swap window by checking on the pinned parent immediately before unlink.
         verify_entry(parent, entry)?;
         unlinkat(parent, name, flags)?;
         *removed += 1;
@@ -572,7 +574,9 @@ impl DeletePlan {
     }
 
     pub fn execute(self, flag: &AtomicBool, progress: impl FnMut(usize, usize)) -> DeleteResult {
-        self.execute_checked(flag, progress, &|_, _, _| Ok(()))
+        // Explicit permanent deletion must work without allocating workspace
+        // blocks or a recovery journal. Move cleanup still uses execute_checked.
+        self.execute_plan(flag, progress, &|_, _, _| Ok(()), false)
     }
 
     pub fn execute_checked(
@@ -680,7 +684,52 @@ mod tests {
     }
 
     #[test]
-    fn direct_device_delete_uses_no_workspace_and_preserves_new_children() {
+    #[ignore = "requires a disposable tmpfs capped at 128 KiB and 32 inodes"]
+    fn permanent_delete_on_exhausted_tmpfs() {
+        let mount = std::path::PathBuf::from(std::env::var_os("SFM_TEST_TMPFS").unwrap());
+        assert_eq!(
+            crate::common::devices::filesystem_type(&mount).as_deref(),
+            Some("tmpfs")
+        );
+        let directory = fs::File::open(&mount).unwrap();
+        let stats = || rustix::fs::fstatvfs(&directory).unwrap();
+        assert_eq!(stats().f_blocks * stats().f_frsize, 128 * 1024);
+        assert_eq!(stats().f_files, 32);
+        super::recovery::configure(&mount);
+        for inodes in [false, true] {
+            let root = tempfile::tempdir_in(&mount).unwrap();
+            let selected = root.path().join("selected");
+            fs::write(&selected, "release").unwrap();
+            fs::write(root.path().join("keep"), "safe").unwrap();
+            for index in 0..33 {
+                let filler = root.path().join(index.to_string());
+                let write = if inodes {
+                    fs::write(filler, [])
+                } else {
+                    fs::write(filler, vec![0u8; 131072])
+                };
+                if let Err(error) = write {
+                    assert_eq!(error.raw_os_error(), Some(libc::ENOSPC));
+                    break;
+                }
+            }
+            if inodes {
+                assert_eq!(stats().f_favail, 0);
+            } else {
+                assert_eq!(stats().f_bavail, 0);
+            }
+            let flag = AtomicBool::new(false);
+            let plan = scan(root.path(), &["selected".into()], &flag, |_| {}).unwrap();
+            let result = plan.execute(&flag, |_, _| {});
+            assert_eq!(result.completed, ["selected"]);
+            assert!(stats().f_favail > 0 && stats().f_bavail > 0);
+            assert_eq!(fs::read(root.path().join("keep")).unwrap(), b"safe");
+            assert!(!mount.join("delete-recovery").exists());
+        }
+    }
+
+    #[test]
+    fn permanent_delete_uses_no_workspace_and_preserves_new_children() {
         let nonce = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -692,20 +741,15 @@ mod tests {
         let flag = AtomicBool::new(false);
         let plan = scan(&root, &["selected".into(), "other".into()], &flag, |_| {}).unwrap();
         fs::write(root.join("selected/new"), "keep").unwrap();
-        let result = plan.execute_plan(
-            &flag,
-            |_, _| {
-                assert!(fs::read_dir(&root).unwrap().all(|entry| {
-                    !entry
-                        .unwrap()
-                        .file_name()
-                        .to_string_lossy()
-                        .starts_with(".efm-delete-")
-                }));
-            },
-            &|_, _, _| Ok(()),
-            false,
-        );
+        let result = plan.execute(&flag, |_, _| {
+            assert!(fs::read_dir(&root).unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".efm-delete-")
+            }));
+        });
         assert_eq!(result.completed, ["other"]);
         assert_eq!(result.failures.len(), 1);
         assert_eq!(result.removed, 2);

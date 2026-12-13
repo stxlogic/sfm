@@ -24,6 +24,10 @@ pub struct CopyConflict {
     pub expected: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge: Option<Vec<MergeFile>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename: Option<String>,
+    #[serde(default)]
+    pub incompatible: bool,
 }
 
 /**
@@ -119,10 +123,9 @@ impl CopyConflict {
         version: fn(&Path) -> io::Result<String>,
     ) -> io::Result<Self> {
         let mut merge = None;
-        if expected.starts_with("tree:")
-            && real_folder(Path::new(source))?
-            && real_folder(destination)?
-        {
+        let folder = real_folder(Path::new(source))?;
+        let existing_folder = real_folder(destination)?;
+        if expected.starts_with("tree:") && folder && existing_folder {
             let mut files = Vec::new();
             inspect_children(
                 Path::new(source),
@@ -140,7 +143,24 @@ impl CopyConflict {
             destination: destination.to_string_lossy().into_owned(),
             expected,
             merge,
+            rename: None,
+            incompatible: folder != existing_folder,
         })
+    }
+
+    pub fn target(&self, original: &Path) -> io::Result<PathBuf> {
+        let Some(name) = &self.rename else {
+            return Ok(original.to_owned());
+        };
+        crate::validate_entry_name(name).map_err(io::Error::other)?;
+        let target = original.with_file_name(name);
+        match fs::symlink_metadata(&target) {
+            Ok(_) => Err(io::Error::other(
+                "The new name is already in use. Choose another name.",
+            )),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(target),
+            Err(error) => Err(error),
+        }
     }
 
     pub fn merge_choices(&self) -> io::Result<MergeChoices> {

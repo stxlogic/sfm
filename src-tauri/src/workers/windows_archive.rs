@@ -61,6 +61,8 @@ pub fn compress_with_recovery(
         }) {
             result.conflicts.push(CopyConflict {
                 merge: None,
+                rename: None,
+                incompatible: false,
                 source: first.clone(),
                 destination: output,
                 expected,
@@ -93,6 +95,8 @@ pub fn compress_with_recovery(
                 if let Some(expected) = windows_replace::version(&target)? {
                     result.conflicts.push(CopyConflict {
                         merge: None,
+                        rename: None,
+                        incompatible: false,
                         source: first.clone(),
                         destination: output,
                         expected,

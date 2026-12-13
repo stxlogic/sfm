@@ -23,6 +23,7 @@
     "allow-eject-device",
     "allow-format-device",
     "allow-recover-interrupted-deletes",
+    "allow-trash-action",
     "allow-list-directory",
     "allow-list-recent",
     "allow-load-recent-entry",

@@ -232,6 +232,8 @@ struct CopyJobs {
 
 #[derive(Default)]
 struct FileWindow {
+    #[cfg(target_os = "linux")]
+    trash_history: Mutex<Vec<Vec<workers::trash::Record>>>,
     copies: Arc<CopyJobs>,
     deletes: Arc<DeleteJobs>,
     searches: Arc<common::search::Searches>,
@@ -443,6 +445,11 @@ async fn start_copy(
     let (permit, destinations) = {
         use common::operation_queue::PathAccess;
         let queue = queue.inner().clone();
+        let renames: std::collections::HashMap<_, _> = overwrites
+            .iter()
+            .filter(|choice| choice.rename.is_some())
+            .map(|choice| (choice.source.clone(), choice.clone()))
+            .collect();
         let destination = destination.clone();
         let sources = sources.clone();
         tauri::async_runtime::spawn_blocking(move || {
@@ -455,8 +462,23 @@ async fn start_copy(
                     mode, &sources, &canonical,
                 )?]
             } else {
-                workers::copy_worker::planned_destinations(&sources, directory)
-                    .map_err(|error| error.to_string())?
+                let mut targets = workers::copy_worker::planned_destinations(&sources, directory)
+                    .map_err(|error| error.to_string())?;
+                for (source, target) in sources.iter().zip(&mut targets) {
+                    if let Some(choice) = renames.get(source) {
+                        *target = choice.target(target).map_err(|error| error.to_string())?;
+                    }
+                }
+                if !renames.is_empty()
+                    && targets
+                        .iter()
+                        .collect::<std::collections::HashSet<_>>()
+                        .len()
+                        != targets.len()
+                {
+                    return Err("Two items have the same destination name".to_owned());
+                }
+                targets
             };
             let mut paths =
                 vec![PathAccess::transfer_directory(directory).map_err(|error| error.to_string())?];
@@ -1558,6 +1580,39 @@ fn system_color_scheme(window: WebviewWindow) -> Result<Option<&'static str>, St
     }
     #[cfg(not(target_os = "linux"))]
     Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+#[tauri::command]
+async fn trash_action(
+    window: WebviewWindow,
+    queue: State<'_, common::operation_queue::OperationQueue>,
+    paths: Vec<String>,
+    undo: bool,
+) -> Result<workers::trash::Outcome, String> {
+    validate_caller(&window)?;
+    let state = file_window(&window)?;
+    if paths.len() > 100_000 || undo != paths.is_empty() {
+        return Err("Invalid Trash selection".into());
+    }
+    for path in &paths {
+        validate_local_path(path)?;
+        if path.ends_with("/.")
+            || path.ends_with('/')
+            || Path::new(path)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err("Invalid Trash path".into());
+        }
+    }
+    let permit = queue.try_start()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let _permit = permit;
+        workers::trash::run(paths, &mut state.trash_history.lock().unwrap())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -3569,6 +3624,8 @@ fn main() {
             unmount_device,
             eject_device,
             format_device,
+            #[cfg(target_os = "linux")]
+            trash_action,
             recover_interrupted_deletes,
             list_directory,
             list_recent,

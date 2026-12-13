@@ -1674,3 +1674,7 @@ html.window-maximized {
 #col_context_menu .col_context_menu_item span {
     padding: 0;
 }
+
+.tauri-delete-form .tauri-delete-actions { flex-wrap: wrap; }
+.tauri-delete-confirm { color: var(--error, #c63838); }
+[data-action="undo-trash"][hidden], .tauri-trash[hidden] { display: none; }

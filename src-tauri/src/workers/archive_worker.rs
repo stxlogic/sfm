@@ -215,6 +215,8 @@ pub fn run(
         return Ok(CopyResult {
             conflicts: vec![CopyConflict {
                 merge: None,
+                rename: None,
+                incompatible: false,
                 source: original.clone(),
                 destination: target.to_string_lossy().into_owned(),
                 expected,
@@ -342,6 +344,8 @@ pub fn run(
             {
                 result.conflicts.push(CopyConflict {
                     merge: None,
+                    rename: None,
+                    incompatible: false,
                     source: original.clone(),
                     destination: target.to_string_lossy().into_owned(),
                     expected: copy_worker::overwrite_version(target, flag)

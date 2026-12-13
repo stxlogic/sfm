@@ -62,7 +62,10 @@ pub fn run(
             }
         };
         let outcome = (|| -> io::Result<()> {
-            let target = copy_destination(path, destination, move_sources)?;
+            let mut target = copy_destination(path, destination, move_sources)?;
+            if let Some(choice) = overwrites.iter().find(|item| item.source == *source) {
+                target = choice.target(&target)?;
+            }
             let _parent = hold_directory(
                 path.parent()
                     .ok_or_else(|| io::Error::other("Expected a source folder"))?,
@@ -73,7 +76,8 @@ pub fn run(
             let mut merge = None;
             if let Some(token) = &expected {
                 let Some(choice) = overwrites.iter().find(|choice| {
-                    choice.source == *source
+                    choice.rename.is_none()
+                        && choice.source == *source
                         && choice.destination == output
                         && choice.expected == *token
                 }) else {
@@ -142,6 +146,8 @@ pub fn run(
                         if let Some(expected) = windows_replace::version(&target)? {
                             result.conflicts.push(CopyConflict {
                                 merge: None,
+                                rename: None,
+                                incompatible: false,
                                 source: source.clone(),
                                 destination: output,
                                 expected,
@@ -478,6 +484,7 @@ fn publish_file(
     let destination = target
         .parent()
         .ok_or_else(|| io::Error::other("Expected a destination folder"))?;
+    crate::common::devices::check_write_space(destination, metadata.len())?;
     let mut staged = staged_file(destination, ".sfm-copy-")?;
     let mut buffer = vec![0; 128 * 1024];
     loop {

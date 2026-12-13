@@ -565,6 +565,10 @@ impl FileTransfer<'_> {
             let input_path = anchored_directory(&input);
             for child in fs::read_dir(&input_path)? {
                 let name = child?.file_name();
+                if is_active_workspace(&input_path.join(&name)) {
+                    self.skipped.insert(relative.join(&name));
+                    continue;
+                }
                 self.copy_entry(
                     &input_path.join(&name),
                     &output.join(&name),
@@ -1300,6 +1304,9 @@ fn estimate_transfer(sources: &[String], flag: &AtomicBool) -> (Vec<Option<u64>>
         entries: &mut usize,
     ) -> io::Result<()> {
         cancelled(flag)?;
+        if depth > 0 && is_active_workspace(path) {
+            return Ok(());
+        }
         if depth > MAX_DEPTH || *entries >= MAX_ENTRIES {
             return Err(io::Error::other("Copy size scan limit exceeded"));
         }
@@ -1352,8 +1359,114 @@ pub fn transfer(
     )
 }
 
-// ponytail: use verified copy then guarded cleanup on every filesystem; a rename
-// fast path can be added once it offers the same verification/recovery contract.
+// Only rename a fully planned local selection. A mixed batch must finish
+// copying and verifying every entry before any source is removed.
+fn try_local_move(
+    sources: &[String],
+    targets: &[PathBuf],
+    directory: &File,
+    flag: &AtomicBool,
+    result: &mut CopyResult,
+    progress: &mut impl FnMut(TransferProgress),
+) -> bool {
+    let Some(parent) = targets.first().and_then(|path| path.parent()) else {
+        return false;
+    };
+    let anchored = anchored_directory(directory);
+    let Ok(metadata) = directory.metadata() else {
+        return false;
+    };
+    if !matches!(
+        crate::common::devices::filesystem_type(parent).as_deref(),
+        Some("ext2" | "ext3" | "ext4" | "btrfs" | "xfs" | "tmpfs" | "f2fs" | "zfs" | "overlay")
+    ) {
+        return false;
+    }
+    let mut planned = Vec::with_capacity(sources.len());
+    let mut names = std::collections::HashSet::new();
+    for (source, target) in sources.iter().zip(targets) {
+        if flag.load(Ordering::Acquire) {
+            result.cancelled = true;
+            return true;
+        }
+        let source = Path::new(source);
+        let (Some(name), Some(from)) = (source.file_name(), source.parent()) else {
+            return false;
+        };
+        let Ok(from) = from.canonicalize() else {
+            return false;
+        };
+        let path = from.join(name);
+        let Ok(stat) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if stat.dev() != metadata.dev()
+            || from == parent
+            || parent.starts_with(&path)
+            || target != &parent.join(name)
+            || !names.insert(name)
+            || !matches!(exists(target), Ok(false))
+        {
+            return false;
+        }
+        planned.push((path, stat.ino(), anchored.join(name)));
+    }
+
+    progress(TransferProgress::Estimate {
+        bytes: 0,
+        entries: planned.len(),
+    });
+    for (index, (path, inode, target)) in planned.into_iter().enumerate() {
+        if flag.load(Ordering::Acquire) {
+            result.cancelled = true;
+            break;
+        }
+        let rename = || -> io::Result<()> {
+            let source_parent = File::open(path.parent().unwrap())?;
+            let source = anchored_directory(&source_parent).join(path.file_name().unwrap());
+            let stat = fs::symlink_metadata(&source)?;
+            if stat.dev() != metadata.dev()
+                || stat.ino() != inode
+                || identity(parent)? != identity(&anchored)?
+            {
+                return Err(io::Error::other("Move source or destination changed"));
+            }
+            cancelled(flag)?;
+            crate::common::libfs::rename_noreplace(&source, &target)
+        };
+        if let Err(error) = rename() {
+            if error.kind() == io::ErrorKind::Interrupted && flag.load(Ordering::Acquire) {
+                result.cancelled = true;
+                break;
+            }
+            // Restart through normal conflict handling or verified copy only
+            // while the entire selection is still at its original location.
+            if index == 0
+                && matches!(
+                    error.raw_os_error(),
+                    Some(
+                        libc::EXDEV | libc::EOPNOTSUPP | libc::ENOSYS | libc::EINVAL | libc::EEXIST
+                    )
+                )
+            {
+                return false;
+            }
+            result.failures.push(CopyFailure {
+                source: sources[index].clone(),
+                message: error.to_string(),
+            });
+            break;
+        }
+        result
+            .completed
+            .push(targets[index].to_string_lossy().into_owned());
+        result.changed_destinations.push(targets[index].clone());
+        result.moved_sources.push(sources[index].clone());
+        progress(TransferProgress::Entry(index + 1));
+    }
+    true
+}
+
 pub(super) struct DestinationLock(pub(super) File);
 
 impl Drop for DestinationLock {
@@ -1454,31 +1567,55 @@ pub fn transfer_with_progress(
     {
         return result;
     }
+    if move_sources && overwrites.is_empty() {
+        if let Some(targets) = destinations {
+            if try_local_move(sources, targets, &lock.0, flag, &mut result, &mut progress) {
+                return result;
+            }
+        }
+    }
     let (sizes, entries) = estimate_transfer(sources, flag);
     if let Some(bytes) = sizes.iter().try_fold(0u64, |total, size| {
         size.map(|bytes| total.saturating_add(bytes))
     }) {
-        // A replacement frees the previous file before staging the next.
-        // Only require the combined size for wholly new selections.
-        let all_new = overwrites.is_empty()
-            && sources.iter().enumerate().all(|(index, source)| {
-                let target = match destinations {
-                    Some(paths) => paths[index].clone(),
-                    None => match Path::new(source).file_name() {
-                        Some(name) => destination.join(name),
-                        None => return false,
-                    },
-                };
-                matches!(exists(&target), Ok(false))
+        // The old file stays allocated until publication. Count each incoming
+        // file in full, then credit only blocks that replacing it could free.
+        // Recheck actual capacity on every write (open handles, snapshots).
+        let mut growth = 0i128;
+        let mut peak = 0u64;
+        for (index, source) in sources.iter().enumerate() {
+            let Some(name) = Path::new(source).file_name() else {
+                continue;
+            };
+            let target =
+                destinations.map_or_else(|| destination.join(name), |paths| paths[index].clone());
+            let credit = match fs::symlink_metadata(&target) {
+                Err(error) if error.kind() == io::ErrorKind::NotFound => 0,
+                Ok(old)
+                    if old.is_file()
+                        && overwrites.iter().any(|choice| {
+                            choice.source == *source && Path::new(&choice.destination) == target
+                        }) =>
+                {
+                    if old.nlink() == 1 {
+                        old.blocks().saturating_mul(512)
+                    } else {
+                        0
+                    }
+                }
+                // Merges can skip nested files. Check each leaf as it is written.
+                _ => continue,
+            };
+            growth += i128::from(sizes[index].unwrap());
+            peak = peak.max(growth.clamp(0, u64::MAX as i128) as u64);
+            growth -= i128::from(credit);
+        }
+        if let Err(error) = crate::common::devices::check_write_space(&lock.0, peak) {
+            result.failures.push(CopyFailure {
+                source: destination.to_string_lossy().into_owned(),
+                message: error.to_string(),
             });
-        if all_new {
-            if let Err(error) = crate::common::devices::check_write_space(&lock.0, bytes) {
-                result.failures.push(CopyFailure {
-                    source: destination.to_string_lossy().into_owned(),
-                    message: error.to_string(),
-                });
-                return result;
-            }
+            return result;
         }
         progress(TransferProgress::Estimate { bytes, entries });
     }
@@ -1488,7 +1625,9 @@ pub fn transfer_with_progress(
             result.cancelled = true;
             break;
         }
-        let overwrite = overwrites.iter().find(|choice| &choice.source == source);
+        let overwrite = overwrites
+            .iter()
+            .find(|choice| choice.rename.is_none() && &choice.source == source);
         match copy_one(
             Path::new(source),
             destination,
@@ -1786,6 +1925,31 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(!delete_source.exists());
+    }
+
+    #[test]
+    fn backup_excludes_only_registered_active_staging() {
+        let root = CleanupPath(fixture("backup"));
+        let source = root.0.join("source");
+        let destination = root.0.join("destination");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let (workspace, _active) = super::create_workspace(&source).unwrap();
+        fs::write(workspace.join("partial"), "ignore").unwrap();
+        fs::write(source.join(".efm-copy-personal"), "keep").unwrap();
+        let sources = [source.to_str().unwrap().to_owned()];
+        let flag = AtomicBool::new(false);
+        assert_eq!(super::estimate_transfer(&sources, &flag).0, [Some(4)]);
+        let result = copy(&sources, &destination, &flag, |_| {});
+        assert_eq!(result.completed.len(), 1);
+        assert_eq!(
+            fs::read(destination.join("source/.efm-copy-personal")).unwrap(),
+            b"keep"
+        );
+        assert!(!destination
+            .join("source")
+            .join(workspace.file_name().unwrap())
+            .exists());
     }
 
     #[test]
@@ -2131,9 +2295,10 @@ mod tests {
                     |_| {},
                 );
             } else {
+                // Simulate a legacy journal from before permanent deletion went in place.
                 delete_worker::scan(&source, &["tree".into()], &flag, |_| {})
                     .unwrap()
-                    .execute(&flag, |_, _| {});
+                    .execute_checked(&flag, |_, _| {}, &|_, _, _| Ok(()));
             }
             return;
         }
@@ -2486,6 +2651,123 @@ mod tests {
         assert_eq!(fs::read(root.join("destination/file")).unwrap(), b"new");
         assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn planned_move_renames_tree_and_sparse_file_without_copying() {
+        let root = CleanupPath(fixture("rename"));
+        let destination = root.0.join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        let tree = root.0.join("tree");
+        fs::create_dir(&tree).unwrap();
+        fs::write(tree.join("child"), "data").unwrap();
+        let sparse = root.0.join("sparse");
+        let space = rustix::fs::fstatvfs(fs::File::open(&destination).unwrap()).unwrap();
+        fs::File::create(&sparse)
+            .unwrap()
+            .set_len(space.f_bavail * space.f_frsize + 1)
+            .unwrap();
+        let originals = [identity(&tree).unwrap(), identity(&sparse).unwrap()];
+        let sources = [tree, sparse].map(|path| path.to_str().unwrap().to_owned());
+        let targets = super::planned_destinations(&sources, &destination).unwrap();
+        let result = super::transfer_with_progress(
+            &sources,
+            &destination,
+            Some(&targets),
+            &[],
+            true,
+            &AtomicBool::new(false),
+            |event| assert!(!matches!(event, super::TransferProgress::Written(_))),
+        );
+        assert_eq!(result.moved_sources, sources);
+        assert_eq!(result.completed.len(), 2);
+        assert_eq!(result.changed_destinations, targets);
+        for (path, original) in targets.iter().zip(originals) {
+            assert_eq!(identity(path).unwrap(), original);
+        }
+        assert_eq!(fs::read(destination.join("tree/child")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn planned_move_handles_late_collision_and_cancellation() {
+        for cancel in [false, true] {
+            let root = CleanupPath(fixture("rename-race"));
+            let destination = root.0.join("destination");
+            fs::create_dir_all(&destination).unwrap();
+            let sources = ["one", "two"].map(|name| {
+                let path = root.0.join(name);
+                fs::write(&path, "original").unwrap();
+                path.to_str().unwrap().to_owned()
+            });
+            let targets = super::planned_destinations(&sources, &destination).unwrap();
+            let flag = AtomicBool::new(false);
+            let result = super::transfer_with_progress(
+                &sources,
+                &destination,
+                Some(&targets),
+                &[],
+                true,
+                &flag,
+                |event| {
+                    if matches!(event, super::TransferProgress::Entry(1)) {
+                        if cancel {
+                            flag.store(true, Ordering::Release);
+                        } else {
+                            fs::write(&targets[1], "late").unwrap();
+                        }
+                    }
+                },
+            );
+            assert_eq!(result.cancelled, cancel);
+            assert_eq!(result.moved_sources, sources[..1]);
+            assert_eq!(result.changed_destinations, targets[..1]);
+            assert_eq!(fs::read(&sources[1]).unwrap(), b"original");
+            if !cancel {
+                assert_eq!(fs::read(&targets[1]).unwrap(), b"late");
+                assert_eq!(result.failures.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn planned_move_verifies_mixed_filesystems_before_cleanup() {
+        use std::os::unix::fs::MetadataExt;
+        let root = CleanupPath(fixture("mixed"));
+        let destination = root.0.join("destination");
+        fs::create_dir_all(&destination).unwrap();
+        let shared = std::path::Path::new("/dev/shm");
+        if !shared.is_dir()
+            || fs::metadata("/dev/shm").unwrap().dev() == fs::metadata(&destination).unwrap().dev()
+        {
+            return;
+        }
+        let path = shared.join(root.0.file_name().unwrap());
+        fs::create_dir(&path).unwrap();
+        let other = CleanupPath(path);
+        let sources = [root.0.join("local"), other.0.join("other")].map(|path| {
+            fs::write(&path, "original").unwrap();
+            path.to_str().unwrap().to_owned()
+        });
+        let targets = super::planned_destinations(&sources, &destination).unwrap();
+        let flag = AtomicBool::new(false);
+        let result = super::transfer_with_progress(
+            &sources,
+            &destination,
+            Some(&targets),
+            &[],
+            true,
+            &flag,
+            |event| {
+                if matches!(event, super::TransferProgress::Written(_)) && targets[0].exists() {
+                    flag.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(result.cancelled);
+        assert!(result.moved_sources.is_empty());
+        for source in sources {
+            assert_eq!(fs::read(source).unwrap(), b"original");
+        }
     }
 
     #[test]
@@ -3127,6 +3409,64 @@ mod tests {
             std::path::Path::new("missing-source")
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn rename_conflict_validates_name_and_preserves_both_types() {
+        let root = CleanupPath(fixture("rename-conflict"));
+        let dest = root.0.join("destination");
+        fs::create_dir_all(dest.join("item")).unwrap();
+        let source = root.0.join("item");
+        fs::write(&source, "incoming").unwrap();
+        let sources = [source.to_string_lossy().into_owned()];
+        let flag = AtomicBool::new(false);
+        let mut choices = copy(&sources, &dest, &flag, |_| {}).conflicts;
+        assert!(choices[0].incompatible);
+        let original = dest.join("item");
+        for name in ["../outside", "item", ""] {
+            choices[0].rename = Some(name.into());
+            assert!(choices[0].target(&original).is_err());
+        }
+        choices[0].rename = Some("new".into());
+        let targets = [choices[0].target(&original).unwrap()];
+        let result = super::transfer_with_progress(
+            &sources,
+            &dest,
+            Some(&targets),
+            &choices,
+            true,
+            &flag,
+            |_| {},
+        );
+        assert_eq!(result.moved_sources, sources);
+        assert!(original.is_dir());
+        assert_eq!(fs::read(dest.join("new")).unwrap(), b"incoming");
+    }
+
+    #[test]
+    fn oversized_replacement_stops_before_publishing_earlier_files() {
+        let root = CleanupPath(fixture("replacement-space"));
+        let dest = root.0.join("destination");
+        fs::create_dir_all(&dest).unwrap();
+        fs::write(dest.join("second"), "old").unwrap();
+        let sources =
+            ["first", "second"].map(|name| root.0.join(name).to_string_lossy().into_owned());
+        fs::write(&sources[0], "first").unwrap();
+        let space = rustix::fs::fstatvfs(fs::File::open(&dest).unwrap()).unwrap();
+        fs::File::create(&sources[1])
+            .unwrap()
+            .set_len(space.f_bavail * space.f_frsize + 1024 * 1024 * 1024)
+            .unwrap();
+        let flag = AtomicBool::new(false);
+        let review = super::transfer(&sources, &dest, &[], true, &flag, |_| {});
+        assert_eq!(review.conflicts.len(), 1);
+        let result = super::transfer(&sources, &dest, &review.conflicts, true, &flag, |_| {});
+        assert!(result.failures[0].message.contains("bytes short"));
+        assert!(!dest.join("first").exists());
+        assert_eq!(fs::read(dest.join("second")).unwrap(), b"old");
+        assert!(sources
+            .iter()
+            .all(|path| std::path::Path::new(path).exists()));
     }
 
     #[test]

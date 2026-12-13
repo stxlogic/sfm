@@ -16,6 +16,7 @@ fn main() {
         "eject_device",
         "format_device",
         "recover_interrupted_deletes",
+        "trash_action",
         "list_directory",
         "list_recent",
         "load_recent_entry",

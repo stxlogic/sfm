@@ -296,6 +296,42 @@ test('move updates both open folders without relisting either one', async ({ pag
     expect(await page.evaluate(() => window.listedFolders)).toEqual(before);
 });
 
+test('Move to Trash and Undo restore the listing without permanent deletion', async ({ page }) => {
+    await page.addInitScript(() => {
+        Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
+        const entry = { name: 'Alpha', path: '/home/test/Alpha', size: 2 };
+        window.trashCalls = [];
+        window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'delete_supported') return true;
+            if (command === 'list_directory') return { entries: [entry], failures: [] };
+            if (command === 'entry_properties') return entry;
+            if (command === 'start_delete') window.trashCalls.push('permanent');
+            if (command === 'trash_action') {
+                window.trashCalls.push(args.paths);
+                if (window.trashCalls.length === 1) throw new Error('Trash unavailable');
+                return { completed: [entry.path], errors: [], canUndo: Boolean(args.paths.length) };
+            }
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    const alpha = page.locator('.tauri-entry-name').filter({ hasText: 'Alpha' });
+    await alpha.click();
+    await page.keyboard.press('Delete');
+    const trash = page.getByRole('button', { name: 'Move to Trash', exact: true });
+    await trash.click();
+    await expect(page.locator('.footer .msg')).toContainText('Trash unavailable');
+    await expect(alpha).toBeVisible();
+    await page.keyboard.press('Delete');
+    await trash.click();
+    await expect(alpha).toHaveCount(0);
+    await page.keyboard.press('Control+z');
+    await expect(alpha).toBeVisible();
+    expect(await page.evaluate(() => window.trashCalls)).toEqual([['/home/test/Alpha'], ['/home/test/Alpha'], []]);
+});
+
 test('delete requires confirmation and removes completed cards in place', async ({ page }) => {
     await page.addInitScript(() => {
         window.deleteCalls = [];
@@ -327,12 +363,12 @@ test('delete requires confirmation and removes completed cards in place', async 
     await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
     await page.keyboard.press('Delete');
     const dialog = page.getByRole('dialog', { name: 'Delete items?' });
-    await expect(dialog).toContainText('Permanently delete "Alpha"');
+    await expect(dialog).toContainText('"Alpha"');
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     expect(await page.evaluate(() => window.deleteCalls)).toEqual([]);
     await page.evaluate(() => { window.retainedCard = document.querySelector('.tauri-entry[data-path="/home/test/Beta"]'); });
     await page.getByRole('button', { name: 'Delete', exact: true }).click();
-    await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Delete Permanently', exact: true }).click();
     await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
     expect(await page.evaluate(() => window.retainedCard === document.querySelector('.tauri-entry[data-path="/home/test/Beta"]'))).toBe(true);
     await expect(filter).toHaveText('a');
@@ -1131,7 +1167,7 @@ test('Recent and Dashboard mutate selected entries by their real paths', async (
     await page.keyboard.press('Delete');
     const dialog = page.getByRole('dialog', { name: 'Delete items?' });
     await expect(dialog).toContainText('2 selected items');
-    await dialog.getByRole('button', { name: 'Delete', exact: true }).click();
+    await dialog.getByRole('button', { name: 'Delete Permanently', exact: true }).click();
     await expect(same).toHaveCount(0);
     await page.getByRole('tab', { name: 'Recent', exact: true }).click();
     await expect(same).toHaveCount(0);
@@ -2332,6 +2368,29 @@ test('dragging selected items to a folder moves them and keeps the overwrite des
     expect(await page.evaluate(() => window.dragTransferCalls[1])).toEqual({
         sources: ['/home/test/Alpha'], destination: '/home/test/Folder', overwrites: [conflict], moveSources: true
     });
+});
+
+test('Rename resolves a file and folder collision without overwrite approval', async ({ page }) => {
+    await installFileDragFixture(page);
+    const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+    await alpha.click();
+    await dragFileTo(page, alpha, page.getByRole('button', { name: 'Folder', exact: true }));
+    await page.mouse.up();
+    const conflict = { source: '/home/test/Alpha', destination: '/home/test/Folder/Alpha', expected: 'tree:before', incompatible: true };
+    await page.evaluate(conflict => window.dragTransferChannels[0].onmessage({
+        phase: 'finished', result: { completed: [], movedSources: [], conflicts: [conflict], failures: [], cancelled: false }
+    }), conflict);
+    const dialog = page.getByRole('dialog');
+    await expect(dialog.getByRole('button', { name: 'Overwrite' })).toHaveCount(0);
+    await dialog.getByRole('button', { name: 'Rename' }).click();
+    const input = dialog.getByRole('textbox', { name: 'New destination name' });
+    await input.fill('../escape');
+    await input.press('Enter');
+    await expect(dialog).toBeVisible();
+    await input.fill('New Alpha');
+    await input.press('Enter');
+    await expect(dialog).toBeHidden();
+    expect(await page.evaluate(() => window.dragTransferCalls[1].overwrites)).toEqual([{ ...conflict, rename: 'New Alpha' }]);
 });
 
 test('move conflict choices keep deferred files in the same transfer', async ({ page }) => {

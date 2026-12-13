@@ -1149,11 +1149,11 @@ function applyConflictChoices(overwriteRemaining) {
         if (state.nested) {
             for (const file of state.remaining) file.replace = !file.incompatible;
         } else {
-            state.chosen.push(...state.remaining);
+            state.chosen.push(...state.remaining.filter(item => !item.incompatible));
         }
     }
     if (!state.nested) {
-        const files = state.chosen.flatMap(choice => choice.merge || []);
+        const files = state.chosen.flatMap(choice => choice.rename ? [] : choice.merge || []);
         if (files.length) {
             state.nested = true;
             state.remaining = files;
@@ -1174,6 +1174,14 @@ function applyConflictChoices(overwriteRemaining) {
         overwrites: state.chosen, mode: state.mode, archiveFormat: state.archiveFormat, destination: state.path, clipboard: state.clipboard
     });
 }
+
+const conflictDetails = new IntersectionObserver(records => {
+    for (const { isIntersecting, target } of records) {
+        if (!isIntersecting) continue;
+        conflictDetails.unobserve(target);
+        if (target.isConnected) target.loadDetails();
+    }
+}, { root: conflictList });
 
 function conflictItem(label, path, entry, readProperties = false) {
     const item = document.createElement('div');
@@ -1200,8 +1208,9 @@ function conflictItem(label, path, entry, readProperties = false) {
         details.textContent = [size, modified].filter(Boolean).join(' · ');
     };
     showDetails(entry);
-    if (readProperties && entry?.isDirectory == null) {
-        void invoke('entry_properties', { path }).then(showDetails, () => {});
+    if (readProperties && entry?.mtime == null) {
+        item.loadDetails = () => invoke('entry_properties', { path }).then(showDetails, () => {});
+        conflictDetails.observe(item);
     }
     return item;
 }
@@ -1231,11 +1240,14 @@ function renderConflictChoices(state) {
         : nested ? 'Files with the same name'
         : allFolders ? single ? 'Merge folders?' : 'Merge folders'
         : mode === 'move' ? 'Move conflicts' : 'Copy conflicts';
-    document.querySelector('#tauri-conflict-description').textContent = folderCount
+    document.querySelector('#tauri-conflict-description').textContent = conflicts.every(item => item.incompatible)
+        ? nested ? 'These items will be kept because their types differ.' : 'Keep the existing item or rename the incoming item.'
+        : folderCount
         ? 'Merge combines the folders and keeps existing items. You’ll choose what to do with matching files next.'
         : nested && mode === 'move'
             ? 'Overwrite replaces the existing file. Keeping any match leaves all move sources in place.'
             : 'Keep leaves the existing item unchanged. Overwrite replaces it with the incoming file.';
+    conflictDetails.disconnect();
     conflictList.replaceChildren();
     conflictList.scrollTop = 0;
     const existing = new Map();
@@ -1248,31 +1260,59 @@ function renderConflictChoices(state) {
     conflictDialog.querySelector('.tauri-conflict-skip').hidden = single;
     const bulk = conflictDialog.querySelector('.tauri-conflict-overwrite');
     bulk.textContent = allFolders ? 'Merge All' : 'Overwrite All';
-    bulk.hidden = single || !canOverwrite || (folderCount > 0 && !allFolders) || conflicts.every(item => item.incompatible);
+    bulk.hidden = single || !canOverwrite || (folderCount > 0 && !allFolders) || conflicts.some(item => item.incompatible);
     for (const choice of conflicts) {
         const row = document.createElement('div');
         row.className = 'tauri-conflict-row';
         const description = document.createElement('p');
         const merge = Array.isArray(choice.merge);
-        description.textContent = choice.incompatible ? `${choice.destination} — File and folder names conflict. This item will be kept.` : choice.destination;
+        description.textContent = choice.incompatible ? `${choice.destination} — A file and a folder share this name. Overwrite is unavailable.` : choice.destination;
         const comparison = document.createElement('div');
         comparison.className = 'tauri-conflict-comparison';
         comparison.append(
-            conflictItem('Existing item', choice.destination, merge ? { isDirectory: true } : existing.get(choice.destination), single),
+            conflictItem('Existing item', choice.destination, existing.get(choice.destination) || (merge ? { isDirectory: true } : null), true),
             archiveEntries
                 ? conflictItem('New output', choice.destination)
-                : conflictItem(merge ? 'Merge with' : 'Replace with', choice.source, merge ? { isDirectory: true } : incoming.get(choice.source), single)
+                : conflictItem(choice.incompatible ? 'Incoming item' : merge ? 'Merge with' : 'Replace with', choice.source, incoming.get(choice.source) || (merge ? { isDirectory: true } : null), true)
         );
         const actions = document.createElement('div');
         actions.className = 'tauri-delete-actions';
-        for (const label of ['Keep', merge ? 'Merge' : 'Overwrite']) {
-            if (label !== 'Keep' && (!canOverwrite || choice.incompatible)) continue;
+        const labels = ['Keep'];
+        if (!nested && !archiveEntries) labels.push('Rename');
+        if (canOverwrite && !choice.incompatible) labels.push(merge ? 'Merge' : 'Overwrite');
+        for (const label of labels) {
             const button = document.createElement('button');
             button.type = 'button';
             button.className = 'col_context_menu_item';
             button.textContent = label;
             button.addEventListener('click', () => {
                 if (conflictSession !== state) return;
+                if (label === 'Rename') {
+                    let input = row.querySelector('input');
+                    if (!input) {
+                        input = document.createElement('input');
+                        input.setAttribute('aria-label', 'New destination name');
+                        input.value = choice.destination.split(/[\\/]/).at(-1);
+                        input.required = true;
+                        input.addEventListener('input', () => input.setCustomValidity(''));
+                        input.addEventListener('keydown', event => {
+                            if (event.key === 'Enter') {
+                                event.preventDefault();
+                                button.click();
+                            }
+                        });
+                        actions.prepend(input);
+                        input.focus();
+                        input.select();
+                        return;
+                    }
+                    const name = input.value;
+                    if (name === '.' || name === '..' || name.includes('/') || (navigator.platform.startsWith('Win') && name.includes('\\')) || name === choice.destination.split(/[\\/]/).at(-1)) {
+                        input.setCustomValidity('Choose a different file or folder name.');
+                    }
+                    if (!input.reportValidity()) return;
+                    choice.rename = name;
+                }
                 if (nested) choice.replace = label === 'Overwrite';
                 else if (label !== 'Keep') state.chosen.push(choice);
                 state.remaining = state.remaining.filter(item => item !== choice);
@@ -1521,6 +1561,9 @@ function beginCopy(tab, entries, {
         cancelRequested: false,
         finished: false
     };
+    for (const choice of overwrites) {
+        if (choice.rename) session.paths.writes.add(devicePathKey(destination + '/' + choice.rename));
+    }
     if (activeOperations.size >= MAX_ACTIVE_OPERATIONS || operationConflicts(session.paths)) {
         waitToTransfer(session);
         return;
@@ -4764,14 +4807,63 @@ async function submitRename(session, edit) {
     }
 }
 
+const undoTrash = document.querySelector('[data-action="undo-trash"]');
+const trashButton = document.querySelector('.tauri-trash');
+let trashBusy = false;
+
+async function runTrash(undo) {
+    if (trashBusy || (undo && undoTrash.hidden)) return;
+    const selection = deleteConfirmation;
+    if (!undo && (!selection || !ownsRequest(selection.tab, selection.path, selection.requestId))) return;
+    const paths = undo ? [] : selection.entries.map(entry => entry.path);
+    if (!undo) deleteDialog.close();
+    trashBusy = true;
+    showMessage(undo ? 'Restoring from Trash…' : 'Moving to Trash…');
+    try {
+        const { completed, errors, canUndo } = await invoke('trash_action', { paths, undo });
+        undoTrash.hidden = !canUndo;
+        const removed = new Set(undo ? [] : completed);
+        const parents = new Set(completed.map(path => path.slice(0, path.lastIndexOf('/')) || '/'));
+        const restored = [];
+        if (undo) {
+            const open = new Set(tabs.map(tab => tab.path));
+            const visible = completed.filter(path => open.has(path.slice(0, path.lastIndexOf('/')) || '/'));
+            for (let i = 0; i < visible.length; i += 16) {
+                restored.push(...await Promise.all(visible.slice(i, i + 16).map(path =>
+                    invoke('entry_properties', { path }).catch(() => null))));
+            }
+        }
+        for (const tab of tabs) {
+            if (tab.status !== 'ready') continue;
+            const additions = restored.filter(entry => entry && entryParent(entry) === tab.path);
+            patchTransferEntries(tab, removedListingPaths(tab, removed), additions, [], { movedParents: parents });
+        }
+        invalidateRemovedLocations(removed);
+        if (errors.length) {
+            const summary = completed.length ? `${undo ? 'Restored' : 'Trashed'} ${itemCount(completed.length)}. ` : '';
+            showMessage(summary + errors[0], 'error');
+        } else {
+            showMessage(undo ? `Restored ${itemCount(completed.length)}.`
+                : `Moved ${itemCount(completed.length)} to Trash. Ctrl+Z to undo.`, 'success');
+        }
+    } catch (error) {
+        showMessage(`${undo ? 'Undo' : 'Move to Trash'} failed: ${error?.message || String(error)}`, 'error');
+    } finally {
+        trashBusy = false;
+        updateActionButtons();
+    }
+}
+
 function requestDelete() {
     const tab = activeTab();
     const entries = tab && selectedSafeEntries(tab);
     if (deleteButton.disabled || !entries?.length || deleteDialog.open) return;
     deleteConfirmation = { tab, path: tab.path, requestId: tab.requestId, entries: [...entries], returnFocus: document.activeElement };
-    deleteDescription.textContent = entries.length === 1
-        ? `Permanently delete "${entries[0].name}"? This cannot be undone.`
-        : `Permanently delete ${entries.length} selected items? This cannot be undone.`;
+    trashButton.hidden = !navigator.platform.startsWith('Linux') || entries.some(entry => !entry.path.startsWith('/'));
+    const target = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} selected items`;
+    deleteDescription.textContent = trashButton.hidden
+        ? `Permanently delete ${target}? This cannot be undone.`
+        : `Move ${target} to Trash? Permanent deletion cannot be undone.`;
     deleteDialog.showModal();
     document.querySelector('.tauri-delete-cancel').focus();
 }
@@ -4801,7 +4893,7 @@ function finishDelete(session, event) {
     } else if (result.cancelled) {
         showMessage(`Delete cancelled after removing ${itemCount(result.removed)}.`, 'notice');
     } else if (result.failures.length) {
-        showMessage(`Delete incomplete: ${result.failures[0].name}: ${result.failures[0].message}`, 'error');
+        showMessage(`Delete incomplete after removing ${itemCount(result.removed)}. ${result.failures[0].name}: ${result.failures[0].message}`, 'error');
     } else {
         showMessage(`Deleted ${itemCount(result.completed.length)}.`, 'success');
     }
@@ -5201,6 +5293,9 @@ document.addEventListener('keydown', async event => {
     } else if (!editable && event.key === 'Delete') {
         event.preventDefault();
         requestDelete();
+    } else if (!editable && event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'z' && !undoTrash.hidden) {
+        event.preventDefault();
+        if (!event.repeat) void runTrash(true);
     } else if (!editable && (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'x') {
         event.preventDefault();
         if (!cutButton.disabled) copySelected('move');
@@ -5540,13 +5635,23 @@ conflictDialog.addEventListener('close', () => {
         && message.dataset.state === 'warning' && message.textContent === conflictSession.warning) {
         showListingStatus(tab, false);
     }
+    conflictDetails.disconnect();
     conflictSession = null;
     updateActionButtons();
     showNextCopyConflicts();
     main.querySelector('.tauri-entry')?.focus();
     startWaitingTransfers();
 });
-deleteForm.addEventListener('submit', submitDelete);
+deleteForm.addEventListener('submit', event => event.preventDefault());
+document.querySelector('.tauri-delete-confirm').addEventListener('click', submitDelete);
+trashButton.addEventListener('click', () => runTrash(false));
+undoTrash.addEventListener('click', () => runTrash(true));
+undoTrash.addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') {
+        event.preventDefault();
+        undoTrash.click();
+    }
+});
 document.querySelector('.tauri-delete-cancel').addEventListener('click', () => deleteDialog.close());
 deleteDialog.addEventListener('close', () => {
     if (deleteDialog.open) return;
