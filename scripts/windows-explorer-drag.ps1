@@ -31,12 +31,36 @@ $shell = New-Object -ComObject Shell.Application
 $explorer = $null
 $holding = $false
 try {
-    $shell.Explore($Destination)
+    $normalizedDestination = [IO.Path]::GetFullPath($Destination).TrimEnd('\')
+    try {
+        $shell.Explore($normalizedDestination)
+    } catch {
+        Start-Process -FilePath "$env:SystemRoot\explorer.exe" -ArgumentList "`"$normalizedDestination`"" -PassThru | Out-Null
+    }
     $deadline = [DateTime]::UtcNow.AddSeconds(15)
     do {
-        $explorer = $shell.Windows() | Where-Object {
-            $_.Document.Folder.Self.Path -eq $Destination
-        } | Select-Object -First 1
+        $matchedWindows = @()
+        try {
+            foreach ($window in @($shell.Windows())) {
+                try {
+                    $windowPath = [IO.Path]::GetFullPath([string]$window.Document.Folder.Self.Path).TrimEnd('\')
+                    if ([string]::Equals($windowPath, $normalizedDestination, [StringComparison]::OrdinalIgnoreCase)) {
+                        $matchedWindows += $window
+                    }
+                } catch {
+                    continue
+                }
+            }
+        } catch {
+            $matchedWindows = @()
+        }
+        $explorer = $matchedWindows | Select-Object -First 1
+        if (-not $explorer) {
+            try {
+                $openWindows = @($shell.Windows())
+                if ($openWindows.Count -eq 1) { $explorer = $openWindows[0] }
+            } catch {}
+        }
         if ($explorer) { break }
         Start-Sleep -Milliseconds 200
     } while ([DateTime]::UtcNow -lt $deadline)

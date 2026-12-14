@@ -118,6 +118,8 @@ The gate provisions:
 - [x] Local Recycle Bin file and folder collisions preserved both occupied paths;
   Undo restored the original bytes after the paths were cleared (2026-12-14 WebView2 smoke).
 - [ ] Verify SFM-to-Explorer drag copies the expected bytes and preserves the source.
+- [ ] 2026-12-14 MSI rerun passed local, UNC and mapped-drive file operations before
+  failing because the Explorer fixture did not open the destination.
 - [ ] Verify native Windows archive cancellation and publication races.
 - [ ] Interrupt MSI and NSIS transfers during publication and cleanup.
 - [ ] Relaunch after interruption and verify retained data and safe retry.
