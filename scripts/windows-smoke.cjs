@@ -362,7 +362,11 @@ async function smoke() {
             await expect.poll(() => headers.evaluateAll(cells => cells.map(cell => cell.dataset.column))).toEqual(order);
             await expect.poll(() => sampleCard.locator('[data-column]').evaluateAll(cells =>
                 cells.map(cell => cell.dataset.column))).toEqual(order.slice(1));
-            await sampleCard.click({ modifiers: ['Control'], timeout: 5000 });
+            // Starting an Explorer drag may already have selected the sample.
+            if (await sampleCard.getAttribute('aria-pressed') !== 'true') {
+                await sampleCard.click({ modifiers: ['Control'], timeout: 5000 });
+            }
+            await expect(sampleCard).toHaveAttribute('aria-pressed', 'true');
             await page.locator('.tauri-properties').click();
             const props = page.getByRole('region', { name: 'Properties', exact: true });
             await props.getByText(sample, { exact: true }).waitFor({ timeout: 5000 });

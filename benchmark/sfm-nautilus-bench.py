@@ -1,4 +1,21 @@
-import json, os, pathlib, signal, statistics, subprocess, tempfile, time
+import json, os, pathlib, signal, statistics, subprocess, sys, tempfile, time
+
+def result_writer(backend):
+    directory = pathlib.Path(__file__).resolve().parent / 'results'
+    directory.mkdir(exist_ok=True)
+    stamp = time.strftime('%Y-%m-%d-%H%M%S')
+    path = directory / f'{backend}-{stamp}-{os.getpid()}.jsonl'
+    path.touch(exist_ok=False)
+    print(f'Benchmark output: {path}', file=sys.stderr)
+
+    def record(**sample):
+        line = json.dumps(sample)
+        with path.open('a', encoding='utf-8') as output:
+            print(line, file=output)
+        print(line, flush=True)
+
+    return record
+
 
 def sample(group):
     result = {}
@@ -35,6 +52,7 @@ def phase(group, wheel=None):
             'processes': max(count)}
 
 if __name__ == "__main__":
+    record = result_writer("x11")
     with tempfile.TemporaryDirectory(prefix='sfm-nautilus-') as root:
         root = pathlib.Path(root)
         home = root / 'home'
@@ -84,7 +102,7 @@ if __name__ == "__main__":
                         scroll = phase(proc.pid, wheel)
                         if not idle['processes'] or not scroll['processes']:
                             raise RuntimeError(f'Could not sample {app} processes')
-                        print(json.dumps(dict(app=app, trial=trial + 1, title=title, idle=idle, scroll=scroll)), flush=True)
+                        record(app=app, trial=trial + 1, title=title, idle=idle, scroll=scroll)
                     finally:
                         try:
                             os.killpg(proc.pid, signal.SIGTERM)

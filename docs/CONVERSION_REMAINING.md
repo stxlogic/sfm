@@ -21,7 +21,7 @@ Closed by user sign-off on 2026-12-13. These checkmarks record acceptance decisi
 
 ## Open release validation
 
-Windows runtime and packaged acceptance is owned by [docs/windows-release.md](docs/windows-release.md).
+Windows runtime and packaged acceptance is owned by [docs/windows-release.md](windows-release.md).
 
 ## Focused checks
 

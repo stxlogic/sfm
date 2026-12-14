@@ -23,7 +23,7 @@ managing filesystem operations, and organizing frequently used folders.
 
 SFM is a work in progress. Linux and Windows have the broadest implementation;
 some workflows still have platform or provider-specific acceptance gaps. See
-[CONVERSION_PLAN.md](CONVERSION_PLAN.md) for the detailed implementation and
+[CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md) for the detailed implementation and
 verification matrix.
 
 ## Development
@@ -44,11 +44,9 @@ sudo apt-get install -y \
   libssl-dev \
   libayatana-appindicator3-dev \
   librsvg2-dev \
-  libarchive13t64
+  libarchive13t64 \
+  patchelf
 ```
-
-> Install `libayatana-appindicator3-dev` instead of the package name shown if
-> it differs on your distribution.
 
 Install JavaScript dependencies and start the desktop app:
 
@@ -135,7 +133,36 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 The repository also contains platform smoke-test scripts and native X11
 acceptance runs. Details and known limits are recorded in
-[CONVERSION_PLAN.md](CONVERSION_PLAN.md).
+[CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md).
+
+## Linux benchmark
+
+On December 14, 2026, the SFM development build at `9f12ace` used **67.5% less
+CPU and 28.5% less memory while scrolling** than Nautilus 50.2.2 in a folder
+of 1,000 text files. These are medians from three trials per app on a private
+1100 × 750 headless desktop. CPU is relative to one logical core. Memory is
+proportional set size (PSS) across each app's process group.
+
+| Metric | SFM (XWayland) | Nautilus (Wayland) |
+| --- | ---: | ---: |
+| Idle CPU | 0.17% | 4.16% |
+| Scrolling CPU | 37.07% | 113.91% |
+| Idle memory | 229.5 MiB | 300.2 MiB |
+| Scrolling memory | 247.4 MiB | 346.0 MiB |
+
+The comparison uses Python 3, XWayland, labwc, wlr-randr, xdotool,
+dbus-run-session and `/usr/bin/nautilus`. Run from the repository root
+with an existing SFM development executable and permission to read the
+benchmark processes' `/proc/<pid>/smaps_rollup` files.
+
+```bash
+dbus-run-session -- python3 benchmark/sfm-nautilus-wayland-bench.py --sfm src-tauri/target/debug/sfm
+```
+
+Omit `--sfm src-tauri/target/debug/sfm` to measure `/usr/bin/sfm`. The runner
+prints each trial and saves a timestamped file in `benchmark/results/`.
+See the [benchmark methodology and historical results](benchmark/readme.md)
+for sampling details and variation between runs.
 
 ## Releases
 
@@ -146,7 +173,11 @@ The GitHub Actions draft-release workflow builds:
 
 The workflow validates that the package, Cargo, npm, lockfile, and release-tag
 versions match before building. Trigger it manually with an existing tag such
-as `sfm-0.1.0` or `v0.1.0`.
+as `sfm-0.1.4` or `v0.1.4`. Use a tag containing the workflow and its
+[Windows validation scripts](docs/windows-release.md). Set `create_draft`
+to false for a validation-only run. Both modes require the renderer checks
+and installed Windows package checks. With draft creation enabled, the
+workflow attaches all five installers to a draft prerelease.
 
 Build all Linux package formats with:
 
@@ -168,10 +199,11 @@ Packages are written under `src-tauri/target/release/bundle/`.
 | `src-tauri/src/common/` | Cross-platform filesystem and application services |
 | `src-tauri/src/workers/` | Linux copy, delete, transfer, and archive workers |
 | `tests/` | Playwright renderer tests |
-| `CONVERSION_PLAN.md` | Feature status and platform verification matrix |
+| `docs/CONVERSION_PLAN.md` | Feature status and platform verification matrix |
 | `SPEC.md` | Product and interaction decisions |
 
 ## Documentation
 
-- [CONVERSION_PLAN.md](CONVERSION_PLAN.md) - implementation status and verification limits
+- [CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md) - implementation status and verification limits
+- [CONVERSION_REMAINING.md](docs/CONVERSION_REMAINING.md) - deferred work and focused checks
 - [SPEC.md](SPEC.md) - product and UX conventions

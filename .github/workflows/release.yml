@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (for example, sfm-0.1.0)
+        description: Existing release tag (for example, sfm-0.1.4)
         required: true
         type: string
       create_draft:
@@ -40,6 +40,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-node@v6
@@ -47,6 +48,7 @@ jobs:
           node-version: '24'
           cache: npm
       - name: Check release version
+        shell: bash
         env:
           RELEASE_TAG: ${{ inputs.tag }}
         run: >-
@@ -70,10 +72,13 @@ jobs:
         run: |
           npx playwright install chromium --with-deps
           npm run test:renderer
-      - run: npm run ${{ matrix.build_script }} -- -- --locked
+      - name: Build locked desktop packages
+        shell: bash
+        run: npm run ${{ matrix.build_script }} -- -- --locked
       - name: Validate installed Windows packages, SMB, cross-volume Move, and Explorer drag
         if: runner.os == 'Windows'
         shell: powershell
+        timeout-minutes: 45
         run: ./scripts/windows-release-validation.ps1
       - name: Verify Linux artifacts
         if: runner.os == 'Linux'
@@ -81,12 +86,12 @@ jobs:
           compgen -G 'src-tauri/target/release/bundle/deb/*.deb'
           compgen -G 'src-tauri/target/release/bundle/rpm/*.rpm'
           compgen -G 'src-tauri/target/release/bundle/appimage/*.AppImage'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: installer-${{ matrix.bundle }}
           path: ${{ matrix.asset }}
           if-no-files-found: error
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: matrix.extra_asset != ''
         with:
           name: installer-${{ matrix.runner }}-extra
@@ -100,7 +105,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: installer-*
           path: installers
@@ -110,12 +115,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          mapfile -d '' -t assets < <(find installers -type f \( \
-            -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' -o -name '*.exe' -o -name '*.msi' \
-          \) -print0)
-          if (( ${#assets[@]} == 0 )); then
-            echo 'No installer files found' >&2
-            exit 1
-          fi
+          assets=()
+          for extension in deb rpm AppImage exe msi; do
+            mapfile -d '' -t matches < <(find installers -type f -name "*.$extension" -print0)
+            if (( ${#matches[@]} != 1 )) || [[ ! -s "${matches[0]}" ]]; then
+              echo "Expected one nonempty .$extension installer" >&2
+              exit 1
+            fi
+            assets+=("${matches[0]}")
+          done
           gh release create "$RELEASE_TAG" "${assets[@]}" \
             --repo "$GITHUB_REPOSITORY" --verify-tag --draft --prerelease --generate-notes

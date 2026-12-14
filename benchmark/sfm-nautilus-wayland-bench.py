@@ -1,6 +1,5 @@
 """Benchmark SFM and Nautilus on a private, headless labwc session."""
 import argparse
-import json
 import os
 from pathlib import Path
 import runpy
@@ -11,7 +10,8 @@ import subprocess
 import tempfile
 import time
 
-phase = runpy.run_path(str(Path(__file__).with_name('sfm-nautilus-bench.py')))['phase']
+shared = runpy.run_path(str(Path(__file__).with_name('sfm-nautilus-bench.py')))
+phase = shared['phase']
 
 
 class Wayland:
@@ -85,7 +85,8 @@ class Wayland:
         return int(time.monotonic() * 1000) & 0xffffffff
 
 
-def benchmark(trials):
+def benchmark(trials, sfm):
+    record = shared['result_writer']('xwayland')
     with tempfile.TemporaryDirectory(prefix='sfm-nautilus-wayland-') as temporary:
         root = Path(temporary)
         home = root / 'home'
@@ -129,20 +130,21 @@ def benchmark(trials):
                 for trial in range(1, trials + 1):
                     apps = ('sfm', 'nautilus') if trial % 2 else ('nautilus', 'sfm')
                     for app in apps:
-                        run_app(app, trial, root, home, sockets[0], sfm_env if app == 'sfm' else env)
+                        run_app(app, trial, root, home, sockets[0],
+                                sfm_env if app == 'sfm' else env, record, sfm)
             finally:
                 if compositor.poll() is None:
                     compositor.terminate()
                 compositor.wait(timeout=10)
 
 
-def run_app(app, trial, root, home, display, env):
+def run_app(app, trial, root, home, display, env, record, sfm):
     profile = root / f'{app}-{trial}'
     profile.mkdir()
     app_env = dict(env, **{
         f'XDG_{kind.upper()}_HOME': str(profile / kind) for kind in ('config', 'data', 'cache', 'state')
     })
-    command = ['/usr/bin/' + app]
+    command = [str(sfm) if app == 'sfm' else '/usr/bin/nautilus']
     if app == 'nautilus':
         command.extend(['--new-window', str(home)])
     with socket.socket(socket.AF_UNIX) as connection, (profile / 'log').open('w+') as log:
@@ -164,8 +166,8 @@ def run_app(app, trial, root, home, display, env):
             scroll = phase(proc.pid, wayland.scroll)
             if not idle['processes'] or not scroll['processes']:
                 raise RuntimeError(f'Could not sample {app} processes')
-            print(json.dumps(dict(app=app, backend='xwayland' if xwayland else 'wayland',
-                                  trial=trial, title=title, idle=idle, scroll=scroll)), flush=True)
+            record(app=app, backend='xwayland' if xwayland else 'wayland',
+                   trial=trial, title=title, idle=idle, scroll=scroll)
         except (TimeoutError, RuntimeError) as error:
             log.seek(0)
             raise RuntimeError(f'{app} trial {trial}: {error}\n{log.read()}') from error
@@ -180,7 +182,11 @@ def run_app(app, trial, root, home, display, env):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trials', type=int, default=3)
+    parser.add_argument('--sfm', type=Path, default=Path('/usr/bin/sfm'),
+                        help='SFM executable to compare (default: /usr/bin/sfm)')
     args = parser.parse_args()
     if args.trials < 1:
         parser.error('--trials must be at least 1')
-    benchmark(args.trials)
+    if not args.sfm.is_file() or not os.access(args.sfm, os.X_OK):
+        parser.error(f'Cannot execute {args.sfm}')
+    benchmark(args.trials, args.sfm.resolve())

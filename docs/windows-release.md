@@ -1,7 +1,7 @@
 # Windows release acceptance
 
 This is the release ownership file for native Windows runtime and packaged-app acceptance.
-Implementation and Linux evidence remain in [CONVERSION_PLAN.md](../CONVERSION_PLAN.md);
+Implementation and Linux evidence remain in [CONVERSION_PLAN.md](CONVERSION_PLAN.md);
 this file owns Windows-only execution, hardware fixtures, and first-release gates.
 
 ## Windows validation — 2026-12-14
