@@ -22,7 +22,7 @@ SFM used 14.7% less memory at idle, 17.2% less memory while scrolling, and 31.9%
 | 3 | SFM | 0.00 | 150.2 | 150.2 | 54.29 | 164.3 | 173.4 | 9 |
 | 3 | Nautilus | 0.00 | 175.6 | 175.6 | 80.92 | 198.4 | 198.5 | 1 |
 
-## Wayland results from December 11, 2026
+## Historical native Wayland results from December 11, 2026
 
 One trial per app with the same installed binaries and 1,000-file fixture, using labwc 0.9.3 with its headless Pixman renderer.
 
@@ -52,9 +52,9 @@ One trial per app under the same headless labwc setup. SFM ran through Xwayland,
 | Peak scrolling memory (MiB PSS) | 248.2 | 210.0 |
 | Processes sampled | 10 | 1 |
 
-## Reproduce on Wayland
+## Run on XWayland
 
-Use the installed apps, Python 3, `labwc`, `wlr-randr`, and `dbus-run-session`. Run from the repository root:
+Use the installed apps, Python 3, `Xwayland`, `xdotool`, `labwc`, `wlr-randr`, and `dbus-run-session`. Run from the repository root:
 
 ```bash
 dbus-run-session -- bash -o pipefail -c \
@@ -62,15 +62,7 @@ dbus-run-session -- bash -o pipefail -c \
   benchmark
 ```
 
-The [Wayland runner](sfm-nautilus-wayland-bench.py) defaults to three trials per app. Pass `--trials 1` for one trial per app. It starts a private headless compositor with Pixman rendering, maximizes each native Wayland window on a 1100 × 750 output, and injects wheel events through a Wayland virtual pointer. It uses the same fixture, sampling intervals, and CPU and memory accounting as the X11 runner. The compositor and separately launched desktop services are outside the measurement.
-
-### SFM via Xwayland
-
-Install `Xwayland` and `xdotool`, then run one trial per app:
-
-```bash
-dbus-run-session -- python3 benchmark/sfm-nautilus-wayland-bench.py --trials 1 --sfm-xwayland
-```
+The [Wayland runner](sfm-nautilus-wayland-bench.py) defaults to three trials per app. Pass `--trials 1` for one trial per app. It starts a private headless compositor with Pixman rendering, maximizes each window on a 1100 × 750 output, and injects wheel events through a Wayland virtual pointer. It uses the same fixture, sampling intervals, and CPU and memory accounting as the X11 runner. The compositor and separately launched desktop services are outside the measurement.
 
 This mode selects GTK's X11 backend for SFM and checks that its window is visible to an X11 client. Nautilus uses native Wayland, and both apps receive the same virtual-pointer input. The Xwayland server runs outside the measured app process groups.
 

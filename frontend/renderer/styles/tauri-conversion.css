@@ -1200,9 +1200,21 @@ html.window-maximized {
 .tauri-help-dialog :focus-visible { outline: 2px solid #8cf; outline-offset: -2px; }
 #operation-recovery-messages { overflow-wrap: anywhere; }
 
+input.tauri-spoken-status {
+    position: fixed;
+    top: 0;
+    left: 0;
+    width: 1px;
+    height: 1px;
+    padding: 0;
+    border: 0;
+    clip-path: inset(50%);
+    pointer-events: none;
+}
+
 .tauri-operation-progress {
     display: flex;
-    flex: 0 1 680px;
+    flex: 0 1 550px;
     flex-direction: column;
     min-width: 0;
     padding: 4px 8px;

@@ -3445,12 +3445,23 @@ test('listing counts expire without reserving a footer and operation status stay
     const status = panel.locator('.msg');
     await expect(status).toHaveText('3 items');
     await expect(panel).toHaveCSS('border-radius', '8px');
+    const spoken = page.locator('.tauri-spoken-status');
+    const linux = await page.evaluate(() => navigator.platform.startsWith('Linux'));
+    if (linux) {
+        await expect(spoken).toHaveValue('3 items');
+        await expect(spoken).toHaveAttribute('aria-live', 'polite');
+        await expect(spoken).toHaveAttribute('tabindex', '-1');
+        await expect(spoken).not.toBeEditable();
+    } else {
+        await expect(spoken).toHaveCount(0);
+        await expect(status).toHaveAttribute('aria-live', 'polite');
+    }
     const statusColor = await status.evaluate(element => getComputedStyle(element).color);
     const main = page.getByRole('region', { name: 'Folder contents' });
     const mainBox = await main.boundingBox();
     const workspaceBox = await page.locator('.tauri-workspace').boundingBox();
     const statusBox = await panel.boundingBox();
-    expect(statusBox.width).toBeGreaterThan(420);
+    expect(statusBox.width).toBe(550);
     expect(workspaceBox.x + workspaceBox.width - statusBox.x - statusBox.width).toBe(8);
     expect(workspaceBox.y + workspaceBox.height - statusBox.y - statusBox.height).toBe(8);
     await page.clock.fastForward(5000);
@@ -3480,6 +3491,7 @@ test('listing counts expire without reserving a footer and operation status stay
     );
     await expect(panel.getByRole('button', { name: 'Cancel' })).toBeVisible();
     await page.evaluate(event => window.operationProgress.onmessage(event), successfulTransfer);
+    if (linux) await expect(spoken).toHaveValue('Copied “Alpha” to “Home”');
     await expect(status).toHaveText('Copied “Alpha” to “Home”');
     await expect(status).toHaveAttribute('data-state', 'success');
     await expect(panel.getByRole('group')).toHaveCount(0);
@@ -4889,6 +4901,32 @@ test('drag selection retains virtual list items while autoscrolling', async ({ p
     await expect(first).toHaveAttribute('aria-pressed', 'true');
     await expect(folder.getByRole('button', { name: 'File 0005', exact: true })).toHaveAttribute('aria-pressed', 'true');
 });
+
+for (const layout of ['grid', 'list']) {
+    test(`virtual directory benchmark preserves focus and selection in ${layout}`, async ({ page }) => {
+        await page.setViewportSize({ width: 1280, height: 800 });
+        await installSessionFixture(page, null, 10001, layout);
+        const main = page.locator('.main');
+        const first = main.getByRole('button', { name: 'File 00000', exact: true });
+        const last = main.getByRole('button', { name: 'File 10000', exact: true });
+        const start = Date.now();
+        await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+        await first.click();
+        const ready = Date.now();
+        await expect(last).toHaveCount(0);
+        await page.keyboard.press('Shift+End');
+        await expect(last).toBeFocused();
+        await expect(last).toHaveAttribute('aria-pressed', 'true');
+        await expect(first).toHaveCount(0);
+        const mounted = await main.locator('.tauri-entry').count();
+        expect(mounted).toBeLessThan(120);
+        console.log(`${layout} 10001 entries: load to click ${ready - start} ms, range selection ${Date.now() - ready} ms, ${mounted} mounted`);
+        await page.keyboard.press('Shift+Home');
+        await expect(first).toBeFocused();
+        await expect(first).toHaveAttribute('aria-pressed', 'true');
+        await expect(last).toHaveCount(0);
+    });
+}
 
 test('large lists mount a bounded range and preserve selection, previews and tab scroll', async ({ page }) => {
     await installSessionFixture(page, { version: 1, activeIndex: 0, tabs: [savedTab('/a'), savedTab('/second')] }, 1001);

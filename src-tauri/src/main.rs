@@ -1484,9 +1484,7 @@ async fn list_devices(window: WebviewWindow) -> Result<Vec<common::devices::Devi
             })
             .map_err(|error| error.to_string())?;
         tauri::async_runtime::spawn_blocking(move || {
-            receiver
-                .recv_timeout(std::time::Duration::from_secs(3))
-                .map_err(|error| format!("Device discovery failed: {error}"))?
+            common::devices::wait_for_discovery(receiver, std::time::Duration::from_secs(3))
         })
         .await
         .map_err(|error| error.to_string())?
@@ -3449,21 +3447,10 @@ fn build_file_window(
             gtk::glib::Propagation::Proceed
         });
         native_window.style_context().add_class("sfm-window");
-        // On Wayland, retain GTK's client-side resize handles and
-        // let the webview paint the only visible titlebar.
-        if let Some(titlebar) = native_window.titlebar() {
-            titlebar.set_no_show_all(true);
-            titlebar.hide();
-            native_window.style_context().add_class("sfm-wayland");
-            native_window.set_decorated(true);
-        }
         if config.label == "main" {
             let css = gtk::CssProvider::new();
             css.load_from_data(
-                b"window.sfm-window, window.sfm-window decoration { border: none; box-shadow: none; background: transparent; }
-                window.sfm-wayland decoration { margin: 8px; }
-                window.sfm-wayland.maximized decoration, window.sfm-wayland.fullscreen decoration,
-                window.sfm-wayland.tiled decoration { margin: 0; }",
+                b"window.sfm-window, window.sfm-window decoration { border: none; box-shadow: none; background: transparent; }",
             )?;
             if let Some(screen) = gtk::prelude::WidgetExt::screen(&native_window) {
                 gtk::StyleContext::add_provider_for_screen(
@@ -3622,19 +3609,11 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     {
-        // Match the desktop launcher when the binary is run directly.
-        // Native Wayland does not let applications position top-level windows.
-        if std::env::var_os("GDK_BACKEND").is_none()
-            && std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
-        {
-            std::env::set_var("GDK_BACKEND", "x11");
-        }
-        let x11 = std::env::var_os("GDK_BACKEND").map_or_else(
-            || std::env::var_os("XDG_SESSION_TYPE").is_some_and(|session| session == "x11"),
-            |backend| backend == "x11",
-        );
-        if x11
-            && std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
+        // Avoid native Wayland rendering bugs, including on direct launches.
+        std::env::set_var("GDK_BACKEND", "x11");
+        // WebKitGTK 4.1 can otherwise start the content process unsandboxed.
+        std::env::set_var("WEBKIT_FORCE_SANDBOX", "1");
+        if std::env::var_os("WEBKIT_DISABLE_DMABUF_RENDERER").is_none()
             && tauri::webview_version().is_ok_and(|version| {
                 version
                     .strip_prefix("2.")

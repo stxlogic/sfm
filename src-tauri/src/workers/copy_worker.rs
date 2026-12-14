@@ -643,6 +643,11 @@ impl FileTransfer<'_> {
         }
         cancelled(self.flag)?;
         (self.check_parent)()?;
+        // A replacement can pass byte verification while referring to a different file.
+        let current = fs::symlink_metadata(source)?;
+        if (metadata.dev(), metadata.ino()) != (current.dev(), current.ino()) {
+            return Err(io::Error::other("Source changed during copy"));
+        }
         if version_with_policy(&temporary, !self.local_metadata)? != staged_version {
             let _ = temporary.keep();
             return Err(io::Error::other(
@@ -2327,13 +2332,18 @@ mod tests {
         for file in conflicts[0].merge.as_mut().unwrap() {
             file.replace = true;
         }
-        let result = super::transfer(
+        let result = super::transfer_with_progress(
             &sources,
             &root.join("destination"),
+            None,
             &conflicts,
             std::env::var("EFM_CRASH_MOVE").as_deref() == Ok("true"),
             &flag,
-            |_| {},
+            |event| {
+                if matches!(event, super::TransferProgress::Written(_)) {
+                    super::crash_checkpoint("copy_chunk_written");
+                }
+            },
         );
         assert!(result.failures.is_empty());
     }
@@ -2449,6 +2459,38 @@ mod tests {
                 fs::remove_dir_all(root).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn sigkill_mid_copy_keeps_original_and_allows_retry() {
+        let root = CleanupPath(crash_fixture());
+        let source = root.0.join("source/tree/a");
+        let destination = root.0.join("destination/tree");
+        let target = destination.join("a");
+        let bytes = vec![0x5a; 1024 * 1024];
+        fs::remove_file(root.0.join("source/tree/b")).unwrap();
+        fs::write(&source, &bytes).unwrap();
+        fs::write(&target, "previous").unwrap();
+
+        crash_process(&root.0, Some("copy_chunk_written"), false, false);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        let partial = fs::read_dir(&destination)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.file_name().unwrap().to_string_lossy().starts_with(".efm-copy-"))
+            .expect("interrupted temporary sibling");
+        let prefix = fs::read(&partial).unwrap();
+        assert!(!prefix.is_empty() && prefix.len() < bytes.len());
+        assert!(bytes.starts_with(&prefix));
+
+        crash_process(&root.0, None, true, false);
+        assert_eq!(fs::read(&target).unwrap(), b"previous");
+        crash_process(&root.0, None, false, false);
+        assert_eq!(fs::read(&source).unwrap(), bytes);
+        assert_eq!(fs::read(&target).unwrap(), bytes);
+        assert_eq!(fs::read(destination.join("old")).unwrap(), b"original bytes");
+        assert_eq!(fs::read(partial).unwrap(), prefix);
     }
 
     #[test]
@@ -2721,6 +2763,61 @@ mod tests {
         assert_eq!(fs::read(root.join("destination/file")).unwrap(), b"new");
         assert_eq!(fs::read_dir(root.join("destination")).unwrap().count(), 1);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn transfer_source_loss_and_swap_preserve_unrelated_entries_on_retry() {
+        for moving in [false, true] {
+            for replacement in [None, Some("stranger"), Some("original")] {
+                let root = tempfile::tempdir().unwrap();
+                let destination = root.path().join("destination");
+                fs::create_dir(&destination).unwrap();
+                let source = root.path().join("file");
+                let saved = root.path().join("saved");
+                let target = destination.join("file");
+                fs::write(&source, "original").unwrap();
+                let sources = [source.to_str().unwrap().to_owned()];
+                let targets = [target.clone()];
+                let flag = AtomicBool::new(false);
+                let mut injected = false;
+                let result = super::transfer_with_progress(
+                    &sources,
+                    &destination,
+                    Some(&targets),
+                    &[],
+                    moving,
+                    &flag,
+                    |event| {
+                        let ready = match event {
+                            super::TransferProgress::Estimate { .. } => moving,
+                            super::TransferProgress::Written(_) => !moving,
+                            _ => false,
+                        };
+                        if ready && !injected {
+                            fs::rename(&source, &saved).unwrap();
+                            if let Some(bytes) = replacement {
+                                fs::write(&source, bytes).unwrap();
+                            }
+                            injected = true;
+                        }
+                    },
+                );
+                assert!(injected);
+                assert_eq!(result.failures.len(), 1);
+                assert!(result.completed.is_empty());
+                assert!(!target.exists());
+                if let Some(bytes) = replacement {
+                    assert_eq!(fs::read(&source).unwrap(), bytes.as_bytes());
+                    fs::rename(&source, root.path().join("stranger")).unwrap();
+                }
+                fs::rename(&saved, &source).unwrap();
+                fs::write(&target, "late arrival").unwrap();
+                let retry = super::transfer(&sources, &destination, &[], moving, &flag, |_| {});
+                assert_eq!(retry.conflicts.len(), 1);
+                assert_eq!(fs::read(&target).unwrap(), b"late arrival");
+                assert_eq!(fs::read(&source).unwrap(), b"original");
+            }
+        }
     }
 
     #[test]

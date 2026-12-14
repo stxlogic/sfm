@@ -85,7 +85,7 @@ class Wayland:
         return int(time.monotonic() * 1000) & 0xffffffff
 
 
-def benchmark(trials, sfm_xwayland):
+def benchmark(trials):
     with tempfile.TemporaryDirectory(prefix='sfm-nautilus-wayland-') as temporary:
         root = Path(temporary)
         home = root / 'home'
@@ -104,29 +104,26 @@ def benchmark(trials, sfm_xwayland):
         config.mkdir()
         (config / 'rc.xml').write_text('<labwc_config/>')
         x11_display = runtime / 'x11-display'
-        if sfm_xwayland:
-            (config / 'autostart').write_text('printf "%s\\n" "$DISPLAY" > "$XDG_RUNTIME_DIR/x11-display"\n')
+        (config / 'autostart').write_text('printf "%s\\n" "$DISPLAY" > "$XDG_RUNTIME_DIR/x11-display"\n')
         with (root / 'labwc.log').open('w+') as log:
             compositor = subprocess.Popen(['labwc', '-C', str(config)], env=env, stdout=log, stderr=log)
             try:
                 for _ in range(100):
                     sockets = [path for path in runtime.glob('wayland-*') if path.is_socket()]
-                    if sockets and (not sfm_xwayland or x11_display.is_file()):
+                    if sockets and x11_display.is_file():
                         break
                     if compositor.poll() is not None:
                         break
                     time.sleep(.1)
-                if not sockets or (sfm_xwayland and not x11_display.is_file()):
+                if not sockets or not x11_display.is_file():
                     log.seek(0)
                     raise RuntimeError(f'labwc did not open the requested display: {log.read()}')
                 env['WAYLAND_DISPLAY'] = sockets[0].name
-                sfm_env = env
-                if sfm_xwayland:
-                    display_name = x11_display.read_text().strip()
-                    if not display_name:
-                        raise RuntimeError('labwc did not provide an Xwayland DISPLAY')
-                    sfm_env = dict(env, DISPLAY=display_name, GDK_BACKEND='x11')
-                    sfm_env.pop('XAUTHORITY', None)
+                display_name = x11_display.read_text().strip()
+                if not display_name:
+                    raise RuntimeError('labwc did not provide an Xwayland DISPLAY')
+                sfm_env = dict(env, DISPLAY=display_name, GDK_BACKEND='x11')
+                sfm_env.pop('XAUTHORITY', None)
                 subprocess.run(['wlr-randr', '--output', 'HEADLESS-1', '--custom-mode', '1100x750@60Hz'],
                                env=env, check=True)
                 for trial in range(1, trials + 1):
@@ -183,8 +180,7 @@ def run_app(app, trial, root, home, display, env):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--trials', type=int, default=3)
-    parser.add_argument('--sfm-xwayland', action='store_true', help='run SFM through Xwayland')
     args = parser.parse_args()
     if args.trials < 1:
         parser.error('--trials must be at least 1')
-    benchmark(args.trials, args.sfm_xwayland)
+    benchmark(args.trials)

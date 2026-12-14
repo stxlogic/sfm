@@ -2,6 +2,14 @@
 
 Reclaiming disk space must work when the filesystem is already full. Use **Move to Trash** for recoverable removal and **Delete Permanently** for immediate space reclamation. Permanent deletion runs in place without copying data, creating a workspace, or writing a recovery journal. The remaining concurrency tradeoff is documented below.
 
+## Interrupted Linux copies
+
+A forced exit during a write can leave a partial `.efm-copy-*.tmp` sibling. Recovery and retry leave that file alone. The [worker termination tests](../CONVERSION_PLAN.md#linux-copy-termination--2026-12-13) verify the previous destination survives until an approved retry publishes the complete copy.
+
+## Linux source changes during transfer
+
+Before publishing a temporary sibling, SFM rechecks the source device and inode. Replacing the source with a different file containing identical bytes fails the copy. A retry checks the destination again and asks about any new conflict. This check cannot prevent changes after the final check. See the [Linux transfer regressions](../CONVERSION_PLAN.md#linux-automated-checks) for source removal, replacement, rename and retry results. The [packaged Linux checks](../CONVERSION_PLAN.md#packaged-linux-transfer-interruption) passed for copy, overwrite, merge and move cleanup. Linux provider acceptance closed by [user sign-off](../CONVERSION_PLAN.md#linux-manual-acceptance). Windows checks remain open.
+
 ## Current behavior
 
 | Operation | Linux | Windows |

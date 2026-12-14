@@ -85,7 +85,7 @@ cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protoco
 
 ### Linux
 
-- Supports X11 and Wayland through Tauri/WebKitGTK
+- Requires X11 or XWayland
 - GVFS/GIO network locations and devices are supported where the desktop
   environment exposes them
 - Archive operations use native libarchive
@@ -93,9 +93,8 @@ cargo build --manifest-path src-tauri/Cargo.toml --features tauri/custom-protoco
 - Permanent Delete, copy, move, previews, mounts, search, and drag-and-drop
   have varying levels of native acceptance coverage
 
-On X11, direct launches use X11 when `DISPLAY` is available. The Linux
-application launcher forces X11 for GTK and WebKitGTK, with XWayland on
-Wayland desktops.
+SFM forces the GTK X11 backend on every Linux launch because native Wayland
+has rendering bugs. Wayland desktops need XWayland enabled.
 
 ### Windows
 

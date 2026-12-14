@@ -242,6 +242,16 @@ pub fn watch_changes(app: &tauri::AppHandle) {
 }
 
 #[cfg(target_os = "linux")]
+pub fn wait_for_discovery(
+    receiver: std::sync::mpsc::Receiver<Result<Vec<Device>, String>>,
+    timeout: std::time::Duration,
+) -> Result<Vec<Device>, String> {
+    receiver
+        .recv_timeout(timeout)
+        .map_err(|error| format!("Device discovery failed: {error}"))?
+}
+
+#[cfg(target_os = "linux")]
 pub fn discover() -> Result<Vec<Device>, String> {
     Ok(VOLUME_MONITOR.with(discover_linux))
 }
@@ -841,6 +851,30 @@ mod tests {
             .as_deref(),
             Some("nfs")
         );
+    }
+
+    #[test]
+    fn stalled_discovery_discards_late_results_and_recovers() {
+        let (late, receiver) = sync_channel(1);
+        let error = wait_for_discovery(receiver, Duration::from_millis(10)).err().unwrap();
+        assert!(error.contains("timed out"));
+        assert!(late.send(Ok(Vec::new())).is_err());
+
+        let (sender, receiver) = sync_channel(1);
+        sender.send(discover()).unwrap();
+        let devices = wait_for_discovery(receiver, Duration::ZERO).unwrap();
+        assert!(devices.len() <= 256);
+    }
+
+    #[test]
+    fn inaccessible_mount_does_not_block_another_capacity_probe() {
+        use gio::prelude::FileExt;
+        let root = tempfile::tempdir().unwrap();
+        let missing = gio::File::for_path(root.path().join("detached")).uri();
+        let cancel = gio::Cancellable::new();
+        assert!(disk_space(&missing, &cancel).is_err());
+        let mounted = gio::File::for_path(root.path()).uri();
+        assert!(disk_space(&mounted, &cancel).unwrap().total > 0);
     }
 
     #[test]

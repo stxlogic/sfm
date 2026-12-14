@@ -6,6 +6,19 @@ const backButton = document.querySelector('#btn_back');
 const forwardButton = document.querySelector('#btn_forward');
 const upButton = document.querySelector('#btn_up');
 const message = document.querySelector('.footer .msg');
+// WebKitGTK emits AT-SPI text insertion events for input values. Orca needs
+// those events to announce a live region without moving keyboard focus.
+const spokenStatus = navigator.platform.startsWith('Linux') ? document.createElement('input') : null;
+if (spokenStatus) {
+    spokenStatus.className = 'tauri-spoken-status';
+    spokenStatus.readOnly = true;
+    spokenStatus.tabIndex = -1;
+    spokenStatus.setAttribute('aria-label', 'File manager status');
+    spokenStatus.setAttribute('aria-live', 'polite');
+    spokenStatus.setAttribute('aria-atomic', 'true');
+    message.setAttribute('aria-live', 'off');
+    document.body.append(spokenStatus);
+}
 const STATUS_DISMISS_MS = 3000;
 let statusDismissTimer;
 const locationInput = document.querySelector('.location');
@@ -862,6 +875,7 @@ function showMessage(text, state = 'info', transient = false) {
     if (message.textContent !== text) {
         message.textContent = text;
         message.title = text;
+        if (spokenStatus) spokenStatus.value = text;
         updateStatusPanel();
     }
     if (transient && text) {

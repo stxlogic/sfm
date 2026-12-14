@@ -622,6 +622,12 @@ pub(crate) fn provider_entry(
     }
     let path = enumerator.child(info).uri().to_string();
     crate::parse_network_location(&path)?;
+    Ok(provider_metadata(info, location, path))
+}
+
+#[cfg(target_os = "linux")]
+fn provider_metadata(info: &gio::FileInfo, location: &str, path: String) -> FileEntry {
+    let name = info.name();
     let name = name.to_string_lossy().into_owned();
     let is_hidden = name.starts_with('.') || info.boolean("standard::is-hidden");
     let display_name = info
@@ -634,7 +640,7 @@ pub(crate) fn provider_entry(
             .try_into()
             .unwrap_or(i64::MAX)
     };
-    Ok(FileEntry {
+    FileEntry {
         id: STANDARD.encode(&path),
         name,
         display_name,
@@ -642,7 +648,7 @@ pub(crate) fn provider_entry(
         path,
         location: location.to_owned(),
         content_type: info
-            .content_type()
+            .attribute_string("standard::content-type")
             .map(|value| value.to_string())
             .unwrap_or_default(),
         folder_icon: None,
@@ -659,7 +665,7 @@ pub(crate) fn provider_entry(
         is_symlink: info.boolean("standard::is-symlink"),
         is_writable: false,
         unix_permissions: None,
-    })
+    }
 }
 
 /// Completes a local path prefix with matching directories.
@@ -1083,6 +1089,65 @@ mod tests {
             get_content_type("unknown.ext", false),
             "application/octet-stream"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires setfacl, a non-root user and a filesystem with POSIX ACL support"]
+    fn listing_reflects_inherited_acl_and_access_recovery() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("restricted");
+        fs::write(root.path().join("readable"), "ok").unwrap();
+        let acl = |path: &Path, rule: &str| {
+            assert!(std::process::Command::new("setfacl")
+                .args(["-m", rule])
+                .arg(path)
+                .status()
+                .unwrap()
+                .success());
+        };
+        acl(root.path(), "d:u::---,d:g::---,d:o::---,d:u:65534:---");
+        fs::write(&path, "restricted").unwrap();
+        let check = |readable| {
+            let listing = list_directory(root.path().to_str().unwrap()).unwrap();
+            assert!(listing.failures.is_empty());
+            assert_eq!(listing.entries.len(), 2);
+            assert!(listing.entries[0].is_readable);
+            assert_eq!(listing.entries[1].is_readable, readable);
+            assert!(!listing.entries[1].is_writable);
+        };
+        assert_eq!(fs::read(&path).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        check(false);
+        acl(&path, "u::r--");
+        assert_eq!(fs::read(&path).unwrap(), b"restricted");
+        check(true);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sparse_provider_metadata_keeps_named_entries() {
+        let info = gio::FileInfo::new();
+        info.set_name("report");
+        let entry = super::provider_metadata(&info, "smb://host/share", "smb://host/share/report".into());
+        assert_eq!(entry.display_name, "report");
+        assert!(entry.is_readable);
+        assert!(!entry.is_directory);
+        assert_eq!(entry.size, 0);
+        assert!(entry.content_type.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires strace fault injection via scripts/test-listing-fault.sh"]
+    fn directory_listing_survives_getdents_error() {
+        let root = std::env::var("SFM_LISTING_FIXTURE").unwrap();
+        let listing = list_directory(&root).unwrap();
+        assert_eq!(listing.failures.len(), 1);
+        assert_eq!(listing.failures[0].path, root);
+        assert!(!listing.entries.is_empty());
+        for entry in listing.entries {
+            assert_eq!(fs::read(entry.path).unwrap(), b"ok");
+        }
     }
 
     #[cfg(unix)]
