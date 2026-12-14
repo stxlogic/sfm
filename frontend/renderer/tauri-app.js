@@ -1532,6 +1532,10 @@ function finishCopy(session, event) {
     const summary = `${copySummary(event, session)}${review}${recovery.length ? ` ${recovery.join(' ')}` : ''}`;
     if (event.phase === 'finished') {
         const entries = event.entries || [];
+        if (entries.length || event.entryFailures?.length || event.result?.completed?.length
+            || removed.size || event.result?.reviewSources?.length) {
+            refreshTransferSpace(session.path, removed, event.result?.reviewSources);
+        }
         const movedParents = new Set();
         for (const path of removed) {
             const key = devicePathKey(path);
@@ -2014,10 +2018,14 @@ let navigationDiskPath = null;
 function currentDiskPath() {
     const tab = activeTab();
     if (!validSessionPath(tab?.path) || !['loading', 'ready'].includes(tab.status)) return null;
-    const location = devicePathKey(tab.path);
+    return diskForLocation(tab.path, dashboardDisks().keys());
+}
+
+function diskForLocation(locationPath, paths) {
+    const location = devicePathKey(locationPath);
     let target = null;
     let longest = -1;
-    for (const path of dashboardDisks().keys()) {
+    for (const path of paths) {
         const root = devicePathKey(path);
         if (root.length > longest && (location === root || location.startsWith(`${root}/`))) {
             target = path;
@@ -2025,6 +2033,24 @@ function currentDiskPath() {
         }
     }
     return target;
+}
+
+function refreshTransferSpace(destination, removed, review = []) {
+    const disks = [...deviceSpaceProbes.keys()];
+    const affected = new Set([diskForLocation(destination, disks)]);
+    for (const source of removed) affected.add(diskForLocation(source, disks));
+    for (const source of review) affected.add(diskForLocation(source, disks));
+    // Home may share its filesystem with the root sidebar entry.
+    if (affected.has(homePath)) affected.add(filesystemPath);
+    if (affected.has(filesystemPath)) affected.add(homePath);
+    for (const path of affected) {
+        const probe = deviceSpaceProbes.get(path);
+        if (!probe) continue;
+        // A pending reading may predate the write. Coalesce changes into one follow-up.
+        if (probe.state === 'pending') probe.refreshPending = true;
+        else probe.state = 'queued';
+    }
+    runDeviceSpaceProbes();
 }
 
 function renderNavigationDiskSpace() {
@@ -2095,7 +2121,10 @@ async function updateDeviceSpace(path, probe) {
     } catch {
         // Device discovery and navigation still work when a provider cannot report capacity.
     } finally {
-        if (deviceSpaceProbes.get(path) === probe) {
+        if (deviceSpaceProbes.get(path) === probe && probe.refreshPending) {
+            probe.refreshPending = false;
+            probe.state = 'queued';
+        } else if (deviceSpaceProbes.get(path) === probe) {
             probe.state = 'done';
             probe.retryAt = Date.now() + deviceSpaceRetryMs;
             probe.summary = summary;

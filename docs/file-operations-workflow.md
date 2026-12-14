@@ -10,6 +10,12 @@ A forced exit during a write can leave a partial `.efm-copy-*.tmp` sibling. Reco
 
 Before publishing a temporary sibling, SFM rechecks the source device and inode. Replacing the source with a different file containing identical bytes fails the copy. A retry checks the destination again and asks about any new conflict. This check cannot prevent changes after the final check. See the [Linux transfer regressions](../CONVERSION_PLAN.md#linux-automated-checks) for source removal, replacement, rename and retry results. The [packaged Linux checks](../CONVERSION_PLAN.md#packaged-linux-transfer-interruption) passed for copy, overwrite, merge and move cleanup. Linux provider acceptance closed by [user sign-off](../CONVERSION_PLAN.md#linux-manual-acceptance). Windows checks remain open.
 
+## Disk space after a transfer
+
+When a drop or paste reports changed files, the receiving window refreshes capacity for the destination mount and for any source mounts affected by move cleanup. A pending reading gets one follow-up. Cancelling before any changes leaves cached readings intact.
+
+Linux renderer checks on 2026-12-13 passed all 12 cases with mocked IPC and no skips. Run `xvfb-run -a npm run test:renderer -- --grep 'drop refreshes|disk-space probes coalesce|Navbar disk space|internal drag switches|native file drops copy|dragging selected items to a folder|cancelled move|partial move cleanup|move updates both'`. The new drop cases cover cached and pending readings, cross-mount moves and unchanged cancellations. Physical device timing was outside this fixture.
+
 ## Current behavior
 
 | Operation | Linux | Windows |

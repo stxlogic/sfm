@@ -2419,6 +2419,17 @@ async function installFileDragFixture(page, name = 'Alpha') {
             if (command === 'home_directory') return root;
             if (command === 'filesystem_root') return '/';
             if (command === 'copy_supported' || command === 'delete_supported') return true;
+            if (command === 'list_devices' && window.dropSpace) {
+                return [{ name: 'USB', path: '/place', kind: 'disk', mounted: true }];
+            }
+            if (command === 'device_disk_space' && window.dropSpace) {
+                window.dropSpace.paths.push(args.path);
+                if (args.path === '/place' && window.dropSpace.pending) {
+                    return new Promise(resolve => { window.resolveSpace = resolve; });
+                }
+                const { available, home = 2048 } = window.dropSpace;
+                return { total: 4096, available: args.path === '/place' ? available : home };
+            }
             if (command === 'user_places') return [{ name: 'Drop place', path: '/place' }];
             if (command === 'list_directory') return { entries: args.path === root ? rootEntries : [], failures: [] };
             if (command === 'entry_properties') {
@@ -2585,6 +2596,68 @@ test('Merge All keeps file overwrite approval separate', async ({ page }) => {
     await dialog.getByRole('button', { name: 'Keep', exact: true }).click();
     conflicts[0].merge[0].replace = true;
     expect(await page.evaluate(() => window.dragTransferCalls[1].overwrites)).toEqual(conflicts);
+});
+
+for (const pending of [false, true]) {
+    test(`drop refreshes target disk space with a ${pending ? 'pending' : 'cached'} reading`, async ({ page }) => {
+        await page.addInitScript(pending => {
+            window.dropSpace = { paths: [], available: 2048, pending };
+        }, pending);
+        await installFileDragFixture(page);
+        const usb = page.getByRole('button', { name: 'USB', exact: true });
+        await expect(usb).toHaveAccessibleDescription(pending ? 'Checking disk space…' : '2.0 kB free of 4.0 kB');
+        const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+        await dragFileTo(page, alpha, usb);
+        await page.keyboard.down('Control');
+        await page.mouse.up();
+        await page.keyboard.up('Control');
+        await expect.poll(() => page.evaluate(() => window.dragTransferCalls[0]?.destination)).toBe('/place');
+        await page.evaluate(() => {
+            window.dropSpace.available = 1024;
+            window.dropSpace.pending = false;
+            window.dragTransferChannels[0].onmessage({
+                phase: 'finished', entries: [{ name: 'Alpha', path: '/place/Alpha' }],
+                result: { completed: ['/place/Alpha'], movedSources: [], failures: [], conflicts: [], cancelled: false }
+            });
+            window.resolveSpace?.({ total: 4096, available: 2048 });
+        });
+        await expect(usb).toHaveAccessibleDescription('1.0 kB free of 4.0 kB');
+        await expect(usb.locator('progress')).toHaveJSProperty('value', 75);
+        const space = page.getByRole('status', { name: 'Current location disk space' });
+        await expect(space).toContainText('Available: 2.0 kB');
+        await usb.click();
+        await expect(space).toContainText('Available: 1.0 kB');
+        expect(await page.evaluate(() => window.dropSpace.paths.filter(path => path === '/place'))).toHaveLength(2);
+    });
+}
+
+test('drop refreshes both disks after moving and neither after cancelling without changes', async ({ page }) => {
+    await page.addInitScript(() => { window.dropSpace = { paths: [], available: 2048 }; });
+    await installFileDragFixture(page);
+    const usb = page.getByRole('button', { name: 'USB', exact: true });
+    const alpha = page.getByRole('button', { name: 'Alpha', exact: true });
+    const space = page.getByRole('status', { name: 'Current location disk space' });
+    await expect(usb).toHaveAccessibleDescription('2.0 kB free of 4.0 kB');
+    await expect(space).toContainText('Available: 2.0 kB');
+    for (const cancelled of [true, false]) {
+        await dragFileTo(page, alpha, usb);
+        await page.mouse.up();
+        await expect.poll(() => page.evaluate(() => window.dragTransferChannels.length)).toBe(cancelled ? 1 : 2);
+        await page.evaluate(cancelled => {
+            Object.assign(window.dropSpace, { paths: [], available: 1024, home: 3072 });
+            window.dragTransferChannels.at(-1).onmessage({
+                phase: 'finished',
+                result: {
+                    completed: cancelled ? [] : ['/place/Alpha'],
+                    movedSources: cancelled ? [] : ['/home/test/Alpha'],
+                    failures: [], conflicts: [], cancelled
+                }
+            });
+        }, cancelled);
+        if (cancelled) expect(await page.evaluate(() => window.dropSpace.paths)).toEqual([]);
+    }
+    await expect(usb).toHaveAccessibleDescription('1.0 kB free of 4.0 kB');
+    await expect(space).toContainText('Available: 3.0 kB');
 });
 
 test('internal drag switches mode live and accepts sidebar and tab targets', async ({ page }) => {
@@ -3461,7 +3534,11 @@ test('listing counts expire without reserving a footer and operation status stay
     const mainBox = await main.boundingBox();
     const workspaceBox = await page.locator('.tauri-workspace').boundingBox();
     const statusBox = await panel.boundingBox();
-    expect(statusBox.width).toBe(550);
+    expect(statusBox.width).toBeLessThan(120);
+    await status.evaluate(node => { node.textContent = 'a'.repeat(200); });
+    expect((await panel.boundingBox()).width).toBe(550);
+    expect((await panel.boundingBox()).height).toBeGreaterThan(statusBox.height);
+    await status.evaluate(node => { node.textContent = '3 items'; });
     expect(workspaceBox.x + workspaceBox.width - statusBox.x - statusBox.width).toBe(8);
     expect(workspaceBox.y + workspaceBox.height - statusBox.y - statusBox.height).toBe(8);
     await page.clock.fastForward(5000);

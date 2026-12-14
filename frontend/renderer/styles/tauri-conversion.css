@@ -1214,14 +1214,21 @@ input.tauri-spoken-status {
 
 .tauri-operation-progress {
     display: flex;
-    flex: 0 1 550px;
+    flex: 0 1 auto;
+    max-width: 550px;
+    box-sizing: border-box;
     flex-direction: column;
     min-width: 0;
     padding: 4px 8px;
-    background: var(--progress);
+    background: light-dark(#e8edf3, #373e47);
     border: 1px solid var(--border);
     border-radius: 8px;
     pointer-events: auto;
+}
+
+/* Keep the progress bar steady as the byte count changes. */
+.tauri-operation-progress:has(> .progress) {
+    width: 100%;
 }
 
 .tauri-operation-progress[data-empty] {
