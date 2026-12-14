@@ -78,6 +78,17 @@ The gate provisions:
 - [ ] Confirm the draft-release artifacts after the first successful run.
 - [ ] Loopback SMB is not evidence for remote authentication or reconnect.
 
+### 2026-12-14 MSI startup failure
+
+- [ ] GitHub Actions run 49344380562 reached the MSI smoke after the second-volume Move
+  test passed.
+- [ ] The MSI app did not expose WebView2 CDP within 30 seconds and the step failed with
+  `WebView2 did not expose its debugging endpoint`.
+- [ ] The release smoke now uses a 90-second startup deadline on the Windows workflow,
+  captures the installed app stdout/stderr, and identifies MSI versus NSIS in failures.
+- [ ] This run establishes that the gate must improve startup diagnostics before it can
+  distinguish a slow cold start from an actual MSI startup crash.
+
 ### Release gate blockers — 2026-12-14
 
 - The installed-package gate was not run on the local Windows workstation.

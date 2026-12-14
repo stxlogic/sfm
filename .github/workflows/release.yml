@@ -79,6 +79,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         timeout-minutes: 45
+        env:
+          SFM_SMOKE_STARTUP_TIMEOUT_MS: 90000
         run: ./scripts/windows-release-validation.ps1
       - name: Verify Linux artifacts
         if: runner.os == 'Linux'

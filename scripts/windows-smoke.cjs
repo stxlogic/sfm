@@ -20,7 +20,11 @@ async function availablePort() {
 
 async function connectToWebView(port, signal) {
     const url = `http://127.0.0.1:${port}`;
-    const deadline = Date.now() + 30000;
+    const configuredTimeout = Number(process.env.SFM_SMOKE_STARTUP_TIMEOUT_MS);
+    const timeout = Number.isFinite(configuredTimeout)
+        ? Math.max(5000, Math.min(180000, configuredTimeout))
+        : 60000;
+    const deadline = Date.now() + timeout;
     while (Date.now() < deadline) {
         const response = await fetch(`${url}/json/version`, {
             signal: AbortSignal.any([signal, AbortSignal.timeout(1000)])
@@ -79,6 +83,12 @@ async function smoke() {
     const startup = new AbortController();
     async function launch(profile) {
         const port = await availablePort();
+        let stdout = '';
+        let stderr = '';
+        const appendOutput = (current, chunk) => {
+            const next = current + chunk.toString();
+            return next.length > 16384 ? next.slice(-16384) : next;
+        };
         app = spawn(path.resolve(executable), [], {
             env: {
                 ...process.env,
@@ -86,12 +96,26 @@ async function smoke() {
                 WEBVIEW2_USER_DATA_FOLDER: path.join(fixture, profile),
                 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS: `--remote-debugging-address=127.0.0.1 --remote-debugging-port=${port}`
             },
-            stdio: 'inherit'
+            stdio: ['ignore', 'pipe', 'pipe']
         });
-        const exited = once(app, 'exit').then(([code]) => {
-            throw new Error(`Tauri exited early (${code})`);
+        app.stdout.on('data', chunk => { stdout = appendOutput(stdout, chunk); });
+        app.stderr.on('data', chunk => { stderr = appendOutput(stderr, chunk); });
+        const exited = once(app, 'exit').then(([code, signal]) => {
+            throw new Error(`Tauri exited early (code=${code ?? 'null'}, signal=${signal ?? 'none'})`);
         });
-        browser = await Promise.race([exited, connectToWebView(port, startup.signal)]);
+        try {
+            browser = await Promise.race([exited, connectToWebView(port, startup.signal)]);
+        } catch (error) {
+            const details = [
+                `executable=${path.resolve(executable)}`,
+                `pid=${app.pid ?? 'unknown'}`,
+                `profile=${path.join(fixture, profile)}`,
+                `debuggingPort=${port}`,
+                `stdout=${stdout.trim() || '<empty>'}`,
+                `stderr=${stderr.trim() || '<empty>'}`
+            ].join('\n');
+            throw new Error(`${error.message}\n${details}`, { cause: error });
+        }
         const context = browser.contexts()[0];
         const page = context.pages()[0] || await context.waitForEvent('page', { timeout: 10000 });
         await page.getByRole('tab', { selected: true }).waitFor({ timeout: 15000 });

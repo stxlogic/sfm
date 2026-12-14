@@ -13,9 +13,14 @@ function Invoke-CheckedProcess($File, $Arguments) {
     if ($process.ExitCode -ne 0) { throw "$File exited with code $($process.ExitCode)." }
 }
 
-function Test-InstalledSfm($InstallDir) {
-    npm.cmd run test:windows:smoke -- (Join-Path $InstallDir 'sfm.exe')
-    if ($LASTEXITCODE -ne 0) { throw "Installed Windows smoke failed: $InstallDir" }
+function Test-InstalledSfm($InstallType, $InstallDir) {
+    $executable = Join-Path $InstallDir 'sfm.exe'
+    if (-not (Test-Path -LiteralPath $executable -PathType Leaf)) {
+        throw "Installed SFM executable missing: $executable"
+    }
+    Write-Host "Running $InstallType installed Windows smoke: $executable"
+    npm.cmd run test:windows:smoke -- $executable
+    if ($LASTEXITCODE -ne 0) { throw "$InstallType installed Windows smoke failed: $executable" }
     # Keep the second installer smoke independent on this disposable runner.
     $profile = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'com.stxlogic.sfm'
     if (Test-Path -LiteralPath $profile) {
@@ -61,13 +66,13 @@ try {
     $nsisDir = Join-Path $scratch 'nsis'
     Invoke-CheckedProcess msiexec.exe "/i `"$($msi[0].FullName)`" /qn /norestart INSTALLDIR=`"$msiDir`""
     try {
-        Test-InstalledSfm $msiDir
+        Test-InstalledSfm 'MSI' $msiDir
     } finally {
         Invoke-CheckedProcess msiexec.exe "/x `"$($msi[0].FullName)`" /qn /norestart"
     }
     # NSIS requires /D= to be last and unquoted, even when the path contains spaces.
     Invoke-CheckedProcess $nsis[0].FullName "/S /D=$nsisDir"
-    Test-InstalledSfm $nsisDir
+    Test-InstalledSfm 'NSIS' $nsisDir
 } finally {
     if ($drive -and (Get-PSDrive -Name $drive -ErrorAction SilentlyContinue)) {
         Remove-PSDrive -Name $drive
