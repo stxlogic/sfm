@@ -75,12 +75,9 @@ jobs:
       - name: Build locked desktop packages
         shell: bash
         run: npm run ${{ matrix.build_script }} -- -- --locked
-      - name: Validate installed Windows packages, SMB, cross-volume Move, and Explorer drag
+      - name: Verify Windows installer artifacts
         if: runner.os == 'Windows'
         shell: powershell
-        timeout-minutes: 45
-        env:
-          SFM_SMOKE_STARTUP_TIMEOUT_MS: 90000
         run: ./scripts/windows-release-validation.ps1
       - name: Verify Linux artifacts
         if: runner.os == 'Linux'

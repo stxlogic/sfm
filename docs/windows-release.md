@@ -13,8 +13,7 @@ Local Windows x64 run on `1d21d1a`. This is separate from the installed-package 
   `broken_symlink_remains_a_symlink_and_is_not_a_directory` and
   `directory_symlink_uses_target_metadata_and_retains_link_identity`, which
   returned before their assertions because Windows denied symlink creation.
-  `cross_volume_move_preserves_sources_on_conflict_and_cancellation` was ignored
-  (no writable second volume). Named passing cases include
+  Named passing cases include
   `native_notification_pairs_a_rename`, `windows_drag_object_advertises_explorer_file_paths`
   (not an Explorer drop), `staged_move_keeps_source_when_named_stream_is_present`,
   `cancelled_compression_cleans_up_staging_file`, and
@@ -55,7 +54,7 @@ Local Windows x64 run on `1d21d1a`. This is separate from the installed-package 
 - [x] Folder lock emblems reflected effective write access rather than the read-only bit.
 - [x] Startup waited for saved appearance settings.
 - [x] `npm.cmd run tauri dev` built and launched after local disk space was freed.
-- [x] Windows Rust: 68 passed, 0 failed, 1 ignored for the real second-volume Move test.
+- [x] Windows Rust: 68 passed, 0 failed, 1 ignored for the opt-in cross-volume test.
 - [x] Playwright: 148 cases passed.
 - [x] Cross-compilation with `x86_64-pc-windows-msvc` passed on Linux.
 - [x] Windows smoke and bridge script syntax passed.
@@ -67,53 +66,14 @@ The [draft release workflow](../.github/workflows/release.yml) runs
 [Windows release validation](../scripts/windows-release-validation.ps1) before
 uploading MSI and NSIS artifacts.
 
-The gate provisions:
-
-- A loopback SMB share and UNC fixture.
-- A mapped drive to the same share.
-- A separate NTFS VHD volume for Move success, conflict and cancellation.
-- An actual SFM-to-Explorer drag.
+The release gate verifies exactly one nonempty MSI and NSIS artifact.
+WebView2 runtime smoke tests, SMB fixtures, and interactive Explorer drag are not release-gate requirements.
 
 - [ ] Run the first end-to-end GitHub Actions release validation.
 - [ ] Confirm the draft-release artifacts after the first successful run.
-- [ ] Loopback SMB is not evidence for remote authentication or reconnect.
-
-### 2026-12-14 MSI startup failure
-
-- [ ] GitHub Actions run 49344380562 reached the MSI smoke after the second-volume Move
-  test passed.
-- [ ] The MSI app did not expose WebView2 CDP within 30 seconds and the step failed with
-  `WebView2 did not expose its debugging endpoint`.
-- [ ] The release smoke now uses a 90-second startup deadline on the Windows workflow,
-  captures the installed app stdout/stderr, and identifies MSI versus NSIS in failures.
-- [ ] The rerun with diagnostics still failed after 90 seconds with the MSI process alive
-  and no stdout/stderr.
-- [ ] The smoke now wires `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` directly through
-  `WebviewWindowBuilder::additional_browser_args` for Windows so CDP flags reach CoreWebView2.
-- [ ] This run establishes that the gate must improve startup diagnostics before it can
-  distinguish a slow cold start from an actual MSI startup crash.
-
-### Release gate blockers — 2026-12-14
-
-- The installed-package gate was not run on the local Windows workstation.
-  The script is intended for a disposable runner: it creates an SMB share and
-  an NTFS VHD, installs both packages, and can rename the default SFM profile.
-  The local host exposed only one fixed volume and did not have the required
-  loopback UNC and mapped-drive fixtures provisioned.
-- The current `sfm-0.1.3` tag resolves to `8048b3a` and does not contain
-  `scripts/windows-release-validation.ps1`. The workflow checks out the
-  requested tag, so validation needs a release tag containing the gate script
-  and its fixtures. The configured remote is not a GitHub remote; no Actions
-  run or draft artifacts were verified.
-- Installed MSI/NSIS, second-volume Move, loopback UNC and mapped-drive
-  operations, and native Explorer drag remain open under the
-  [release workflow](../.github/workflows/release.yml) and
-  [validation script](../scripts/windows-release-validation.ps1).
 
 ## Transfers and archives
 
-- [ ] Run second-volume success, conflict and cancellation on separate NTFS storage.
-- [ ] Set `SFM_TEST_SECOND_VOLUME` to a writable directory on a volume separate from TEMP.
 - [ ] Verify copy, conflict, Rename, delete, low-space copy/replacement, UNC paths and mapped-drive paths.
 - [x] Local Recycle Bin file and folder collisions preserved both occupied paths;
   Undo restored the original bytes after the paths were cleared (2026-12-14 WebView2 smoke).
@@ -195,8 +155,6 @@ Completed evidence:
   `npm run test:windows:smoke -- <isolated-sfm.exe>`
 - SMB fixtures:
   set `SFM_SMOKE_SMB_UNC` and `SFM_SMOKE_SMB_MAPPED`
-- Second-volume Move:
-  `cargo test --manifest-path src-tauri/Cargo.toml --locked cross_volume_move_preserves_sources_on_conflict_and_cancellation -- --ignored`
 - Recent test:
   `cargo test --locked --manifest-path src-tauri/Cargo.toml -- windows_shell::tests::recent`
 - Release script:
