@@ -26,6 +26,11 @@ some workflows still have platform or provider-specific acceptance gaps. See
 [CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md) for the detailed implementation and
 verification matrix.
 
+## Downloads
+
+Find available Linux packages and Windows installers on the
+[SFM releases page](https://github.com/stxlogic/sfm/releases).
+
 ## Development
 
 ### Prerequisites
@@ -35,7 +40,7 @@ verification matrix.
 - Tauri v2 platform dependencies
 - Linux build dependencies for WebKitGTK and libarchive
 
-On Debian/Ubuntu, the Linux CI setup is a useful dependency reference:
+On Ubuntu 24.04, install the Linux build dependencies with:
 
 ```bash
 sudo apt-get install -y \
@@ -137,47 +142,43 @@ acceptance runs. Details and known limits are recorded in
 
 ## Linux benchmark
 
-On December 14, 2026, the SFM development build at `9f12ace` used **67.5% less
-CPU and 28.5% less memory while scrolling** than Nautilus 50.2.2 in a folder
-of 1,000 text files. These are medians from three trials per app on a private
-1100 × 750 headless desktop. CPU is relative to one logical core. Memory is
-proportional set size (PSS) across each app's process group.
+On December 14, 2026, we measured the installed SFM 0.1.3 on XWayland and
+Nautilus 50.2.2 on native Wayland in a private 1100 × 750 headless session.
+Both received the same wheel input in a folder of 1,000 text files.
+**The apps scroll different distances per wheel step.** These figures measure
+resource use during that input sequence. They do not measure scrolling speed
+or the number of files rendered per second.
 
-| Metric | SFM (XWayland) | Nautilus (Wayland) |
-| --- | ---: | ---: |
-| Idle CPU | 0.17% | 4.16% |
-| Scrolling CPU | 37.07% | 113.91% |
-| Idle memory | 229.5 MiB | 300.2 MiB |
-| Scrolling memory | 247.4 MiB | 346.0 MiB |
+| View | Application | Idle CPU | Scrolling CPU | Idle PSS (MiB) | Scrolling PSS (MiB) |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default grid | SFM | 0.3% | 59.2% | 303.9 | 325.9 |
+| Default grid | Nautilus | 6.5% | 117.8% | 334.3 | 369.7 |
+| List | SFM | 0.3% | 57.5% | 303.6 | 320.1 |
+| List | Nautilus | 6.2% | 63.2% | 334.2 | 371.9 |
 
-The comparison uses Python 3, XWayland, labwc, wlr-randr, xdotool,
-dbus-run-session and `/usr/bin/nautilus`. Run from the repository root
-with an existing SFM development executable and permission to read the
-benchmark processes' `/proc/<pid>/smaps_rollup` files.
+Each figure is the median of four trials. CPU is relative to one logical
+core. Memory is proportional set size (PSS). Both totals include the app
+process group and compositor. SFM also includes the private XWayland server.
+The default grids advanced about 63 files in SFM and 160 in Nautilus
+in a separate 24-step check. List views were closer at 55 and 60 rows.
+List CPU varied enough that each app used less in two of four pairs.
+The figures apply to the installed versions above.
+
+To reproduce the comparison, install both apps, Python 3, XWayland, labwc,
+wlr-randr, xdotool, gsettings and dbus-run-session. From the repository root,
+run as a desktop user with access to the apps' `/proc/<pid>/smaps_rollup` files.
 
 ```bash
-dbus-run-session -- python3 benchmark/sfm-nautilus-wayland-bench.py --sfm src-tauri/target/debug/sfm
+dbus-run-session -- python3 benchmark/sfm-nautilus-wayland-bench.py --trials 4
+dbus-run-session -- python3 benchmark/sfm-nautilus-wayland-bench.py --trials 4 --view list
 ```
 
-Omit `--sfm src-tauri/target/debug/sfm` to measure `/usr/bin/sfm`. The runner
-prints each trial and saves a timestamped file in `benchmark/results/`.
-See the [benchmark methodology and historical results](benchmark/readme.md)
-for sampling details and variation between runs.
+Use `--sfm src-tauri/target/debug/sfm` to measure an existing development
+executable instead. Results are saved in `benchmark/results/`. See the
+[benchmark methodology and historical results](benchmark/readme.md)
+for app-only figures, view settings and limitations.
 
-## Releases
-
-The GitHub Actions draft-release workflow builds:
-
-- DEB, RPM, and AppImage packages on Ubuntu
-- MSI and NSIS installers on Windows
-
-The workflow validates that the package, Cargo, npm, lockfile, and release-tag
-versions match before building. Trigger it manually with an existing tag such
-as `sfm-0.1.4` or `v0.1.4`. Use a tag containing the workflow and its
-[Windows validation scripts](docs/windows-release.md). Set `create_draft`
-to false for a validation-only run. Both modes require the renderer checks
-and installed Windows package checks. With draft creation enabled, the
-workflow attaches all five installers to a draft prerelease.
+## Building Linux packages
 
 Build all Linux package formats with:
 
@@ -204,6 +205,7 @@ Packages are written under `src-tauri/target/release/bundle/`.
 
 ## Documentation
 
+- [Release guide](docs/release.md) for maintainers
 - [CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md) - implementation status and verification limits
 - [CONVERSION_REMAINING.md](docs/CONVERSION_REMAINING.md) - deferred work and focused checks
 - [SPEC.md](SPEC.md) - product and UX conventions

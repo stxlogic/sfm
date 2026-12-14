@@ -85,8 +85,8 @@ class Wayland:
         return int(time.monotonic() * 1000) & 0xffffffff
 
 
-def benchmark(trials, sfm):
-    record = shared['result_writer']('xwayland')
+def benchmark(trials, sfm, view):
+    record = shared['result_writer']('xwayland-' + view)
     with tempfile.TemporaryDirectory(prefix='sfm-nautilus-wayland-') as temporary:
         root = Path(temporary)
         home = root / 'home'
@@ -107,7 +107,7 @@ def benchmark(trials, sfm):
         x11_display = runtime / 'x11-display'
         (config / 'autostart').write_text('printf "%s\\n" "$DISPLAY" > "$XDG_RUNTIME_DIR/x11-display"\n')
         with (root / 'labwc.log').open('w+') as log:
-            compositor = subprocess.Popen(['labwc', '-C', str(config)], env=env, stdout=log, stderr=log)
+            compositor = subprocess.Popen(['labwc', '-C', str(config)], env=env, stdout=log, stderr=log, start_new_session=True)
             try:
                 for _ in range(100):
                     sockets = [path for path in runtime.glob('wayland-*') if path.is_socket()]
@@ -131,19 +131,32 @@ def benchmark(trials, sfm):
                     apps = ('sfm', 'nautilus') if trial % 2 else ('nautilus', 'sfm')
                     for app in apps:
                         run_app(app, trial, root, home, sockets[0],
-                                sfm_env if app == 'sfm' else env, record, sfm)
+                                sfm_env if app == 'sfm' else env, record, sfm, view, compositor.pid)
             finally:
                 if compositor.poll() is None:
                     compositor.terminate()
                 compositor.wait(timeout=10)
 
 
-def run_app(app, trial, root, home, display, env, record, sfm):
+def run_app(app, trial, root, home, display, env, record, sfm, view, compositor_pid):
     profile = root / f'{app}-{trial}'
     profile.mkdir()
     app_env = dict(env, **{
         f'XDG_{kind.upper()}_HOME': str(profile / kind) for kind in ('config', 'data', 'cache', 'state')
     })
+    if view == 'list':
+        app_env['GSETTINGS_BACKEND'] = 'keyfile'
+        if app == 'nautilus':
+            for schema, key, value in [('preferences', 'default-folder-viewer', 'list-view'),
+                                       ('list-view', 'default-zoom-level', 'small')]:
+                subprocess.run(['gsettings', 'set', 'org.gnome.nautilus.' + schema, key, value],
+                               env=app_env, check=True)
+        else:
+            settings = profile / 'config/com.stxlogic.sfm/settings.json'
+            settings.parent.mkdir(parents=True)
+            settings.write_text('{"sfm.view.layout":"list","sfm.view.listIconSize":"24",'
+                                '"sfm.view.groupBy":"None","sfm.view.sort":"name:asc",'
+                                '"sfm.import.electron":"true"}')
     command = [str(sfm) if app == 'sfm' else '/usr/bin/nautilus']
     if app == 'nautilus':
         command.extend(['--new-window', str(home)])
@@ -161,12 +174,24 @@ def run_app(app, trial, root, home, display, env, record, sfm):
                                         env=app_env, capture_output=True, text=True)
                 if result.returncode or not result.stdout.strip():
                     raise RuntimeError(f'Could not verify the Xwayland window: {result.stderr}')
+            # XWayland can exit when the last X11 client closes. Only SFM uses it.
+            display_pids = [compositor_pid]
+            for path in (Path('/proc').glob('[0-9]*/comm') if xwayland else ()):
+                try:
+                    pid = int(path.parent.name)
+                    if os.getpgid(pid) == compositor_pid and path.read_text().strip() == 'Xwayland':
+                        display_pids.append(pid)
+                except (OSError, ProcessLookupError):
+                    continue
+            if xwayland and len(display_pids) != 2:
+                raise RuntimeError('Could not identify the private XWayland process')
             wayland.move_to_listing()
-            idle = phase(proc.pid)
-            scroll = phase(proc.pid, wayland.scroll)
+            idle = phase(proc.pid, display_pids=display_pids)
+            scroll = phase(proc.pid, wayland.scroll, display_pids)
             if not idle['processes'] or not scroll['processes']:
                 raise RuntimeError(f'Could not sample {app} processes')
-            record(app=app, backend='xwayland' if xwayland else 'wayland',
+            record(app=app, view=view, executable=command[0], display_processes=len(display_pids),
+                   backend='xwayland' if xwayland else 'wayland',
                    trial=trial, title=title, idle=idle, scroll=scroll)
         except (TimeoutError, RuntimeError) as error:
             log.seek(0)
@@ -184,9 +209,10 @@ if __name__ == '__main__':
     parser.add_argument('--trials', type=int, default=3)
     parser.add_argument('--sfm', type=Path, default=Path('/usr/bin/sfm'),
                         help='SFM executable to compare (default: /usr/bin/sfm)')
+    parser.add_argument('--view', choices=['default', 'list'], default='default')
     args = parser.parse_args()
     if args.trials < 1:
         parser.error('--trials must be at least 1')
     if not args.sfm.is_file() or not os.access(args.sfm, os.X_OK):
         parser.error(f'Cannot execute {args.sfm}')
-    benchmark(args.trials, args.sfm.resolve())
+    benchmark(args.trials, args.sfm.resolve(), args.view)

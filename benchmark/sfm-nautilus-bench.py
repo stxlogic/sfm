@@ -17,12 +17,12 @@ def result_writer(backend):
     return record
 
 
-def sample(group):
+def sample(group, display_pids=()):
     result = {}
     for path in pathlib.Path('/proc').glob('[0-9]*/stat'):
         try:
             fields = path.read_text().rsplit(')', 1)[1].split()
-            if int(fields[2]) != group:
+            if int(fields[2]) != group and int(path.parent.name) not in display_pids:
                 continue
             rollup = (path.parent / 'smaps_rollup').read_text().splitlines()
             pss = next(int(line.split()[1]) for line in rollup if line.startswith('Pss:'))
@@ -31,25 +31,40 @@ def sample(group):
             continue
     return result
 
-def phase(group, wheel=None):
-    cpu = 0
-    mem = []
-    count = []
+def phase(group, wheel=None, display_pids=()):
+    cpu, display_cpu = 0, 0
+    mem, combined_mem, count = [], [], []
     start = time.monotonic()
-    previous = sample(group)
+    previous = sample(group, display_pids)
     for index in range(24):
         if wheel:
             wheel(1 if index % 12 < 6 else -1)
         time.sleep(max(0, start + (index + 1) * .25 - time.monotonic()))
-        current = sample(group)
-        cpu += sum(value[0] - previous.get(pid, (0, 0))[0] for pid, value in current.items())
-        mem.append(sum(value[1] for value in current.values()) / 1024)
-        count.append(len(current))
+        current = sample(group, display_pids)
+        if group not in current or not all(pid in current for pid in display_pids):
+            raise RuntimeError('Lost the app or display process during sampling')
+        app_pss = 0
+        for pid, (ticks, pss) in current.items():
+            delta = ticks - previous.get(pid, (0, 0))[0]
+            if pid in display_pids:
+                display_cpu += delta
+            else:
+                cpu += delta
+                app_pss += pss
+        mem.append(app_pss / 1024)
+        combined_mem.append(sum(value[1] for value in current.values()) / 1024)
+        count.append(len(current) - len(display_pids))
         previous = current
     elapsed = time.monotonic() - start
-    return {'cpu_pct_of_one_core': round(cpu / os.sysconf('SC_CLK_TCK') / elapsed * 100, 2),
-            'pss_mib': round(statistics.median(mem), 1), 'peak_pss_mib': round(max(mem), 1),
-            'processes': max(count)}
+    scale = 100 / os.sysconf('SC_CLK_TCK') / elapsed
+    result = dict(cpu_pct_of_one_core=round(cpu * scale, 2),
+                  pss_mib=round(statistics.median(mem), 1), peak_pss_mib=round(max(mem), 1),
+                  processes=max(count), seconds=round(elapsed, 3))
+    if display_pids:
+        result['with_display'] = dict(cpu_pct_of_one_core=round((cpu + display_cpu) * scale, 2),
+                                      pss_mib=round(statistics.median(combined_mem), 1))
+    return result
+
 
 if __name__ == "__main__":
     record = result_writer("x11")
