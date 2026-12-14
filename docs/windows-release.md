@@ -4,6 +4,43 @@ This is the release ownership file for native Windows runtime and packaged-app a
 Implementation and Linux evidence remain in [CONVERSION_PLAN.md](../CONVERSION_PLAN.md);
 this file owns Windows-only execution, hardware fixtures, and first-release gates.
 
+## Windows validation — 2026-12-14
+
+Local Windows x64 run on `1d21d1a`. This is separate from the installed-package gate.
+
+- [x] `$env:_LINK_ = '/DEBUG:NONE'; cargo test --locked --manifest-path src-tauri/Cargo.toml -- --show-output`:
+  78 reported passed, 0 failed, 1 ignored. The pass count includes
+  `broken_symlink_remains_a_symlink_and_is_not_a_directory` and
+  `directory_symlink_uses_target_metadata_and_retains_link_identity`, which
+  returned before their assertions because Windows denied symlink creation.
+  `cross_volume_move_preserves_sources_on_conflict_and_cancellation` was ignored
+  (no writable second volume). Named passing cases include
+  `native_notification_pairs_a_rename`, `windows_drag_object_advertises_explorer_file_paths`
+  (not an Explorer drop), `staged_move_keeps_source_when_named_stream_is_present`,
+  `cancelled_compression_cleans_up_staging_file`, and
+  `independent_tar_samples_preserve_output_on_cancel_and_publication_race`.
+- [x] `npm.cmd run test:renderer -- --workers=4 --output src-tauri/target/renderer-windows-dec14 --reporter dot`
+  with `PLAYWRIGHT_BROWSERS_PATH` set to `src-tauri/target/playwright-browsers`:
+  164 passed, 0 failed, 0 skipped. Includes both “drop refreshes target disk
+  space” cases (pending and cached) and “Navbar disk space tracks the active
+  mount and fits the minimum window width.” The Windows renderer fixtures
+  cover UI behavior; they are not native Shell or SMB evidence.
+- [x] `node --check scripts/windows-smoke.cjs` and PowerShell parsing of
+  `scripts/windows-release-validation.ps1` passed. Syntax checks do not execute the gate.
+- [x] Native WebView2: built with
+  `cargo build --locked --manifest-path src-tauri/Cargo.toml --features tauri/custom-protocol`
+  using the isolated Tauri identifier `com.stxlogic.sfm.smoke.dec14` and
+  `_LINK_=/DEBUG:NONE`. `npm.cmd run test:windows:smoke -- src-tauri/target/debug/sfm.exe`
+  exited 0 outside the sandbox after the sandboxed launch was denied.
+  The runner reported “Local file-operation cases passed” and “Windows WebView2 smoke passed.”
+  The isolated fixtures verified local copy, conflicts, Rename, Move, permanent
+  Delete, Recycle Bin collisions and retry, ZIP/TAR.XZ round-trips, junction
+  navigation and traversal guards, effective access in Properties, external
+  rename selection, column persistence, tab and Back history restoration, and
+  secondary-window reload, watch and clean exit. UNC and mapped-drive cases
+  explicitly skipped (fixture roots omitted), and the Explorer drag branch
+  did not run. This was not an installed-package run.
+
 ## Native WebView2 acceptance — 2026-12-13
 
 - [x] Isolated native WebView2 smoke passed.
@@ -41,12 +78,30 @@ The gate provisions:
 - [ ] Confirm the draft-release artifacts after the first successful run.
 - [ ] Loopback SMB is not evidence for remote authentication or reconnect.
 
+### Release gate blockers — 2026-12-14
+
+- The installed-package gate was not run on the local Windows workstation.
+  The script is intended for a disposable runner: it creates an SMB share and
+  an NTFS VHD, installs both packages, and can rename the default SFM profile.
+  The local host exposed only one fixed volume and did not have the required
+  loopback UNC and mapped-drive fixtures provisioned.
+- The current `sfm-0.1.3` tag resolves to `8048b3a` and does not contain
+  `scripts/windows-release-validation.ps1`. The workflow checks out the
+  requested tag, so validation needs a release tag containing the gate script
+  and its fixtures. The configured remote is not a GitHub remote; no Actions
+  run or draft artifacts were verified.
+- Installed MSI/NSIS, second-volume Move, loopback UNC and mapped-drive
+  operations, and native Explorer drag remain open under the
+  [release workflow](../.github/workflows/release.yml) and
+  [validation script](../scripts/windows-release-validation.ps1).
+
 ## Transfers and archives
 
 - [ ] Run second-volume success, conflict and cancellation on separate NTFS storage.
 - [ ] Set `SFM_TEST_SECOND_VOLUME` to a writable directory on a volume separate from TEMP.
 - [ ] Verify copy, conflict, Rename, delete, low-space copy/replacement, UNC paths and mapped-drive paths.
-- [ ] Verify Recycle Bin file and folder collisions and successful retry.
+- [x] Local Recycle Bin file and folder collisions preserved both occupied paths;
+  Undo restored the original bytes after the paths were cleared (2026-12-14 WebView2 smoke).
 - [ ] Verify SFM-to-Explorer drag copies the expected bytes and preserves the source.
 - [ ] Verify native Windows archive cancellation and publication races.
 - [ ] Interrupt MSI and NSIS transfers during publication and cleanup.
@@ -76,7 +131,8 @@ Completed evidence:
 - [ ] Verify Windows Security opens on the intended local entry.
 - [ ] Verify applied ACL edits refresh Properties.
 - [ ] Verify denied ACL changes leave ACLs intact.
-- [ ] Verify junction rejection.
+- [x] The 2026-12-14 WebView2 smoke browsed an ordinary junction but rejected ACL
+  editing on the junction and recursive Delete through it, preserving the target.
 - [ ] Verify Windows Open With selection and chosen application launch.
 - [ ] Verify interactive Terminal launch and PowerShell working directory.
 - [ ] Verify packaged WebView2 navigation, frame isolation, permissions, external links
