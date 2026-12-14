@@ -86,6 +86,10 @@ The gate provisions:
   `WebView2 did not expose its debugging endpoint`.
 - [ ] The release smoke now uses a 90-second startup deadline on the Windows workflow,
   captures the installed app stdout/stderr, and identifies MSI versus NSIS in failures.
+- [ ] The rerun with diagnostics still failed after 90 seconds with the MSI process alive
+  and no stdout/stderr.
+- [ ] The smoke now wires `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` directly through
+  `WebviewWindowBuilder::additional_browser_args` for Windows so CDP flags reach CoreWebView2.
 - [ ] This run establishes that the gate must improve startup diagnostics before it can
   distinguish a slow cold start from an actual MSI startup crash.
 

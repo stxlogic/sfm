@@ -3364,6 +3364,17 @@ fn build_file_window(
     config.width = config.width.max(config.min_width.unwrap_or(1.0));
     config.height = config.height.max(config.min_height.unwrap_or(1.0));
     let mut builder = WebviewWindowBuilder::from_config(app, &config)?;
+    #[cfg(windows)]
+    if let Ok(additional_args) =
+        std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+    {
+        let additional_args = additional_args.trim();
+        if !additional_args.is_empty() {
+            builder = builder.additional_browser_args(&format!(
+                "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection {additional_args}"
+            ));
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         builder = builder.visible(false);
