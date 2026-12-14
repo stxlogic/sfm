@@ -66,7 +66,8 @@ The [draft release workflow](../.github/workflows/release.yml) runs
 [Windows release validation](../scripts/windows-release-validation.ps1) before
 uploading MSI and NSIS artifacts.
 
-The release gate verifies exactly one nonempty MSI and NSIS artifact.
+The release gate verifies exactly one nonempty MSI and NSIS artifact matching the
+current package version.
 WebView2 runtime smoke tests, SMB fixtures, and interactive Explorer drag are not release-gate requirements.
 
 - [ ] Run the first end-to-end GitHub Actions release validation.
