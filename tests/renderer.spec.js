@@ -1459,14 +1459,19 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await page.setViewportSize({ width: 1440, height: 800 });
     await expect(type).toHaveCSS('height', '25px');
     await expect(server).toHaveCSS('height', '25px');
-    expect((await network.getByRole('tabpanel', { name: 'Connect' }).boundingBox()).width).toBeLessThanOrEqual(620);
+    expect((await network.getByRole('tabpanel', { name: 'Connect' }).boundingBox()).width).toBeCloseTo((await network.boundingBox()).width - 40, 0);
     const wideType = await type.boundingBox();
     const wideServer = await server.boundingBox();
+    const username = network.getByLabel('Username (optional)');
+    const wideUser = await username.boundingBox();
+    expect(wideUser.x).toBeGreaterThan(wideType.x + wideType.width);
+    expect(wideUser.y).toBeCloseTo(wideType.y);
     expect(wideType.x).toBeCloseTo(wideServer.x);
     expect(wideType.y + wideType.height).toBeLessThan(wideServer.y);
     await page.setViewportSize({ width: 620, height: 520 });
     const narrowType = await type.boundingBox();
     const narrowServer = await server.boundingBox();
+    expect((await username.boundingBox()).y).toBeGreaterThan(narrowServer.y + narrowServer.height);
     expect(narrowType.x).toBeCloseTo(narrowServer.x);
     expect(narrowType.y + narrowType.height).toBeLessThan(narrowServer.y);
     expect(narrowServer.x + narrowServer.width).toBeLessThan(620);
@@ -1688,6 +1693,11 @@ test('disk-usage bars follow the Electron color thresholds', async ({ page }) =>
     await expect(disk).toHaveAccessibleDescription('30 Bytes free of 100 Bytes');
     await expect(disk.locator('.tauri-device-space')).toBeHidden();
     await expect(page.getByRole('button', { name: 'File System' }).locator('progress')).toBeHidden();
+    await page.keyboard.press('Control+b');
+    await expect(disk.locator('progress')).toBeHidden();
+    await expect(disk.locator('.bi-hdd')).toBeVisible();
+    await page.keyboard.press('Control+b');
+    await expect(disk.locator('progress')).toBeVisible();
 });
 
 test('device context menus offer Format only for volumes with a formatter', async ({ page }) => {
@@ -3172,6 +3182,65 @@ test('Navbar disk space tracks the active mount and fits the minimum window widt
     await expect(stats).toBeHidden();
 });
 
+test('sidebar minibar keeps its icons navigable and restores the full sidebar', async ({ page }) => {
+    await keyboardFixture(page);
+    const sidebar = page.locator('#tauri-sidebar');
+    const handle = page.getByRole('separator', { name: 'Resize sidebar' });
+    const firstRow = sidebar.locator(':scope > :first-child');
+    const root = sidebar.getByRole('button', { name: 'File System', exact: true });
+    const label = root.locator('.tauri-place-label');
+    const remote = sidebar.getByRole('button', { name: 'Remote', exact: true });
+    const homeIcon = firstRow.locator('.bi-house-door');
+    const rootIcon = root.locator('.bi-hdd');
+    const iconLeft = icon => icon.evaluate(element => element.getBoundingClientRect().left);
+
+    await expect(firstRow).toHaveAccessibleName('Home');
+    await expect(label).toBeVisible();
+    const homeIconLeft = await iconLeft(homeIcon);
+    const rootIconLeft = await iconLeft(rootIcon);
+    const remoteIconLeft = await iconLeft(remote.locator('.bi-chevron-down'));
+    await handle.focus();
+    await page.keyboard.press('Control+b');
+    await expect(firstRow).toHaveAccessibleName('Home');
+    await expect(firstRow).toBeFocused();
+    await expect(sidebar).toHaveCSS('width', '56px');
+    await expect(handle).toBeHidden();
+    await expect(label).toBeHidden();
+    await expect(rootIcon).toBeVisible();
+    expect(await iconLeft(homeIcon)).toBe(homeIconLeft);
+    expect(await iconLeft(rootIcon)).toBe(rootIconLeft);
+    expect(await iconLeft(remote.locator('.tauri-minibar-icon'))).toBe(remoteIconLeft);
+
+    await remote.click();
+    await expect(remote).toHaveAttribute('aria-expanded', 'false');
+    await root.press('Enter');
+    await expect(root).toHaveAttribute('aria-current', 'page');
+    await expect.poll(() => page.evaluate(() => window.listCalls.includes('/'))).toBe(true);
+
+    await page.keyboard.press('Control+b');
+    await expect(sidebar).toHaveCSS('width', '220px');
+    await expect(handle).toBeVisible();
+    await expect(label).toBeVisible();
+    await expect(remote).toHaveAttribute('aria-expanded', 'false');
+
+    const view = page.locator('.titlebar-menu > .menu-item').filter({ hasText: /^View/ });
+    await view.click();
+    const item = page.getByRole('menuitemcheckbox', { name: /Sidebar/ });
+    await expect(item).toHaveAttribute('aria-checked', 'true');
+    await item.click();
+    await expect(sidebar).toHaveCSS('width', '56px');
+    await page.reload();
+    await expect(sidebar).toHaveCSS('width', '56px');
+    await expect(handle).toBeHidden();
+    await view.click();
+    await expect(item).toHaveAttribute('aria-checked', 'false');
+    await item.press('Enter');
+    await expect(sidebar).toHaveCSS('width', '220px');
+    await page.reload();
+    await expect(sidebar).toHaveCSS('width', '220px');
+    await expect(handle).toBeVisible();
+});
+
 test('sidebar dragging saves its width and clamps it when the window narrows', async ({ page }) => {
     await page.setViewportSize({ width: 1280, height: 800 });
     await keyboardFixture(page);
@@ -3195,6 +3264,8 @@ test('sidebar dragging saves its width and clamps it when the window narrows', a
     await expect(sidebar).toHaveCSS('width', '310px');
     await page.keyboard.press('Control+b');
     await expect(handle).toBeHidden();
+    await page.reload();
+    await expect(sidebar).toHaveCSS('width', '56px');
     await page.keyboard.press('Control+b');
     await expect(sidebar).toHaveCSS('width', '310px');
     await handle.press('End');
@@ -5204,6 +5275,7 @@ test('Properties opens a tab with folder contents, selected entries, and executa
         background: getComputedStyle(element).backgroundColor
     }));
     const propertiesPanel = await panelStyle(properties.getByRole('article').first());
+    expect(propertiesPanel.width).toBeCloseTo((await properties.boundingBox()).width - 40, 0);
     await page.locator('#tauri-sidebar').getByRole('button', { name: 'Network', exact: true }).click();
     const networkPanel = page.getByRole('tabpanel', { name: 'Connect' }).locator('.tauri-network-form');
     await expect(networkPanel).toBeVisible();
@@ -5226,6 +5298,11 @@ test('Properties opens a tab with folder contents, selected entries, and executa
     await expect(first.locator('dd')).toContainText(['File 0.txt', '/home/test/File 0.txt', 'text/plain', '1 file', '0 bytes']);
     await expect(cards.last().locator('dd').first()).toHaveText('File 1.txt');
     await expect(first.getByRole('heading', { name: 'Permissions' })).toBeVisible();
+    await page.setViewportSize({ width: 1600, height: viewport.height });
+    const [basic, access] = await first.locator(':scope > section').evaluateAll(sections =>
+        sections.map(section => section.getBoundingClientRect().toJSON()));
+    expect(access.left).toBeGreaterThan(basic.right);
+    expect(access.top).toBe(basic.top);
     await page.setViewportSize({ width: 700, height: viewport.height });
     const [details, permissions] = await first.locator(':scope > section').evaluateAll(sections =>
         sections.map(section => section.getBoundingClientRect().toJSON()));
@@ -5600,10 +5677,14 @@ test('Workspace adds shortcuts, reorders them, and keeps sources in place', asyn
     await expect(section.locator('.tauri-workspace-place')).toHaveText(['Folder A', 'File 0.txt']);
     await shortcut('File 0.txt').click();
     expect(await page.evaluate(() => window.opens)).toEqual(['/home/test/File 0.txt']);
+    await page.keyboard.press('Control+b');
+    await expect(shortcut('Folder A').locator('.tauri-place-label')).toBeHidden();
     await shortcut('Folder A').hover();
     await expect(shortcut('Folder A')).not.toBeFocused();
     await page.keyboard.press('F2');
     const label = section.getByRole('textbox', { name: 'Workspace name' });
+    await expect(label).toBeFocused();
+    await expect(shortcut('File 0.txt').locator('.tauri-place-label')).toBeVisible();
     await expect(label.locator('..').locator('.tauri-entry-icon')).toHaveAttribute('src', 'icons/folder.svg');
     await label.fill('Project');
     await label.press('Enter');
@@ -5616,6 +5697,9 @@ test('Workspace adds shortcuts, reorders them, and keeps sources in place', asyn
     await shortcut('Project').click({ button: 'right' });
     await page.getByRole('menuitem', { name: 'Remove From Workspace', exact: true }).click();
     await expect(shortcut('Project')).toHaveCount(0);
+    await page.reload();
+    await expect(section.locator('.tauri-workspace-place')).toHaveCount(1);
+    await expect(shortcut('File 0.txt').locator('.tauri-place-label')).toBeHidden();
 });
 
 test('folder background and sidebar locations expose their context actions', async ({ page }) => {

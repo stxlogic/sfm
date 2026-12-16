@@ -21,10 +21,10 @@ managing filesystem operations, and organizing frequently used folders.
 - Internal drag-and-drop plus native file drag-and-drop
 - Persistent tabs, view preferences, workspace order, and window layout
 
-SFM is a work in progress. Linux and Windows have the broadest implementation;
-some workflows still have platform or provider-specific acceptance gaps. See
-[CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md) for the detailed implementation and
-verification matrix.
+SFM is a work in progress. Linux and Windows have the broadest implementation.
+Some workflows still have platform or provider-specific acceptance gaps. See the
+[roadmap](roadmap.md) for future features and [Windows release acceptance](docs/windows-release.md)
+for open Windows release checks.
 
 ## Downloads
 
@@ -138,7 +138,7 @@ cargo test --manifest-path src-tauri/Cargo.toml
 
 The repository also contains platform smoke-test scripts and native X11
 acceptance runs. Details and known limits are recorded in
-[CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md).
+the [Tauri conversion archive](docs/archive/CONVERSION_PLAN.md).
 
 ## Linux benchmark
 
@@ -200,12 +200,12 @@ Packages are written under `src-tauri/target/release/bundle/`.
 | `src-tauri/src/common/` | Cross-platform filesystem and application services |
 | `src-tauri/src/workers/` | Linux copy, delete, transfer, and archive workers |
 | `tests/` | Playwright renderer tests |
-| `docs/CONVERSION_PLAN.md` | Feature status and platform verification matrix |
+| `roadmap.md` | Future features |
 | `SPEC.md` | Product and interaction decisions |
 
 ## Documentation
 
 - [Release guide](docs/release.md) for maintainers
-- [CONVERSION_PLAN.md](docs/CONVERSION_PLAN.md) - implementation status and verification limits
-- [CONVERSION_REMAINING.md](docs/CONVERSION_REMAINING.md) - deferred work and focused checks
+- [Roadmap](roadmap.md) for future features
+- [Tauri conversion archive](docs/archive/CONVERSION_PLAN.md) for migration history and verification evidence
 - [SPEC.md](SPEC.md) - product and UX conventions

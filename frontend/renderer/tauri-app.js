@@ -43,6 +43,7 @@ const sortOptions = Array.from(sortSelect.options, option => option.value);
 const sidebar = document.querySelector('.sidebar');
 const sidebarPlaceActions = new WeakMap();
 const sidebarHandle = document.querySelector('.sidebar_draghandle');
+const sidebarMenu = document.querySelector('[data-action="sidebar"]');
 const tabHeader = document.querySelector('.tab-header');
 const newFolderButton = document.querySelector('.tauri-new-folder');
 const renameButton = document.querySelector('.tauri-rename');
@@ -103,6 +104,7 @@ const preferenceKeys = {
     theme: 'sfm.view.theme', gridSize: 'sfm.view.gridIconSize', listSize: 'sfm.view.listIconSize',
     gridColumns: 'sfm.view.gridColumns', listColumns: 'sfm.view.listColumns',
     sidebarWidth: 'sfm.view.sidebarWidth',
+    sidebarExpanded: 'sfm.view.sidebarExpanded',
     toolbar: 'sfm.view.showTabToolbar',
     remoteSizes: 'sfm.view.showRemoteFolderSizes',
     wheelResize: 'sfm.view.ctrlWheelResizeIcons'
@@ -166,7 +168,7 @@ async function initializeConfig() {
     workspaceItems = readWorkspace();
     applyExtraPreferences();
     applyViewPreferences();
-    applySidebarWidth();
+    restoreSidebarExpanded();
     updateViewControls();
 }
 
@@ -439,7 +441,7 @@ let directoryWatch;
 let stopWatchingFileDrops;
 let deviceMount = null;
 let deviceUnmount = null;
-let sidebarVisible = true;
+let sidebarExpanded = true;
 let sidebarWidth = readSidebarWidth();
 let showHidden = readPreference(preferenceKeys.hidden, ['true', 'false'], 'true') === 'true';
 let viewMode = readPreference(preferenceKeys.view, ['grid', 'list'], 'grid');
@@ -1786,6 +1788,7 @@ function appendSidebarPlace(container, { label, path, icon, hint, mount, activat
     button.className = 'tauri-place';
     button.type = 'button';
     button.title = path || hint || 'Not available yet';
+    button.setAttribute('aria-label', label);
     if (mount) actions.unshift(['Mount', () => mount({})]);
     if (actions.length) sidebarPlaceActions.set(button, actions);
     button.disabled = !path && !actions.length;
@@ -1795,6 +1798,7 @@ function appendSidebarPlace(container, { label, path, icon, hint, mount, activat
         glyph.className = `bi ${icon}`;
         glyph.setAttribute('aria-hidden', 'true');
     }
+    glyph.title = label;
     const text = document.createElement('span');
     text.className = 'tauri-place-label';
     text.textContent = label;
@@ -2300,6 +2304,7 @@ function renameWorkspace(item, button) {
     input.value = item.name;
     const editor = document.createElement('div');
     const inDashboard = button.classList.contains('tauri-workspace-card');
+    if (!inDashboard && !sidebarExpanded) setSidebarExpanded(true);
     editor.className = inDashboard ? 'card tauri-workspace-card tauri-workspace-editor' : 'tauri-place';
     const container = inDashboard ? dashboardWorkspace : sidebar;
     editor.append(button.firstElementChild.cloneNode(true), input);
@@ -2353,7 +2358,13 @@ function renderWorkspace() {
     if (!workspaceItems.length) {
         const empty = document.createElement('div');
         empty.className = 'tauri-workspace-empty';
-        empty.textContent = 'Drop a file or folder';
+        const label = document.createElement('span');
+        label.textContent = 'Drop a file or folder';
+        empty.title = label.textContent;
+        const icon = document.createElement('i');
+        icon.className = 'bi bi-inbox tauri-minibar-icon';
+        icon.setAttribute('aria-hidden', 'true');
+        empty.append(icon, label);
         section.append(empty);
     }
     workspaceItems.forEach((item, index) => {
@@ -2423,14 +2434,21 @@ function renderSidebar() {
     appendSidebarPlace(placesFragment, { label: 'File System', path: filesystemPath, icon: 'bi-hdd' })
         .classList.add('tauri-filesystem-place');
     sidebar.insertBefore(placesFragment, existingWorkspace);
-    const appendSection = (label, id, container = sidebar) => {
+    const appendSection = (label, id, icon, container = sidebar) => {
         const key = `sfm.view.${id}Expanded`;
         const heading = document.createElement('button');
         heading.type = 'button';
         heading.className = 'tauri-sidebar-section';
         const chevron = document.createElement('i');
         chevron.setAttribute('aria-hidden', 'true');
-        heading.append(chevron, label);
+        heading.title = label;
+        heading.setAttribute('aria-label', label);
+        const glyph = document.createElement('i');
+        glyph.className = `bi ${icon} tauri-minibar-icon`;
+        glyph.setAttribute('aria-hidden', 'true');
+        const text = document.createElement('span');
+        text.textContent = label;
+        heading.append(chevron, glyph, text);
 
         const group = document.createElement('div');
         group.id = `tauri-sidebar-${id}`;
@@ -2459,17 +2477,17 @@ function renderSidebar() {
     } else {
         workspace.className = 'tauri-workspace-shortcuts';
         sidebar.append(workspace);
-        appendSection('Workspace', 'workspace', workspace);
+        appendSection('Workspace', 'workspace', 'bi-pin-angle', workspace);
         renderWorkspace();
     }
-    const remote = appendSection('Remote', 'remote');
+    const remote = appendSection('Remote', 'remote', 'bi-cloud');
     appendSidebarPlace(remote, {
         label: NETWORK_LOCATION, icon: 'bi-hdd-network', path: NETWORK_LOCATION, activate: openNetwork
     });
     const remoteList = document.createElement('div');
     remoteList.className = 'tauri-remote-list';
     remote.append(remoteList);
-    appendSection('Devices', 'devices').className = 'tauri-device-list';
+    appendSection('Devices', 'devices', 'bi-device-hdd').className = 'tauri-device-list';
     renderDevices();
 }
 
@@ -5434,7 +5452,7 @@ document.addEventListener('keydown', async event => {
         createTab(activeTab()?.path || homePath);
     } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'b') {
         event.preventDefault();
-        setSidebarVisible(!sidebarVisible);
+        setSidebarExpanded(!sidebarExpanded, true);
     } else if (!editable && (event.ctrlKey || event.metaKey) && event.shiftKey && event.key.toLowerCase() === 'n') {
         event.preventDefault();
         createFolder();
@@ -6510,6 +6528,9 @@ window.addEventListener('storage', event => {
         sidebarWidth = readSidebarWidth();
         applySidebarWidth();
     }
+    if (event.key === preferenceKeys.sidebarExpanded || event.key === null) {
+        restoreSidebarExpanded();
+    }
     if (event.key === null || ['theme', 'gridSize', 'listSize', 'gridColumns', 'listColumns'].some(key => event.key === preferenceKeys[key])) {
         themePreference = readPreference(preferenceKeys.theme, themes, 'system');
         gridIconSize = readPreference(preferenceKeys.gridSize, iconSizes, '48');
@@ -6533,11 +6554,21 @@ window.addEventListener('storage', event => {
     }
 });
 
-function setSidebarVisible(visible) {
-    sidebarVisible = visible;
-    sidebar.classList.toggle('sidebar_collapsed', !visible);
-    sidebarHandle.classList.toggle('sidebar_collapsed', !visible);
+function restoreSidebarExpanded() {
+    setSidebarExpanded(readPreference(preferenceKeys.sidebarExpanded, ['true', 'false'], 'true') === 'true');
+}
+
+function setSidebarExpanded(expanded, persist = false) {
+    if (!expanded && document.activeElement?.matches('.sidebar_draghandle, .sidebar .tauri-device-unmount, .sidebar .tauri-place input')) {
+        sidebar.querySelector('.tauri-place:enabled')?.focus({ preventScroll: true });
+    }
+    sidebarExpanded = expanded;
+    sidebar.classList.toggle('tauri-minibar', !expanded);
+    sidebarHandle.hidden = !expanded;
+    sidebarMenu.classList.toggle('checked', expanded);
+    sidebarMenu.setAttribute('aria-checked', String(expanded));
     applySidebarWidth();
+    if (persist) savePreference(preferenceKeys.sidebarExpanded, String(expanded));
 }
 
 function readSidebarWidth() {
@@ -6624,7 +6655,7 @@ window.addEventListener('pagehide', () => {
     void stopWatchingIconTheme?.().catch(() => {});
     directoryWatch?.close();
 });
-applySidebarWidth();
+restoreSidebarExpanded();
 
 document.querySelector('.titlebar-min').addEventListener('click', () => invoke('minimize_window'));
 document.querySelector('.titlebar-max').addEventListener('click', () => invoke('toggle_maximize'));
@@ -6739,7 +6770,7 @@ closeTabMenu.addEventListener('click', event => {
     closeTabMenu.closest('.menu-item').classList.remove('open');
     closeTab(activeTabId);
 });
-for (const item of [propertiesMenu, openFolderInTabMenu, refreshMenu, closeTabMenu]) {
+for (const item of [propertiesMenu, openFolderInTabMenu, refreshMenu, closeTabMenu, sidebarMenu]) {
     item.addEventListener('keydown', event => {
         if (['Enter', ' '].includes(event.key)) {
             event.preventDefault();
@@ -6758,7 +6789,13 @@ document.querySelector('[data-action="group-none"]').addEventListener('click', (
 document.querySelector('[data-action="group-type"]').addEventListener('click', () => setGroupMode('Type'));
 document.querySelector('[data-action="group-date"]').addEventListener('click', () => setGroupMode('Date Modified'));
 document.querySelector('[data-action="group-size"]').addEventListener('click', () => setGroupMode('Size'));
-document.querySelector('[data-action="sidebar"]').addEventListener('click', () => setSidebarVisible(!sidebarVisible));
+sidebarMenu.addEventListener('click', event => {
+    event.stopPropagation();
+    const menu = sidebarMenu.closest('.menu-item');
+    menu.classList.remove('open');
+    menu.focus();
+    setSidebarExpanded(!sidebarExpanded, true);
+});
 refreshMenu.addEventListener('click', event => {
     event.stopPropagation();
     const menu = event.currentTarget.closest('.menu-item');

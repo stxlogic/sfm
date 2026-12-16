@@ -1,8 +1,8 @@
 # Windows release acceptance
 
 This is the release ownership file for native Windows runtime and packaged-app acceptance.
-Implementation and Linux evidence remain in [CONVERSION_PLAN.md](CONVERSION_PLAN.md);
-this file owns Windows-only execution, hardware fixtures, and first-release gates.
+The [Tauri conversion archive](archive/CONVERSION_PLAN.md) records implementation and Linux evidence.
+This checklist covers Windows test runs, hardware fixtures, and first-release gates.
 
 ## Windows validation — 2026-12-14
 

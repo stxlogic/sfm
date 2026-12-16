@@ -78,7 +78,7 @@
                             </div>
                         </div>
                         <hr />
-                        <div class="menu-dropdown-item" data-action="sidebar" data-checked="sidebar">SideBar<span class="menu-shortcut">Ctrl+B</span></div>
+                        <div class="menu-dropdown-item checked" data-action="sidebar" role="menuitemcheckbox" aria-checked="true" tabindex="0">Sidebar<span class="menu-shortcut">Ctrl+B</span></div>
                         <hr />
                         <div class="menu-dropdown-item" data-action="refresh" data-requires="location" tabindex="0" role="button">Refresh<span class="menu-shortcut">F5</span></div>
                         <div class="menu-dropdown-item" data-action="reload">Reload<span class="menu-shortcut">Ctrl+R</span></div>
@@ -265,8 +265,11 @@
             <div class="tauri-appearance-preferences">
                 <label class="tauri-preference-row">Theme
                     <select class="tauri-theme-select" aria-label="Theme">
-                        <option value="system">System</option><option value="light">Light</option><option value="dark">Dark</option>
-                        <option value="modern-light">Modern Light</option><option value="modern-dark">Modern Dark</option>
+                        <option value="system">System</option>
+                        <option value="light">Light</option>
+                        <option value="dark">Dark</option>
+                        <option value="modern-light">Modern Light</option>
+                        <option value="modern-dark">Modern Dark</option>
                     </select>
                 </label>
                 <label class="tauri-preference-row">Grid icon size
@@ -291,31 +294,37 @@
                 <div class="tauri-network-connect" id="tauri-network-connect" role="tabpanel" aria-labelledby="tauri-network-connect-tab">
                     <form class="tauri-network-form">
                         <h2>Connect to Server</h2>
-                        <label class="tauri-preference-row" for="tauri-network-type">Connection Type
-                            <select id="tauri-network-type" name="protocol">
-                                <option value="smb">Windows Share (SMB)</option>
-                                <option value="sftp">SFTP (over SSH)</option>
-                                <option value="afp">AppleTalk (AFP)</option>
-                                <option value="ftp">FTP</option>
-                                <option value="nfs">NFS</option>
-                                <option value="davs">WebDAV (HTTPS)</option>
-                                <option value="dav">WebDAV (HTTP)</option>
-                            </select>
-                        </label>
-                        <label class="tauri-preference-row" for="tauri-server-address">Server Address
-                            <input id="tauri-server-address" name="server" required spellcheck="false" autocomplete="off"
-                                inputmode="url" aria-describedby="tauri-network-address-help" placeholder="server/share">
-                        </label>
-                        <p id="tauri-network-address-help">Enter a server with an optional port and path, or paste a full server URL. Linux prompts for credentials when needed.</p>
-                        <label class="tauri-preference-row" for="tauri-network-username">Username (optional)
-                            <input id="tauri-network-username" name="username" autocomplete="username" spellcheck="false">
-                        </label>
-                        <label class="tauri-preference-row" for="tauri-network-password">Password (optional)
-                            <input id="tauri-network-password" name="password" type="password" autocomplete="current-password">
-                        </label>
-                        <label class="tauri-preference-row" id="tauri-network-ssh-key" hidden>Use SSH key authentication <input type="checkbox" checked disabled></label>
-                        <label class="tauri-preference-row">Save connection <input type="checkbox" name="saveConnection" checked></label>
+                        <div class="tauri-network-fields">
+                            <div>
+                                <label class="tauri-preference-row" for="tauri-network-type">Connection Type
+                                    <select id="tauri-network-type" name="protocol">
+                                        <option value="smb">Windows Share (SMB)</option>
+                                        <option value="sftp">SFTP (over SSH)</option>
+                                        <option value="afp">AppleTalk (AFP)</option>
+                                        <option value="ftp">FTP</option>
+                                        <option value="nfs">NFS</option>
+                                        <option value="davs">WebDAV (HTTPS)</option>
+                                        <option value="dav">WebDAV (HTTP)</option>
+                                    </select>
+                                </label>
+                                <label class="tauri-preference-row" for="tauri-server-address">Server Address
+                                    <input id="tauri-server-address" name="server" required spellcheck="false" autocomplete="off"
+                                        inputmode="url" aria-describedby="tauri-network-address-help" placeholder="server/share">
+                                </label>
+                                <p id="tauri-network-address-help">Enter a server with an optional port and path, or paste a full server URL. Linux prompts for credentials when needed.</p>
+                            </div>
+                            <div>
+                                <label class="tauri-preference-row" for="tauri-network-username">Username (optional)
+                                    <input id="tauri-network-username" name="username" autocomplete="username" spellcheck="false">
+                                </label>
+                                <label class="tauri-preference-row" for="tauri-network-password">Password (optional)
+                                    <input id="tauri-network-password" name="password" type="password" autocomplete="current-password">
+                                </label>
+                                <label class="tauri-preference-row" id="tauri-network-ssh-key" hidden>Use SSH key authentication <input type="checkbox" checked disabled></label>
+                            </div>
+                        </div>
                         <div class="tauri-network-actions">
+                            <label><input type="checkbox" name="saveConnection" checked> Save connection</label>
                             <button type="submit">Connect</button>
                         </div>
                         <p class="tauri-network-status" role="status" aria-label="Connection status"></p>
@@ -421,7 +430,7 @@
                             <tr><td><kbd>Ctrl+C</kbd></td><td>Copy selection</td></tr>
                             <tr><td><kbd>Ctrl+V</kbd></td><td>Paste</td></tr>
                             <tr><td><kbd>F2</kbd></td><td>Rename selection</td></tr>
-                            <tr><td><kbd>Ctrl+B</kbd></td><td>Toggle sidebar</td></tr>
+                            <tr><td><kbd>Ctrl+B</kbd></td><td>Collapse or expand sidebar</td></tr>
                             <tr><td><kbd>F5</kbd> / <kbd>Ctrl+R</kbd></td><td>Refresh folder</td></tr>
                             <tr><td><kbd>Ctrl+Wheel</kbd></td><td>Resize file icons</td></tr>
                             <tr><td><kbd>Escape</kbd></td><td>Clear selection; Escape in the filter clears it</td></tr>

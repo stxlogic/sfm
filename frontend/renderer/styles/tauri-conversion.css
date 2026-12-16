@@ -249,6 +249,35 @@ html.window-maximized {
     box-shadow: none;
 }
 
+.container > .sidebar.tauri-minibar {
+    flex-basis: 56px;
+    width: 56px;
+    min-width: 56px;
+    background-color: var(--minibar);
+}
+
+.tauri-minibar-icon {
+    display: none;
+}
+
+.tauri-minibar .tauri-minibar-icon {
+    display: inline-block;
+}
+
+.sidebar.tauri-minibar :is(.tauri-place, .tauri-sidebar-section) {
+    min-height: 30px;
+}
+
+.tauri-minibar :is(.tauri-place-label, .tauri-device-usage, .tauri-device-unmount, .tauri-device-status),
+.tauri-minibar .tauri-sidebar-section > :not(.tauri-minibar-icon),
+.tauri-minibar .tauri-workspace-empty > span {
+    display: none;
+}
+
+.tauri-minibar .tauri-workspace-empty {
+    padding-inline: 10px;
+}
+
 @media (hover: hover) {
     :is(#tauri-sidebar, .tauri-workspace > .main) {
         --pane-scrollbar-thumb: transparent;
@@ -346,7 +375,7 @@ html.window-maximized {
     min-width: 0;
 }
 
-.sidebar .tauri-place:has(.tauri-device-usage:not([hidden])) {
+.sidebar:not(.tauri-minibar) .tauri-place:has(.tauri-device-usage:not([hidden])) {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr);
     column-gap: 9px;
@@ -1440,7 +1469,7 @@ input.tauri-spoken-status {
     padding: 10px 20px;
 }
 
-:is(.tauri-settings, .tauri-network-connect, .tauri-network-browse-server, .tauri-properties-body) {
+.tauri-settings {
     max-width: 620px;
 }
 
@@ -1571,7 +1600,26 @@ input.tauri-spoken-status {
 }
 
 .tauri-network-browse-server {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: end;
+    gap: 12px;
     margin-bottom: 12px;
+}
+
+.tauri-network-browse-server .tauri-preference-row {
+    flex: 1 1 230px;
+    min-width: 0;
+}
+
+.tauri-network-browse-server .tauri-network-actions {
+    margin: 0;
+    padding: 0;
+    border: 0;
+}
+
+.tauri-network-browse-host-status {
+    flex-basis: 100%;
 }
 
 .tauri-network-browse-host-status:empty {
@@ -1619,20 +1667,63 @@ input.tauri-spoken-status {
 }
 
 .tauri-network #tauri-network-address-help {
-    margin-block: 6px 12px;
+    margin-block: 6px 0;
+    max-width: 72ch;
     overflow-wrap: anywhere;
 }
 
-.tauri-network :is(#tauri-network-address-help, .tauri-network-actions, .tauri-network-shares, .tauri-network-empty) {
-    margin-inline-start: 20px;
+.tauri-network-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 320px), 1fr));
+    gap: 12px 32px;
+}
+
+.tauri-network .tauri-preference-row {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 5px;
+    margin: 0;
+}
+
+.tauri-network .tauri-preference-row + .tauri-preference-row {
+    margin-top: 12px;
+}
+
+.tauri-network .tauri-preference-row > select,
+.tauri-network .tauri-preference-row:has(> select)::after {
+    grid-area: 2 / 1;
+}
+
+.tauri-network-actions,
+.tauri-network-actions label,
+.tauri-network #tauri-network-ssh-key:not([hidden]) {
+    display: flex;
+    align-items: center;
+    gap: 8px;
 }
 
 .tauri-network-actions {
-    margin-block-start: 8px;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    margin-top: 16px;
+    padding-top: 14px;
+    border-top: 1px solid var(--border);
+}
+
+.tauri-network .tauri-network-actions button[type="submit"] {
+    margin-inline-start: auto;
+    padding: 6px 18px;
+    background: light-dark(#205da6, #98c4ff);
+    color: light-dark(#fff, #102844);
+    border-color: transparent;
+}
+
+.tauri-network .tauri-network-actions button[type="submit"]:enabled:hover {
+    background: light-dark(#174780, #b6d5ff);
 }
 
 .tauri-network :is(#tauri-network-address-help, .tauri-network-empty, .tauri-network-share-details span) {
-    font-size: 0.8rem;
+    font-size: max(11px, 0.9rem);
+    line-height: 1.4;
     opacity: 0.84;
 }
 

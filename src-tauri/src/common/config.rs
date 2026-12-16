@@ -41,6 +41,7 @@ const KEYS: &[&str] = &[
     "sfm.view.gridColumns",
     "sfm.view.listColumns",
     "sfm.view.sidebarWidth",
+    "sfm.view.sidebarExpanded",
     "sfm.view.workspaceExpanded",
     "sfm.view.remoteExpanded",
     "sfm.view.devicesExpanded",
@@ -73,6 +74,7 @@ fn valid(key: &str, value: &str) -> bool {
         "sfm.view.showTabToolbar"
         | "sfm.view.showRemoteFolderSizes"
         | "sfm.view.ctrlWheelResizeIcons"
+        | "sfm.view.sidebarExpanded"
         | "sfm.view.workspaceExpanded"
         | "sfm.view.remoteExpanded"
         | "sfm.view.devicesExpanded" => matches!(value, "true" | "false"),
@@ -370,6 +372,25 @@ pub fn read_electron(directory: &Path) -> (Values, Option<(u32, u32)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sidebar_expansion_round_trips_through_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let config = Config::default();
+        let key = "sfm.view.sidebarExpanded";
+        let loaded = config.load(&path, Values::new(), |_| Ok(())).unwrap();
+        assert!(!loaded.contains_key(key));
+        for value in ["false", "true"] {
+            config.save(&path, key.into(), value.into()).unwrap();
+            let loaded = Config::default()
+                .load(&path, Values::new(), |_| Ok(()))
+                .unwrap();
+            assert_eq!(loaded[key], value);
+        }
+        assert!(config.save(&path, key.into(), "invalid".into()).is_err());
+        assert_eq!(read(&path).unwrap()[key], "true");
+    }
 
     #[test]
     fn saved_profiles_reject_credentials_and_clean_existing_settings() {

@@ -898,11 +898,6 @@ button.col_context_menu_item:disabled {
     background-color: #3794ff !important;
 }
 
-.sidebar.sidebar_collapsed,
-.sidebar_draghandle.sidebar_collapsed {
-    display: none;
-}
-
 .workspace_view {
     /* Keep the empty section usable as a drop target above Devices. */
     min-height: 48px;
