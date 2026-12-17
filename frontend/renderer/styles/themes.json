@@ -1,0 +1,17 @@
+[
+    {
+        "id": "slate",
+        "name": "Slate",
+        "path": "styles/themes/slate.css"
+    },
+    {
+        "id": "smoked-glass",
+        "name": "Smoked Glass",
+        "path": "styles/themes/smoked-glass.css"
+    },
+    {
+        "id": "obsidian",
+        "name": "Obsidian",
+        "path": "styles/themes/obsidian.css"
+    }
+]

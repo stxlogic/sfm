@@ -2241,6 +2241,9 @@ test('filter and location navigation remain scoped to the active tab', async ({ 
     await filter.fill('REPORT');
     await expect(entries).toHaveCount(1);
     await expect(entries.first()).toHaveText('Report.txt');
+    await filter.press('ArrowDown');
+    await expect(entries.first()).toBeFocused();
+    await expect(entries.first()).toHaveAttribute('aria-pressed', 'true');
     await filter.press('Backspace');
     await expect(entries.first()).toHaveText('Report.txt');
     await expect(page.locator('.location')).toHaveValue('/home/test');
@@ -4143,6 +4146,22 @@ test('closed tabs remain closed, last tab resets Home and failed navigation keep
     await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', '/home/test');
 });
 
+test('saved session filters are cleared when the app reloads', async ({ page }) => {
+    const saved = { version: 1, activeIndex: 0, tabs: [{ ...savedTab('/a'), filter: 'File 01' }] };
+    await installSessionFixture(page, saved);
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    await expect(page.getByRole('textbox', { name: 'Filter files' })).toHaveText('');
+    await expect(page.locator('.tauri-entry')).toHaveCount(120);
+});
+
+test('active and inactive tabs have rounded corners', async ({ page }) => {
+    await installSessionFixture(page, { version: 1, activeIndex: 0, tabs: [savedTab('/a'), savedTab('/b')] });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    for (const selected of [true, false]) {
+        await expect(page.locator(`.tauri-tab-wrap[aria-selected="${selected}"]`)).toHaveCSS('border-radius', '5px 5px 0px 0px');
+    }
+});
+
 test('keyboard tab switching reuses views and Ctrl+W closes the active tab', async ({ page }) => {
     await installSessionFixture(page, { version: 1, activeIndex: 0, tabs: [savedTab('/a'), savedTab('/b'), savedTab('/c')] });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
@@ -4626,6 +4645,12 @@ test('native desktop theme overrides the webview preference and follows live cha
     await expect(main).toHaveCSS('background-color', 'rgb(255, 255, 255)');
     await page.evaluate(() => window.changeDesktopTheme(null));
     await expect(main).toHaveCSS('background-color', 'rgb(34, 34, 34)');
+    await openQuickViewPreferences(page);
+    const theme = page.getByRole('dialog', { name: 'View preferences', exact: true }).getByLabel('Theme', { exact: true });
+    await expect(theme.locator('option[value="slate"]')).toHaveText('Slate');
+    await theme.selectOption('slate');
+    await expect(page.locator('html')).toHaveAttribute('data-theme', 'slate');
+    await expect(main).toHaveCSS('background-color', 'rgb(15, 23, 42)');
 });
 
 test('invalid preference values fall back safely, Name stays visible and wide columns scroll at minimum size', async ({ page }) => {
@@ -5724,18 +5749,15 @@ test('folder background and sidebar locations expose their context actions', asy
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('File System');
 });
 
-test('refresh rereads the folder and preserves the filter and focused selection', async ({ page }) => {
+test('refresh rereads the folder and clears the filter', async ({ page }) => {
     await keyboardFixture(page);
     const filter = page.getByRole('textbox', { name: 'Filter files' });
     await filter.fill('File 1');
-    const file = page.getByRole('button', { name: 'File 1.txt', exact: true });
-    await file.click({ position: { x: 2, y: 2 } });
     await page.keyboard.press('Control+r');
-    await expect(file).toBeFocused();
-    await expect(file).toHaveAttribute('aria-pressed', 'true');
-    await expect(filter).toHaveText('File 1');
+    await expect(filter).toHaveText('');
+    await expect(page.locator('.tauri-entry')).toHaveCount(100);
     await page.keyboard.press('F5');
-    await expect(file).toBeFocused();
+    await expect(filter).toHaveText('');
     expect(await page.evaluate(() => window.listCalls)).toEqual(Array(3).fill('/home/test'));
 });
 

@@ -264,7 +264,6 @@ function readSession() {
                 || tab.historyIndex < 0 || tab.historyIndex >= tab.history.length
                 || tab.history[tab.historyIndex] !== tab.path) return null;
             return { path: tab.path, history: tab.history, historyIndex: tab.historyIndex,
-                filter: typeof tab.filter === 'string' && tab.filter.length <= 4096 ? tab.filter : '',
                 scrollTop: Number.isFinite(tab.scrollTop) && tab.scrollTop >= 0 && tab.scrollTop <= 1e9 ? tab.scrollTop : 0 };
         });
         if (restored.some(tab => !tab)) return null;
@@ -288,7 +287,6 @@ function saveSession() {
         const value = JSON.stringify({ version: 1,
             activeIndex: Math.max(0, savedTabs.indexOf(activeTab())),
             tabs: savedTabs.map(tab => ({ ...tab.saved,
-                filter: tab.path === tab.saved.path ? (tab.search?.base.filter ?? tab.filter) : '',
                 scrollTop: tab.path === tab.saved.path ? (tab.search?.base.scrollTop ?? tab.scrollTop) : 0 })) });
         if (new TextEncoder().encode(value).length > MAX_SESSION_BYTES) throw new Error('Session exceeds the 1 MiB storage limit');
         if (secondaryWindow) {
@@ -330,7 +328,8 @@ function restoreSession() {
     }));
 }
 
-const themes = ['system', 'light', 'dark', 'modern-light', 'modern-dark'];
+const themes = ['system', 'light', 'dark', 'modern-light', 'modern-dark', 'slate'];
+const builtinThemes = themes.slice(0, 5);
 const iconSizes = ['16', '24', '32', '48', '64', '96', '128'];
 const columns = [
     { key: 'name', label: 'Name', width: 120 },
@@ -366,6 +365,34 @@ let listColumns = readColumns(preferenceKeys.listColumns, defaultListColumns);
 const systemTheme = window.matchMedia('(prefers-color-scheme: dark)');
 let desktopColorScheme = null;
 let stopWatchingSystemTheme;
+
+async function loadThemeManifest() {
+    try {
+        const response = await fetch(new URL('styles/themes.json', document.baseURI));
+        if (!response.ok) throw new Error(`Theme manifest request failed (${response.status})`);
+        const manifest = await response.json();
+        if (!Array.isArray(manifest)) throw new Error('Theme manifest must be an array');
+        const seen = new Set(builtinThemes);
+        for (const theme of manifest) {
+            if (!theme || typeof theme.id !== 'string' || !/^[a-z0-9-]+$/.test(theme.id)
+                || typeof theme.name !== 'string' || !theme.name.trim()
+                || typeof theme.path !== 'string' || !/^styles\/themes\/[a-z0-9-]+\.css$/.test(theme.path)
+                || seen.has(theme.id)) continue;
+            seen.add(theme.id);
+            themes.push(theme.id);
+            const link = document.createElement('link');
+            link.rel = 'stylesheet';
+            link.href = theme.path;
+            link.dataset.themeStylesheet = theme.id;
+            document.head.append(link);
+            for (const select of [themeSelect, settingsView.querySelector('.tauri-theme-select')]) {
+                select.add(new Option(theme.name, theme.id));
+            }
+        }
+    } catch (error) {
+        console.warn('Could not load theme manifest', error);
+    }
+}
 
 function applyTheme() {
     const root = document.documentElement;
@@ -4568,7 +4595,7 @@ async function refreshDirectory() {
     if (hadFileFocus) main.focus({ preventScroll: true });
     // The directory reload rebuilds its cards. Only sidebar icons need reobserving.
     refreshNativeIcons(sidebar);
-    await loadDirectory(tab, path, { addHistory: false });
+    await loadDirectory(tab, path, { addHistory: false, resetFilter: true });
     if (hadFileFocus && activeTab() === tab && ownsRequest(tab, path, requestId) && document.activeElement === main) {
         const card = [...main.querySelectorAll('.tauri-entry')].find(item => item.dataset.path === tab.focusedPath);
         card?.focus({ preventScroll: true });
@@ -4583,7 +4610,7 @@ function newTab(path, saved = null) {
         saved: saved ? { path, history: [...saved.history], historyIndex: saved.historyIndex } : null,
         scrollTop: saved?.scrollTop || 0,
         requestId: 0, busy: false, status: 'loading', error: '', restoreNotice: '',
-        filter: saved?.filter || '', selected: new Set(), selectionAnchor: null, focusedPath: null,
+        filter: '', selected: new Set(), selectionAnchor: null, focusedPath: null,
         entries: [], visiblePaths: [], failures: []
     };
 }
@@ -5167,6 +5194,7 @@ async function start() {
         }
         homePath = await invoke('home_directory');
         filesystemPath = await invoke('filesystem_root', { path: homePath });
+        await loadThemeManifest();
         const isWindowsPath = path => /^(?:[A-Z]:[\\/]|\\\\)/i.test(path);
         const pollWindows = isWindowsPath(filesystemPath);
         const configError = await initializeConfig().then(() => null, error => error);
@@ -5679,6 +5707,20 @@ filterInput.addEventListener('blur', () => {
     if (!filterInput.textContent) filterInput.classList.remove('active');
 });
 filterInput.addEventListener('keydown', event => {
+    if (event.key === 'ArrowDown') {
+        const tab = activeTab();
+        const firstPath = tab?.visiblePaths[0];
+        const firstEntry = tab?.entries.find(entry => entry.path === firstPath);
+        const firstCard = firstPath && [...main.querySelectorAll('.tauri-entry')]
+            .find(card => card.dataset.path === firstPath);
+        if (firstEntry && firstCard) {
+            event.preventDefault();
+            selectEntry(tab, firstEntry, event);
+            firstCard.focus({ preventScroll: true });
+            firstCard.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        }
+        return;
+    }
     if (event.key === 'Escape') {
         event.preventDefault();
         event.stopPropagation();
@@ -6823,7 +6865,12 @@ function bindViewToggle(action, command, label) {
 }
 bindViewToggle('fullscreen', 'toggle_fullscreen', 'full screen');
 bindViewToggle('toggle-devtools', 'toggle_devtools', 'developer tools');
-document.querySelector('[data-action="reload"]').addEventListener('click', () => location.reload());
+document.querySelector('[data-action="reload"]').addEventListener('click', () => {
+    const tab = activeTab();
+    if (tab) tab.filter = '';
+    saveSession();
+    location.reload();
+});
 document.querySelector('[data-action="exit"]').addEventListener('click', closeAppWindow);
 
 // Native modal dialogs keep focus and file shortcuts out of the view behind Help.

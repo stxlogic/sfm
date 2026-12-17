@@ -1,0 +1,121 @@
+:root[data-theme="smoked-glass"] {
+    color-scheme: dark;
+
+    --titlebar-background: rgb(25 30 40 / 82%);
+    --titlebar-text: #e6edf7;
+    --titlebar-hover: rgb(230 237 247 / 11%);
+
+    --menu: rgb(30 36 47 / 94%);
+    --sidebar: rgb(25 31 42 / 82%);
+    --main: #141821;
+    --minibar: rgb(25 31 42 / 90%);
+    --input: rgb(48 58 73 / 84%);
+    --input-focus: #7ba7c9;
+    --border: rgb(171 190 211 / 22%);
+    --shadow: rgb(0 0 0 / 42%);
+    --dialog: rgb(31 38 50 / 96%);
+    --text: #e1e8f1;
+    --active: rgb(109 143 174 / 24%);
+    --tabs: rgb(25 31 42 / 80%);
+
+    --button: rgb(67 80 99 / 88%);
+    --button-text: #f0f5fb;
+    --button-active: #6f9abb;
+    --button-hover: rgb(115 137 163 / 42%);
+    --button-nav: rgb(49 60 76 / 80%);
+    --button-nav-hover: rgb(115 137 163 / 42%);
+    --button-nav-text: #e1e8f1;
+    --button-connect: rgb(67 80 99 / 88%);
+    --button-connect-hover: #58718a;
+
+    --location: rgb(27 34 45 / 84%);
+    --location-border: rgb(171 190 211 / 25%);
+    --location-border-bottom: rgb(171 190 211 / 34%);
+    --link: #a8d0ee;
+    --blue: #7ba7c9;
+    --lightblue: #829bb3;
+    --highlight: rgb(126 157 188 / 17%);
+    --highlight-select: rgb(126 177 215 / 21%);
+    --highlight-select-border: #89b8db;
+    --highlight-target: rgb(72 111 147 / 45%);
+
+    --grey: #a3b0c0;
+    --light: #c4cfdb;
+    --lighter: #d4deea;
+    --lightest: #e1e8f1;
+}
+
+:root[data-theme="smoked-glass"] body {
+    background:
+        radial-gradient(ellipse at 15% 0%, rgb(85 111 139 / 34%), transparent 46%),
+        radial-gradient(ellipse at 90% 85%, rgb(83 70 97 / 24%), transparent 42%),
+        linear-gradient(145deg, #202632, #11151d 58%, #171923);
+}
+
+:root[data-theme="smoked-glass"] .titlebar {
+    background: linear-gradient(110deg, rgb(111 137 164 / 27%), rgb(46 54 68 / 64%) 48%, rgb(72 61 82 / 37%));
+    border-bottom: 1px solid rgb(214 227 241 / 13%);
+    box-shadow: 0 1px 18px rgb(0 0 0 / 16%);
+    backdrop-filter: blur(22px) saturate(145%);
+    -webkit-backdrop-filter: blur(22px) saturate(145%);
+}
+
+:root[data-theme="smoked-glass"] .container > .sidebar {
+    background:
+        linear-gradient(155deg, rgb(149 171 197 / 13%), transparent 52%),
+        linear-gradient(180deg, rgb(30 37 49 / 88%), rgb(20 25 34 / 82%));
+    border-right: 1px solid rgb(214 227 241 / 11%);
+    backdrop-filter: blur(20px) saturate(135%);
+    -webkit-backdrop-filter: blur(20px) saturate(135%);
+}
+
+:root[data-theme="smoked-glass"] .tauri-workspace .tab-header {
+    background:
+        linear-gradient(110deg, rgb(118 147 177 / 18%), rgb(38 45 58 / 60%) 55%, rgb(87 72 101 / 20%)),
+        rgb(25 31 42 / 76%);
+    border-bottom: 1px solid rgb(214 227 241 / 15%);
+    backdrop-filter: blur(18px) saturate(140%);
+    -webkit-backdrop-filter: blur(18px) saturate(140%);
+}
+
+:root[data-theme="smoked-glass"] .tauri-tab-wrap[aria-selected="true"] {
+    background: linear-gradient(145deg, rgb(121 155 187 / 30%), rgb(46 57 73 / 76%));
+    box-shadow: inset 0 1px rgb(235 243 251 / 15%);
+}
+
+:root[data-theme="smoked-glass"] .tauri-workspace .tab-content-toolbar {
+    background: linear-gradient(100deg, rgb(77 96 118 / 22%), rgb(31 38 50 / 62%));
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+}
+
+:root[data-theme="smoked-glass"] .tauri-workspace .main {
+    background:
+        radial-gradient(ellipse at 12% 0%, rgb(101 129 158 / 13%), transparent 54%),
+        linear-gradient(150deg, rgb(31 38 50 / 78%), rgb(20 24 33 / 92%));
+    border-color: rgb(184 202 222 / 20%);
+    box-shadow: 0 12px 34px rgb(0 0 0 / 22%), inset 0 1px rgb(235 243 251 / 5%);
+    backdrop-filter: blur(16px) saturate(125%);
+    -webkit-backdrop-filter: blur(16px) saturate(125%);
+}
+
+:root[data-theme="smoked-glass"] .tauri-workspace .main.tauri-search-results {
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+}
+
+:root[data-theme="smoked-glass"] .menu-dropdown,
+:root[data-theme="smoked-glass"] .menu-subdropdown {
+    background: linear-gradient(145deg, rgb(54 64 80 / 96%), rgb(29 35 46 / 97%));
+    border-color: rgb(194 211 230 / 20%);
+    box-shadow: 0 14px 38px rgb(0 0 0 / 38%), inset 0 1px rgb(235 243 251 / 7%);
+    backdrop-filter: blur(22px) saturate(145%);
+    -webkit-backdrop-filter: blur(22px) saturate(145%);
+}
+
+:root[data-theme="smoked-glass"] .tauri-entry.highlight_select,
+:root[data-theme="smoked-glass"] .tauri-workspace-card.highlight_select {
+    background: linear-gradient(100deg, rgb(123 167 201 / 30%), rgb(103 125 153 / 18%));
+    box-shadow: inset 0 0 0 1px rgb(174 211 240 / 25%), 0 3px 12px rgb(0 0 0 / 18%);
+}

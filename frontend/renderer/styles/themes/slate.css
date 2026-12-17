@@ -1,0 +1,46 @@
+:root[data-theme="slate"] {
+    color-scheme: dark;
+
+    --titlebar-background: #1e293b;
+    --titlebar-text: #e2e8f0;
+    --titlebar-hover: rgb(226 232 240 / 10%);
+
+    --menu: #1e293b;
+    --sidebar: #172234;
+    --main: #0f172a;
+    --minibar: #0f172a;
+    --input: #263449;
+    --input-focus: #38577e;
+    --border: #334155;
+    --shadow: rgb(2 6 23 / 45%);
+    --dialog: #1e293b;
+    --text: #e2e8f0;
+    --active: #334155;
+    --tabs: #172234;
+
+    --button: #334155;
+    --button-text: #f1f5f9;
+    --button-active: #3b82f6;
+    --button-hover: #475569;
+    --button-nav: #263449;
+    --button-nav-hover: #3b4b61;
+    --button-nav-text: #e2e8f0;
+    --button-connect: #334155;
+    --button-connect-hover: #475569;
+
+    --location: #172234;
+    --location-border: #334155;
+    --location-border-bottom: #334155;
+    --link: #93c5fd;
+    --blue: #3b82f6;
+    --lightblue: #64748b;
+    --highlight: #29384f;
+    --highlight-select: rgb(59 130 246 / 24%);
+    --highlight-select-border: #60a5fa;
+    --highlight-target: #1d3b64;
+
+    --grey: #94a3b8;
+    --light: #cbd5e1;
+    --lighter: #dbe4ef;
+    --lightest: #e2e8f0;
+}

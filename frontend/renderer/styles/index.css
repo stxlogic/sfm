@@ -2177,6 +2177,7 @@ td .div_name a {
 
 :root[data-theme="dark"] .card .icon :is(.symlink-emblem, .readonly-emblem),
 :root[data-theme="modern-dark"] .card .icon :is(.symlink-emblem, .readonly-emblem),
+:root[data-theme="slate"] .card .icon :is(.symlink-emblem, .readonly-emblem),
 :root.theme-dark:not([data-theme]) .card .icon :is(.symlink-emblem, .readonly-emblem) {
     filter: brightness(0) invert(1);
 }
