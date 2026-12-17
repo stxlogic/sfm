@@ -1,0 +1,61 @@
+:root[data-theme="vscode-dark"] {
+    color-scheme: dark;
+
+    --titlebar-background: #181818;
+    --titlebar-text: #cccccc;
+    --titlebar-hover: rgb(255 255 255 / 8%);
+
+    --menu: #252526;
+    --sidebar: #181818;
+    --main: #1e1e1e;
+    --minibar: #181818;
+    --input: #3c3c3c;
+    --input-focus: #007acc;
+    --border: #2b2b2b;
+    --shadow: rgb(0 0 0 / 40%);
+    --dialog: #252526;
+    --text: #cccccc;
+    --active: #37373d;
+    --tabs: #181818;
+
+    --button: #0e639c;
+    --button-text: #ffffff;
+    --button-active: #1177bb;
+    --button-hover: #1177bb;
+    --button-nav: #333333;
+    --button-nav-hover: #3c3c3c;
+    --button-nav-text: #cccccc;
+    --button-connect: #0e639c;
+    --button-connect-hover: #1177bb;
+
+    --location: #252526;
+    --location-border: #3c3c3c;
+    --location-border-bottom: #007acc;
+    --link: #3794ff;
+    --blue: #007acc;
+    --lightblue: #75beff;
+    --highlight: #2a2d2e;
+    --highlight-select: rgb(9 105 189 / 35%);
+    --highlight-select-border: #007acc;
+    --highlight-target: #094771;
+
+    --grey: #858585;
+    --light: #bdbdbd;
+    --lighter: #c8c8c8;
+    --lightest: #e7e7e7;
+}
+
+:root[data-theme="vscode-dark"] body {
+    background: #1e1e1e;
+}
+
+:root[data-theme="vscode-dark"] .titlebar,
+:root[data-theme="vscode-dark"] .tauri-workspace .tab-header {
+    background: #181818;
+    border-bottom-color: #2b2b2b;
+}
+
+:root[data-theme="vscode-dark"] .tauri-tab-wrap[aria-selected="true"] {
+    background: #1e1e1e;
+    box-shadow: inset 0 1px #007acc;
+}

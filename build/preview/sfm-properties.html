@@ -1,0 +1,53 @@
+<div id="sfm-props" class="viz-dotted-background">
+<style>
+#sfm-props{padding:18px 6px;color-scheme:light dark;--edge:light-dark(#d7dade,#414448);--sub:light-dark(#606872,#aeb5bf);--paper:light-dark(#fff,#242629);--bar:light-dark(#f2f3f5,#303236);color:light-dark(#20242b,#eef0f3);font:14px/1.45 system-ui}
+#sfm-props article{max-width:640px;margin:auto;background:var(--paper);border:1px solid var(--edge);border-radius:9px;overflow:hidden;box-shadow:0 5px 18px #0001}
+#sfm-props header{background:var(--bar);border-bottom:1px solid var(--edge);padding:12px 20px;font-weight:600}
+#sfm-props section{padding:20px;display:grid;grid-template-columns:52px 1fr;gap:16px;align-items:start}
+#sfm-props .icon svg{width:48px;height:48px;color:light-dark(#3576ba,#86baf2);fill:light-dark(#dfedff,#314963);stroke-width:1.4}
+#sfm-props dl{display:grid;grid-template-columns:max-content minmax(0,1fr);gap:var(--space,7px) 20px;margin:0;min-width:0}
+#sfm-props dt{color:var(--sub);text-align:right}
+#sfm-props dd{margin:0;overflow-wrap:anywhere}
+#sfm-props dd:first-of-type{font-weight:600}
+#sfm-props details{border-top:1px solid var(--edge);padding:15px 20px 20px}
+#sfm-props summary{font-weight:600}
+#sfm-props details dl{margin:14px 0 14px 68px}
+#sfm-props label{display:flex;align-items:center;gap:7px;margin-left:68px}
+#sfm-props button,#sfm-props select{font:inherit;color:inherit;background:var(--bar);border:1px solid var(--edge);border-radius:5px;padding:5px 11px}
+#sfm-props button:hover{filter:brightness(.94)}
+#sfm-props .apps{grid-column:2;display:flex;flex-wrap:wrap;gap:8px}
+@media(max-width:510px){#sfm-props section{grid-template-columns:1fr;padding:14px}#sfm-props .apps{grid-column:1}#sfm-props details dl,#sfm-props label{margin-left:0}#sfm-props dl{column-gap:11px}#sfm-props details{padding:14px}}
+</style>
+<article aria-label="Properties view">
+<header>Properties</header>
+<section>
+<span class="icon"><i data-lucide="file-terminal" aria-hidden="true"></i></span>
+<dl>
+<dt>Name</dt><dd>backup.sh</dd>
+<dt>Path</dt><dd>/home/michael/Scripts/backup.sh</dd>
+<dt>Type</dt><dd>application/x-shellscript</dd>
+<dt>Contents</dt><dd>1 file</dd>
+<dt>Size</dt><dd>4.2 KB</dd>
+<dt>Modified</dt><dd>Dec 14, 2026, 9:42 AM</dd>
+<dt>Accessed</dt><dd>Dec 14, 2026, 10:18 AM</dd>
+<dt>Created</dt><dd>Nov 28, 2026, 3:16 PM</dd>
+<dt>Changed</dt><dd>Dec 14, 2026, 9:42 AM</dd>
+<dt>Symbolic link</dt><dd>No</dd>
+</dl>
+<div class="apps"><button type="button" aria-expanded="false">Open With…</button><select aria-label="Application" hidden><option>Text Editor</option><option>Visual Studio Code</option></select></div>
+</section>
+<details open><summary>Permissions</summary>
+<dl><dt>Owner</dt><dd>michael · Read and write</dd><dt>Group</dt><dd>michael · Read only</dd><dt>Others</dt><dd>Read only</dd><dt>Mode</dt><dd><code aria-live="polite">rw-r--r-- (644)</code></dd></dl>
+<label><input type="checkbox">Allow executing file as program</label>
+</details>
+</article>
+</div>
+<script>
+(()=>{
+const root=document.getElementById('sfm-props'), button=root.querySelector('button'), apps=root.querySelector('select');
+button.onclick=()=>{apps.hidden=!apps.hidden;button.setAttribute('aria-expanded',String(!apps.hidden));if(!apps.hidden)apps.focus()};
+root.querySelector('input').onchange=e=>{root.querySelector('code').textContent=e.target.checked?'rwxr-xr-x (755)':'rw-r--r-- (644)'};
+const state={spacing:7};
+if(globalThis.Tweak)new Tweak({container:root.querySelector('article'),onChange:()=>root.style.setProperty('--space',state.spacing+'px')}).addSlider(state,'spacing',{label:'Row spacing',min:3,max:14,unit:'px'});
+})();
+</script>

@@ -13,5 +13,10 @@
         "id": "obsidian",
         "name": "Obsidian",
         "path": "styles/themes/obsidian.css"
+    },
+    {
+        "id": "vscode-dark",
+        "name": "VS Code Modern Dark",
+        "path": "styles/themes/vscode-dark.css"
     }
 ]

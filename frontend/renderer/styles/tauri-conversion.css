@@ -368,6 +368,7 @@ html.window-maximized {
 .tauri-device-row {
     display: flex;
     align-items: stretch;
+    border-radius: 5px;
 }
 
 .sidebar .tauri-device-row .tauri-place {
@@ -443,8 +444,16 @@ html.window-maximized {
 
 .sidebar .tauri-place:hover,
 .sidebar .tauri-place[aria-current="page"] {
-    border-radius: 5px;
+    background: transparent;
+}
+
+.sidebar .tauri-device-row:has(.tauri-place:hover, .tauri-device-unmount:hover),
+.sidebar .tauri-device-row:has(.tauri-place[aria-current="page"]) {
     background: var(--highlight-select);
+}
+
+.sidebar .tauri-device-unmount:enabled:hover {
+    background: transparent;
 }
 
 .tauri-place-label {

@@ -1,43 +1,43 @@
 :root[data-theme="obsidian"] {
     color-scheme: dark;
 
-    --titlebar-background: #17151d;
-    --titlebar-text: #eeeaf4;
-    --titlebar-hover: rgb(238 234 244 / 9%);
+    --titlebar-background: #111316;
+    --titlebar-text: #edf0f4;
+    --titlebar-hover: rgb(223 233 247 / 9%);
 
-    --menu: #1b1922;
-    --sidebar: #17151d;
-    --main: #111015;
-    --minibar: #111015;
-    --input: #25222e;
-    --input-focus: #7662a8;
-    --border: #302c39;
+    --menu: #15181d;
+    --sidebar: #111316;
+    --main: #090b0e;
+    --minibar: #0c0e11;
+    --input: #1a1e24;
+    --input-focus: #7089a8;
+    --border: #282d34;
     --shadow: rgb(0 0 0 / 48%);
-    --dialog: #211e29;
-    --text: #e6e1ed;
-    --active: #302b3a;
-    --tabs: #17151d;
+    --dialog: #191c21;
+    --text: #e2e6ec;
+    --active: #252a31;
+    --tabs: #111316;
 
-    --button: #302c39;
+    --button: #252a31;
     --button-text: #f3eff8;
-    --button-active: #7662a8;
-    --button-hover: #403a4c;
-    --button-nav: #25222e;
-    --button-nav-hover: #393344;
+    --button-active: #52667e;
+    --button-hover: #343b45;
+    --button-nav: #1a1e24;
+    --button-nav-hover: #2a3039;
     --button-nav-text: #ded8e8;
-    --button-connect: #302c39;
-    --button-connect-hover: #494155;
+    --button-connect: #252a31;
+    --button-connect-hover: #343b45;
 
-    --location: #1b1922;
-    --location-border: #302c39;
-    --location-border-bottom: #393344;
-    --link: #b6a3e8;
-    --blue: #8d78c3;
-    --lightblue: #766b91;
-    --highlight: #292531;
-    --highlight-select: rgb(141 120 195 / 22%);
-    --highlight-select-border: #a995d8;
-    --highlight-target: #352d47;
+    --location: #15181d;
+    --location-border: #30363f;
+    --location-border-bottom: #3b424c;
+    --link: #a9c8eb;
+    --blue: #86add7;
+    --lightblue: #7890aa;
+    --highlight: #20252c;
+    --highlight-select: rgb(139 170 204 / 17%);
+    --highlight-select-border: #839bb6;
+    --highlight-target: #263343;
 
     --grey: #a39bad;
     --light: #c9c2d3;
@@ -47,27 +47,28 @@
 
 :root[data-theme="obsidian"] body {
     background:
-        radial-gradient(ellipse at 50% -20%, rgb(105 85 146 / 18%), transparent 48%),
-        linear-gradient(160deg, #191720, #100f14 60%, #15131a);
+        radial-gradient(ellipse at 50% -30%, rgb(192 211 235 / 11%), transparent 46%),
+        linear-gradient(160deg, #15181c, #090b0e 62%, #101318);
 }
 
 :root[data-theme="obsidian"] .titlebar {
-    background: linear-gradient(100deg, #211e29, #17151d 62%, #201b29);
-    border-bottom: 1px solid #302c39;
+    background: linear-gradient(180deg, #252a31 0%, #16191e 10%, #111316 100%);
+    border-bottom: 1px solid #30363f;
+    box-shadow: inset 0 1px rgb(255 255 255 / 9%), 0 2px 8px rgb(0 0 0 / 30%);
 }
 
 :root[data-theme="obsidian"] .tauri-workspace .tab-header {
-    background: linear-gradient(100deg, #211e29, #17151d 58%, #201b29);
+    background: linear-gradient(180deg, #20242a, #111316 24%, #15181d);
 }
 
 :root[data-theme="obsidian"] .tauri-tab-wrap[aria-selected="true"] {
-    background: linear-gradient(145deg, #302a3c, #211e29);
-    box-shadow: inset 0 1px rgb(239 232 255 / 8%);
+    background: linear-gradient(180deg, #343b44, #23282f 16%, #191d22);
+    box-shadow: inset 0 1px rgb(255 255 255 / 15%), inset 0 -1px rgb(0 0 0 / 60%);
 }
 
 :root[data-theme="obsidian"] .tauri-workspace .main {
-    background: linear-gradient(155deg, rgb(37 33 46 / 88%), rgb(18 17 22 / 96%) 70%);
-    box-shadow: 0 10px 32px rgb(0 0 0 / 28%), inset 0 1px rgb(239 232 255 / 4%);
+    background: linear-gradient(155deg, rgb(27 31 37 / 92%), rgb(10 12 15 / 98%) 68%);
+    box-shadow: 0 10px 32px rgb(0 0 0 / 42%), inset 0 1px rgb(255 255 255 / 5%);
 }
 
 :root[data-theme="obsidian"] .tauri-workspace .main.tauri-search-results {
@@ -77,6 +78,6 @@
 
 :root[data-theme="obsidian"] .tauri-entry.highlight_select,
 :root[data-theme="obsidian"] .tauri-workspace-card.highlight_select {
-    background: linear-gradient(100deg, rgb(141 120 195 / 28%), rgb(91 76 124 / 16%));
-    box-shadow: inset 0 0 0 1px rgb(182 163 232 / 22%);
+    background: linear-gradient(100deg, rgb(132 165 201 / 24%), rgb(78 98 121 / 12%));
+    box-shadow: inset 0 1px rgb(255 255 255 / 12%), inset 0 0 0 1px rgb(162 190 218 / 20%);
 }
