@@ -1539,6 +1539,31 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     expect(await page.evaluate(() => window.disconnectedShare)).toBe('smb://test/docs');
 });
 
+test('sidebar shortcut highlights match device rounding on hover and selection', async ({ page }) => {
+    await page.addInitScript(() => {
+        window.__TAURI__ = { core: { invoke: async command => {
+            if (command === 'home_directory') return '/home/test';
+            if (command === 'filesystem_root') return '/';
+            if (command === 'list_devices') return [{ name: 'USB', path: '/mnt/usb', kind: 'disk', mounted: true }];
+            if (command === 'list_directory') return { entries: [], failures: [] };
+            return null;
+        } } };
+    });
+    await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
+    await expect(page.locator('.tauri-device-row')).toHaveCount(1);
+    const shortcut = page.locator('.sidebar .tauri-place').filter({ hasText: 'Home' }).first();
+    await shortcut.hover();
+    await expect(shortcut).toHaveCSS('border-radius', '5px');
+    const highlight = await shortcut.evaluate(element => getComputedStyle(element).backgroundColor);
+    expect(highlight).not.toBe('rgba(0, 0, 0, 0)');
+    await shortcut.click();
+    await page.locator('.titlebar').hover();
+    await expect(shortcut).toHaveAttribute('aria-current', 'page');
+    await expect(shortcut).toHaveCSS('border-radius', '5px');
+    await expect(shortcut).toHaveCSS('background-color', highlight);
+    await expect(page.locator('.tauri-device-row').first()).toHaveCSS('border-radius', '5px');
+});
+
 test('Devices updates mounted and unmounted rows after batched device events and on focus', async ({ page }) => {
     await page.addInitScript(() => {
         const callbacks = new Map();
@@ -4575,6 +4600,27 @@ test('Show Remote Folder Sizes enables scanning for visible remote folders', asy
     await page.getByRole('tab', { name: '/run/user/1000/gvfs/smb-share:server=test' }).click();
     await expect(size).toHaveText('1.0 kB');
     expect(await page.evaluate(() => window.remoteScans)).toHaveLength(1);
+});
+
+test('packaged security policy allows loading and selecting manifest themes', async ({ page }) => {
+    await statusFixture(page);
+    const { csp } = require('../src-tauri/tauri.conf.json').app.security;
+    await page.route('http://tauri.localhost/**', route => {
+        const { pathname } = new URL(route.request().url());
+        return route.fulfill({
+            path: path.join(__dirname, '../frontend', pathname),
+            headers: { 'Content-Security-Policy': csp },
+        });
+    });
+    await page.goto('http://tauri.localhost/renderer/index.html');
+    await expect(page.locator('.tauri-entry')).toHaveCount(3);
+    await openQuickViewPreferences(page);
+    const select = page.getByLabel('Theme', { exact: true });
+    for (const theme of require('../frontend/renderer/styles/themes.json')) {
+        await expect(select.locator(`option[value="${theme.id}"]`)).toHaveText(theme.name);
+    }
+    await select.selectOption('obsidian');
+    await expect(page.locator('.titlebar')).toHaveCSS('border-bottom-color', 'rgb(48, 54, 63)');
 });
 
 test('system theme follows media changes and explicit palettes keep their chosen colors', async ({ page }) => {

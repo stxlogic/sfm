@@ -13,7 +13,7 @@ pub struct PreviewPermit;
 impl PreviewPermit {
     pub fn acquire() -> Option<Self> {
         ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < 4).then_some(n + 1)
             })
             .ok()

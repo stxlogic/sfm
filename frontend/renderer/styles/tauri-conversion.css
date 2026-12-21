@@ -339,6 +339,7 @@ html.window-maximized {
     margin: 0;
     padding: 4px 10px;
     border: 0;
+    border-radius: 5px;
     background: transparent;
     color: var(--text);
     cursor: pointer;
@@ -444,12 +445,17 @@ html.window-maximized {
 
 .sidebar .tauri-place:hover,
 .sidebar .tauri-place[aria-current="page"] {
-    background: transparent;
+    background: var(--highlight-select);
 }
 
 .sidebar .tauri-device-row:has(.tauri-place:hover, .tauri-device-unmount:hover),
 .sidebar .tauri-device-row:has(.tauri-place[aria-current="page"]) {
     background: var(--highlight-select);
+}
+
+.sidebar .tauri-device-row .tauri-place:hover,
+.sidebar .tauri-device-row .tauri-place[aria-current="page"] {
+    background: transparent;
 }
 
 .sidebar .tauri-device-unmount:enabled:hover {

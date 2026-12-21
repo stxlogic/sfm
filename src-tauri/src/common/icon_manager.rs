@@ -104,7 +104,7 @@ pub struct IconPermit;
 impl IconPermit {
     pub fn acquire() -> Option<Self> {
         ACTIVE
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |active| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |active| {
                 (active < MAX_ACTIVE).then_some(active + 1)
             })
             .ok()
