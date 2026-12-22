@@ -2,6 +2,20 @@
 
 Both runners print each trial and save it to a timestamped JSONL file in `benchmark/results/`. Git ignores these files. Record comparisons here with the date, build, workload and trial count.
 
+## Wayland scrolling measurements
+
+The Wayland runner tests 999, 1,000 and 10,000 files by default, with a separate JSONL file per size. Use `--files 1000` for the original size. For a single pass on the local release build run
+
+```sh
+dbus-run-session -- python3 benchmark/sfm-nautilus-wayland-bench.py --sfm src-tauri/target/release/sfm --trials 1
+```
+
+After CPU and memory sampling, the runner uses labwc's wlr-screencopy protocol on its private output. Five isolated wheel steps measure milliseconds until the first observed change in the central 600 × 400 pixel region. No response within 500 ms counts as a missed input. A separate four-second pass sends one wheel step per capture and reverses every 60 steps.
+
+The `motion` record reports changed captures per second, the 95th and 99th percentile gaps between changes, the percentage above 33.3 ms and the count above 50 ms. Intervals include the initial response and any final unchanged period. Check capture frequency, maximum capture gap and wheel count alongside these figures. Capture overhead and sampling delays can affect both input rate and observed gaps. Pixel changes estimate visible motion, not application frame submissions or physical display latency. These measurements cannot identify DOM mutations.
+
+For a small SFM grid comparison, append `--files 60 --themes obsidian smoked-glass slate` in place of any existing file count. Selecting themes skips Nautilus. For 60 or fewer files the CPU phase uses one wheel step per burst and the motion phase reverses every four steps. Compare results only with matching workloads.
+
 ## Installed applications, December 14, 2026
 
 SFM 0.1.3 used XWayland and Nautilus 50.2.2 used native Wayland on an Intel Core i9-14900HX with labwc 0.9.3, XWayland 24.1.10 and a 1100 × 750 headless Pixman output. Each view used four trials per app, alternating which app launched first. The runner used fresh app profiles and the same 1,000 text files for both apps in each view. Both had three seconds to settle, six seconds idle and six seconds of scrolling. Each scrolling phase sent 96 wheel steps, reversing direction every 24 steps.

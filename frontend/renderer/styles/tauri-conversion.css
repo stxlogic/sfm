@@ -1357,7 +1357,7 @@ input.tauri-spoken-status {
     align-items: center;
     gap: 6px;
     box-sizing: border-box;
-    max-width: calc(100vw - 16px);
+    max-width: min(var(--grid-card-max), 100vw - 16px);
     padding: 4px 8px;
     border: 1px solid var(--border);
     border-radius: 5px;

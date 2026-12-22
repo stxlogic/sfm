@@ -4626,6 +4626,15 @@ test('packaged security policy allows loading and selecting manifest themes', as
     }
     await select.selectOption('obsidian');
     await expect(page.locator('.titlebar')).toHaveCSS('border-bottom-color', 'rgb(48, 54, 63)');
+    const pane = page.locator('.main');
+    for (const [theme, color] of [['obsidian', 'rgb(9, 11, 14)'], ['smoked-glass', 'rgb(20, 24, 33)']]) {
+        await select.selectOption(theme);
+        await expect(pane).toHaveCSS('background-color', color);
+        await expect(pane).toHaveCSS('background-image', 'none');
+        await expect(pane).toHaveCSS('box-shadow', 'none');
+        await expect(pane).toHaveCSS('backdrop-filter', 'none');
+        await expect(page.locator('.titlebar')).not.toHaveCSS('background-image', 'none');
+    }
 });
 
 test('system theme follows media changes and explicit palettes keep their chosen colors', async ({ page }) => {
@@ -5233,20 +5242,29 @@ test('large grids virtualize rows and follow responsive columns during keyboard 
     await page.keyboard.press('ArrowDown');
     await expect(file(4)).toBeFocused();
     await page.keyboard.press('Home');
-    for (const [width, columns] of [
-        [1499, 4], [1500, 5], [1799, 5], [1800, 6],
-        [2099, 6], [2100, 7], [2399, 7], [2400, 8]
-    ]) {
-        await page.setViewportSize({ width, height: 800 });
-        await expect.poll(() => cards.evaluateAll(items =>
-            items.findIndex(item => item.getBoundingClientRect().top > items[0].getBoundingClientRect().top)
-        )).toBe(columns);
+    const chromeWidth = await main.evaluate(el => innerWidth - el.clientWidth);
+    const firstRowCount = () => cards.evaluateAll(items =>
+        items.findIndex(item => item.getBoundingClientRect().top > items[0].getBoundingClientRect().top)
+    );
+    for (const paneWidth of [505, 506, 750, 751, 995, 996, 1240, 1241, 1485, 1486, 1730, 1731, 1975, 1976]) {
+        const columns = Math.floor((paneWidth - 16) / 245);
+        await page.setViewportSize({ width: chromeWidth + paneWidth, height: 800 });
+        await expect.poll(firstRowCount).toBe(columns);
+        const { width } = await file(0).boundingBox();
+        expect(width).toBeGreaterThanOrEqual(225);
+        expect(width).toBeLessThanOrEqual(250);
         await page.keyboard.press('ArrowDown');
         await expect(file(columns)).toBeFocused();
         await page.keyboard.press('Home');
     }
+    const handle = page.getByRole('separator', { name: 'Resize sidebar' });
+    await handle.press('End');
+    await expect.poll(firstRowCount).toBe(7);
+    await handle.press('Home');
+    await expect.poll(firstRowCount).toBe(8);
+    await file(0).focus();
     await page.setViewportSize({ width: 760, height: 520 });
-    await expect.poll(() => file(2).evaluate(card => Math.round(card.offsetTop))).toBeGreaterThan(0);
+    await expect.poll(firstRowCount).toBe(2);
     await page.keyboard.press('ArrowDown');
     await expect(file(2)).toBeFocused();
     await page.keyboard.press('Home');

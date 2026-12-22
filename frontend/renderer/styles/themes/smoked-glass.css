@@ -90,19 +90,7 @@
 }
 
 :root[data-theme="smoked-glass"] .tauri-workspace .main {
-    background:
-        radial-gradient(ellipse at 12% 0%, rgb(101 129 158 / 13%), transparent 54%),
-        linear-gradient(150deg, rgb(31 38 50 / 78%), rgb(20 24 33 / 92%));
     border-color: rgb(184 202 222 / 20%);
-    box-shadow: 0 12px 34px rgb(0 0 0 / 22%), inset 0 1px rgb(235 243 251 / 5%);
-    backdrop-filter: blur(16px) saturate(125%);
-    -webkit-backdrop-filter: blur(16px) saturate(125%);
-}
-
-:root[data-theme="smoked-glass"] .tauri-workspace .main.tauri-search-results {
-    background: transparent;
-    box-shadow: none;
-    backdrop-filter: none;
 }
 
 :root[data-theme="smoked-glass"] .menu-dropdown,

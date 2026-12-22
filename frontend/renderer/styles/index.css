@@ -3,37 +3,43 @@
 
 /* Grid cards and file drag previews share these dimensions. */
 :root {
-    --grid3-columns: 4;
+    --grid3-columns: 1;
     --grid3-gap: 8px;
     --grid-card-scale: 0.95;
+    --grid-card-max: 250px;
 }
 
-@media (min-width: 1500px) {
-    :root { --grid3-columns: 5; }
+.tauri-workspace > .main {
+    container: file-pane / inline-size;
 }
 
-@media (min-width: 1800px) {
-    :root { --grid3-columns: 6; }
+/* Each column needs ceil(225px / 0.95) + 8px. Add 24px padding minus the last gap. */
+@container file-pane (min-width: 506px) {
+    .main > * { --grid3-columns: 2; }
 }
 
-@media (min-width: 2100px) {
-    :root { --grid3-columns: 7; }
+@container file-pane (min-width: 751px) {
+    .main > * { --grid3-columns: 3; }
 }
 
-@media (min-width: 2400px) {
-    :root { --grid3-columns: 8; }
+@container file-pane (min-width: 996px) {
+    .main > * { --grid3-columns: 4; }
 }
 
-@media (max-width: 1199px) {
-    :root { --grid3-columns: 3; }
+@container file-pane (min-width: 1241px) {
+    .main > * { --grid3-columns: 5; }
 }
 
-@media (max-width: 900px) {
-    :root { --grid3-columns: 2; }
+@container file-pane (min-width: 1486px) {
+    .main > * { --grid3-columns: 6; }
 }
 
-@media (max-width: 600px) {
-    :root { --grid3-columns: 1; }
+@container file-pane (min-width: 1731px) {
+    .main > * { --grid3-columns: 7; }
+}
+
+@container file-pane (min-width: 1976px) {
+    .main > * { --grid3-columns: 8; }
 }
 
 .grid_view.grid3 {
@@ -1787,6 +1793,7 @@ a.chart-title:hover {
 }
 
 .grid_view .card {
+    max-width: var(--grid-card-max);
     width: calc(100% * var(--grid-card-scale));
     /* Remove padding-right, let grid gap handle spacing */
     /* border:1px solid red; */

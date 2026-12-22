@@ -89,7 +89,9 @@ function installFileDragDrop({ viewport, startDrag, resolveTarget, drop, dragOut
             gesture.ghost.className = 'tauri-file-drag-ghost';
             const list = gesture.card.closest('.list_view')?.closest('.tauri-directory');
             if (list) {
-                const { paddingLeft, paddingRight } = getComputedStyle(list);
+                const style = getComputedStyle(list);
+                gesture.ghost.style.setProperty('--grid3-columns', style.getPropertyValue('--grid3-columns'));
+                const { paddingLeft, paddingRight } = style;
                 const width = viewport.clientWidth - parseFloat(paddingLeft) - parseFloat(paddingRight);
                 gesture.ghost.style.width = `calc(((${width}px + var(--grid3-gap)) / var(--grid3-columns) - var(--grid3-gap)) * var(--grid-card-scale))`;
             } else {
