@@ -18,7 +18,6 @@ thread_local! {
 
 enum DirectoryWatch {
     Monitor(gio::FileMonitor),
-    Poll(glib::JoinHandle<()>),
 }
 
 impl Drop for DirectoryWatch {
@@ -27,7 +26,6 @@ impl Drop for DirectoryWatch {
             Self::Monitor(monitor) => {
                 monitor.cancel();
             }
-            Self::Poll(task) => task.abort(),
         }
     }
 }
@@ -158,22 +156,6 @@ fn update(app: &AppHandle, label: &str, paths: Vec<String>, request: u64, revisi
             });
             if let Some(monitor) = monitor {
                 monitors.insert(path, monitor);
-            } else if remote {
-                // Some remote backends, including SMB, do not provide directory monitors.
-                let app = app.clone();
-                let label = label.to_owned();
-                let watched_path = path.clone();
-                let task = MainContext::ref_thread_default().spawn_local(async move {
-                    loop {
-                        glib::timeout_future(Duration::from_secs(10)).await;
-                        let change = DirectoryChange {
-                            path: watched_path.clone(),
-                            renames: Vec::new(),
-                        };
-                        let _ = app.emit_to(label.as_str(), "directory-changed", change);
-                    }
-                });
-                monitors.insert(path, DirectoryWatch::Poll(task));
             }
         }
     });

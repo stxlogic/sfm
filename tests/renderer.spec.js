@@ -1686,6 +1686,11 @@ test('disk-space probes coalesce, ignore removed devices, and retry after cooldo
     await refresh();
     await page.evaluate(() => window.probes[2].resolve({ total: 4096, available: 0 }));
     await expect(usb).toHaveAccessibleDescription('0 bytes free of 4.0 kB');
+    await page.clock.fastForward(30_000);
+    await refresh();
+    await page.evaluate(() => window.probes[3].reject(new Error('Probe timed out.')));
+    await expect(usb).toHaveAccessibleDescription('0 bytes free of 4.0 kB');
+    await expect(usb.locator('progress')).toHaveJSProperty('value', 100);
 });
 
 test('disk-usage bars follow the Electron color thresholds', async ({ page }) => {

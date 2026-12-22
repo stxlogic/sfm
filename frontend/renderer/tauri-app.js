@@ -2158,9 +2158,14 @@ async function updateDeviceSpace(path, probe) {
         } else if (deviceSpaceProbes.get(path) === probe) {
             probe.state = 'done';
             probe.retryAt = Date.now() + deviceSpaceRetryMs;
-            probe.summary = summary;
-            probe.usedPercent = usedPercent;
-            probe.capacity = capacity;
+            // Keep the last good reading visible if a transient refresh fails.
+            if (capacity) {
+                probe.summary = summary;
+                probe.usedPercent = usedPercent;
+                probe.capacity = capacity;
+            } else if (!probe.capacity) {
+                probe.summary = summary;
+            }
             renderDashboardDisk(path);
             if (navigationDiskPath === path) renderNavigationDiskSpace();
             if (probe.detail?.isConnected) renderDeviceSpace(probe);
