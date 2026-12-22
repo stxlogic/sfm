@@ -8,6 +8,22 @@
     --grid-card-scale: 0.95;
 }
 
+@media (min-width: 1500px) {
+    :root { --grid3-columns: 5; }
+}
+
+@media (min-width: 1800px) {
+    :root { --grid3-columns: 6; }
+}
+
+@media (min-width: 2100px) {
+    :root { --grid3-columns: 7; }
+}
+
+@media (min-width: 2400px) {
+    :root { --grid3-columns: 8; }
+}
+
 @media (max-width: 1199px) {
     :root { --grid3-columns: 3; }
 }

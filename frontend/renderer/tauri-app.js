@@ -6068,7 +6068,9 @@ function networkEndpointMatches(root, endpoint, allowDescendant = false) {
     if ((root.port || defaultPort) !== (endpoint.port || defaultPort)) return false;
     const normalize = url => {
         const path = url.pathname.replace(/\/+$/, '');
-        return windowsNetwork() && url.protocol === 'smb:' ? path.toLowerCase() : path;
+        if (url.protocol !== 'smb:') return path;
+        // GVFS can lowercase the SMB share name while folders retain their case.
+        return windowsNetwork() ? path.toLowerCase() : path.replace(/^\/[^/]+/, share => share.toLowerCase());
     };
     const from = normalize(root);
     const to = normalize(endpoint);

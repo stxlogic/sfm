@@ -4469,7 +4469,7 @@ test('Startup reconnects saved shares silently and leaves authentication to manu
                 ] })
             };
             if (command === 'list_devices') return [
-                ...(window.shareMounted ? [{ name: 'Mounted docs', kind: 'network', mounted: true, path: 'smb://test/docs' }] : []),
+                ...(window.shareMounted ? [{ name: 'Mounted docs', kind: 'network', mounted: true, path: 'smb://test/Docs' }] : []),
                 ...(window.publicMounted ? [{ name: 'Mounted public', kind: 'network', mounted: true, path: 'smb://test/public' }] : [])
             ];
             if (command === 'list_directory') {
@@ -5233,6 +5233,18 @@ test('large grids virtualize rows and follow responsive columns during keyboard 
     await page.keyboard.press('ArrowDown');
     await expect(file(4)).toBeFocused();
     await page.keyboard.press('Home');
+    for (const [width, columns] of [
+        [1499, 4], [1500, 5], [1799, 5], [1800, 6],
+        [2099, 6], [2100, 7], [2399, 7], [2400, 8]
+    ]) {
+        await page.setViewportSize({ width, height: 800 });
+        await expect.poll(() => cards.evaluateAll(items =>
+            items.findIndex(item => item.getBoundingClientRect().top > items[0].getBoundingClientRect().top)
+        )).toBe(columns);
+        await page.keyboard.press('ArrowDown');
+        await expect(file(columns)).toBeFocused();
+        await page.keyboard.press('Home');
+    }
     await page.setViewportSize({ width: 760, height: 520 });
     await expect.poll(() => file(2).evaluate(card => Math.round(card.offsetTop))).toBeGreaterThan(0);
     await page.keyboard.press('ArrowDown');
