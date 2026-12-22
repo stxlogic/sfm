@@ -1,6 +1,17 @@
 # SFM release guide
 
+## Maintain the changelog
+
+Record user-visible changes under Unreleased in the [changelog](../CHANGELOG.md).
+Group entries under Added, Changed, Fixed or Removed, omitting empty sections.
+
 ## Prepare a tag
+
+Before tagging, move the Unreleased entries under a new version heading with
+the planned publication date in YYYY-MM-DD format. Leave an empty Unreleased
+heading above it. Update the links at the bottom so the new version compares
+the previous published tag with the new tag and Unreleased compares the new
+tag with `main`. Include these changes in the commit you tag.
 
 Verify that the versions in the npm and Cargo manifests, both lockfiles and
 the Tauri configuration agree. Tag the reviewed commit using `sfm-0.1.4` or
@@ -25,4 +36,6 @@ drag-and-drop on the disposable runner.
 
 Draft creation requires both jobs to succeed and exactly one nonempty installer
 of each expected format. Check the five attachments, version and generated
-notes before publishing. The workflow leaves publication to the maintainer.
+notes before publishing. Copy the new changelog section into the draft
+description and check that the date matches publication day. The workflow
+leaves publication to the maintainer.

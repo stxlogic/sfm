@@ -667,6 +667,42 @@ pub fn open_device_formatter(id: &str) -> Result<(), String> {
 }
 
 #[cfg(target_os = "linux")]
+fn holds_usb_device(fds: &std::path::Path, device: &std::path::Path) -> bool {
+    device.starts_with("/dev/bus/usb")
+        && std::fs::read_dir(fds).is_ok_and(|entries| {
+            entries
+                .flatten()
+                .any(|entry| std::fs::read_link(entry.path()).is_ok_and(|target| target == device))
+        })
+}
+
+#[cfg(target_os = "linux")]
+async fn kde_holds_phone(device: &str) -> Option<bool> {
+    use gio::prelude::*;
+
+    // Ask the bus for the existing owner. Contacting KDE directly could start MTP.
+    let bus = gio::bus_get_future(gio::BusType::Session).await.ok()?;
+    let reply = bus
+        .call_future(
+            Some("org.freedesktop.DBus"),
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "GetConnectionUnixProcessID",
+            Some(&("org.kde.kmtpd5",).to_variant()),
+            None,
+            gio::DBusCallFlags::NO_AUTO_START,
+            500,
+        )
+        .await
+        .ok()?;
+    let (pid,) = reply.get::<(u32,)>()?;
+    Some(holds_usb_device(
+        std::path::Path::new(&format!("/proc/{pid}/fd")),
+        std::path::Path::new(device),
+    ))
+}
+
+#[cfg(target_os = "linux")]
 pub fn mount_device(
     id: &str,
     parent: &impl gtk::prelude::IsA<gtk::Window>,
@@ -713,11 +749,23 @@ pub fn mount_device(
             }
             if let Err(error) = result {
                 if !error.matches(gio::IOErrorEnum::AlreadyMounted) {
-                    finish(Err(if cancellable.is_cancelled() {
-                        "Device mount timed out.".to_owned()
+                    if cancellable.is_cancelled() {
+                        finish(Err("Device mount timed out.".to_owned()));
+                    } else if let Some(device) = finished_volume
+                        .activation_root()
+                        .filter(|root| root.has_uri_scheme("mtp"))
+                        .and_then(|_| finished_volume.identifier("unix-device"))
+                    {
+                        gio::glib::MainContext::default().spawn_local(async move {
+                            if kde_holds_phone(&device).await == Some(true) {
+                                finish(Err("KDE is using this phone. Finish transfers in Dolphin, then eject the phone there or sign out and back in.".to_owned()));
+                            } else {
+                                finish(Err(error.message().to_string()));
+                            }
+                        });
                     } else {
-                        error.message().to_string()
-                    }));
+                        finish(Err(error.message().to_string()));
+                    }
                     return;
                 }
             }
@@ -815,6 +863,32 @@ mod tests {
     use std::{sync::mpsc::sync_channel, time::Duration};
 
     #[test]
+    #[ignore = "requires KDE to hold the USB device specified by SFM_KDE_MTP_DEVICE"]
+    fn kde_mtp_conflict_detects_live_device() {
+        let device = std::env::var("SFM_KDE_MTP_DEVICE").unwrap();
+        assert_eq!(
+            gio::glib::MainContext::default().block_on(kde_holds_phone(&device)),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn kde_mtp_conflict_requires_the_same_open_usb_device() {
+        use std::path::Path;
+        let fds = tempfile::tempdir().unwrap();
+        let phone = Path::new("/dev/bus/usb/001/018");
+        let fd = fds.path().join("8");
+        std::os::unix::fs::symlink(phone, &fd).unwrap();
+        assert!(holds_usb_device(fds.path(), phone));
+        assert!(!holds_usb_device(
+            fds.path(),
+            Path::new("/dev/bus/usb/001/019")
+        ));
+        std::fs::remove_file(fd).unwrap();
+        assert!(!holds_usb_device(fds.path(), phone));
+    }
+
+    #[test]
     fn available_space_checks_handle_unknown_and_insufficient_capacity() {
         assert!(check_available_space(None, u64::MAX).is_ok());
         assert!(check_available_space(Some(10), 10).is_ok());
@@ -856,7 +930,9 @@ mod tests {
     #[test]
     fn stalled_discovery_discards_late_results_and_recovers() {
         let (late, receiver) = sync_channel(1);
-        let error = wait_for_discovery(receiver, Duration::from_millis(10)).err().unwrap();
+        let error = wait_for_discovery(receiver, Duration::from_millis(10))
+            .err()
+            .unwrap();
         assert!(error.contains("timed out"));
         assert!(late.send(Ok(Vec::new())).is_err());
 

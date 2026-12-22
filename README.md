@@ -30,6 +30,7 @@ for open Windows release checks.
 
 Find available Linux packages and Windows installers on the
 [SFM releases page](https://github.com/stxlogic/sfm/releases).
+See the [changelog](CHANGELOG.md) for changes in each release and upcoming updates.
 
 ## Development
 

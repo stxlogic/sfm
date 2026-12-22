@@ -5,7 +5,7 @@
 :root {
     --grid3-columns: 1;
     --grid3-gap: 8px;
-    --grid-card-scale: 0.95;
+    --grid-card-scale: 0.98;
     --grid-card-max: 250px;
 }
 
@@ -13,32 +13,32 @@
     container: file-pane / inline-size;
 }
 
-/* Each column needs ceil(225px / 0.95) + 8px. Add 24px padding minus the last gap. */
-@container file-pane (min-width: 506px) {
+/* Each column needs ceil(225px / 0.98) + 8px. Add 24px padding minus the last gap. */
+@container file-pane (min-width: 492px) {
     .main > * { --grid3-columns: 2; }
 }
 
-@container file-pane (min-width: 751px) {
+@container file-pane (min-width: 730px) {
     .main > * { --grid3-columns: 3; }
 }
 
-@container file-pane (min-width: 996px) {
+@container file-pane (min-width: 968px) {
     .main > * { --grid3-columns: 4; }
 }
 
-@container file-pane (min-width: 1241px) {
+@container file-pane (min-width: 1206px) {
     .main > * { --grid3-columns: 5; }
 }
 
-@container file-pane (min-width: 1486px) {
+@container file-pane (min-width: 1444px) {
     .main > * { --grid3-columns: 6; }
 }
 
-@container file-pane (min-width: 1731px) {
+@container file-pane (min-width: 1682px) {
     .main > * { --grid3-columns: 7; }
 }
 
-@container file-pane (min-width: 1976px) {
+@container file-pane (min-width: 1920px) {
     .main > * { --grid3-columns: 8; }
 }
 

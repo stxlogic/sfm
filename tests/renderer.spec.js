@@ -1991,10 +1991,15 @@ test('mountable devices support retry and open only in the originating location'
     await page.evaluate(() => window.failMount(new Error('Unlock the phone first.')));
     await expect(page.locator('.footer .msg')).toHaveText('Could not mount Android: Unlock the phone first.');
     await expect(phone).toBeEnabled();
+    await phone.click();
+    await expect(mounting).toBeDisabled();
+    await page.evaluate(() => window.failMount(new Error('KDE is using this phone.')));
+    await expect(page.locator('.footer .msg')).toHaveText('Could not mount Android: KDE is using this phone.');
+    await expect(phone).toBeEnabled();
     await phone.click({ modifiers: ['Control'] });
     await page.evaluate(() => window.failMount(new Error('Unable to open MTP device “001,028”')));
     await expect(mounting).toBeDisabled();
-    await expect.poll(() => page.evaluate(() => window.mountCalls.length)).toBe(3);
+    await expect.poll(() => page.evaluate(() => window.mountCalls.length)).toBe(4);
     await page.evaluate(() => window.finishMount());
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName(phonePath);
     await expect(page.getByRole('tab', { name: '/home/test', exact: true })).toBeVisible();
@@ -2013,7 +2018,7 @@ test('mountable devices support retry and open only in the originating location'
     await expect(phone).toHaveAttribute('title', phonePath);
     await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/home/test');
     await expect(page.getByRole('tab')).toHaveCount(2);
-    expect(await page.evaluate(() => window.mountCalls)).toEqual(Array(4).fill('mtp://Android/'));
+    expect(await page.evaluate(() => window.mountCalls)).toEqual(Array(5).fill('mtp://Android/'));
 });
 
 test('date groups match the Electron layout and respond to filtering and view changes', async ({ page }, testInfo) => {
@@ -5246,8 +5251,8 @@ test('large grids virtualize rows and follow responsive columns during keyboard 
     const firstRowCount = () => cards.evaluateAll(items =>
         items.findIndex(item => item.getBoundingClientRect().top > items[0].getBoundingClientRect().top)
     );
-    for (const paneWidth of [505, 506, 750, 751, 995, 996, 1240, 1241, 1485, 1486, 1730, 1731, 1975, 1976]) {
-        const columns = Math.floor((paneWidth - 16) / 245);
+    for (const paneWidth of [491, 492, 729, 730, 967, 968, 1205, 1206, 1443, 1444, 1681, 1682, 1919, 1920]) {
+        const columns = Math.floor((paneWidth - 16) / 238);
         await page.setViewportSize({ width: chromeWidth + paneWidth, height: 800 });
         await expect.poll(firstRowCount).toBe(columns);
         const { width } = await file(0).boundingBox();
