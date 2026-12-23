@@ -1421,6 +1421,7 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
                 : [];
             if (command === 'connect_network') {
                 window.connections.push(args);
+                if (args.password === 'wrong-password') throw new Error('Authentication failed. Check your username, password and domain.');
                 if (args.address.startsWith('sftp:') || args.address === 'smb://test/offline') throw new Error('Server unavailable');
                 window.mountedShare = true;
                 return path;
@@ -1503,12 +1504,20 @@ test('Network connects, opens, and disconnects shares from a reusable tab', asyn
     await expect(network.getByLabel('Password (optional)')).toBeEmpty();
     expect(await page.evaluate(() => localStorage.getItem('sfm.network.profiles'))).toBeNull();
     await network.getByLabel('Server Address').fill('smb://test/docs');
+    await username.fill('DOMAIN\\Test User');
+    await network.getByLabel('Password (optional)').fill('wrong-password');
+    await network.getByRole('button', { name: 'Connect', exact: true }).click();
+    await expect(connectionStatus).toHaveText('Could not connect: Authentication failed. Check your username, password and domain.');
+    await expect(network.getByLabel('Password (optional)')).toBeEmpty();
+    await expect(username).toHaveValue('DOMAIN\\Test User');
+    await username.clear();
     await network.getByLabel('Password (optional)').fill('fixture-password');
     await network.getByRole('button', { name: 'Connect', exact: true }).click();
     await expect(connectionStatus).toHaveText('Connected.');
     expect(await page.evaluate(() => window.connections)).toEqual([
         { address: 'sftp://test%40example.org@test:2222/folder' },
         { address: 'smb://test/offline', password: 'temporary-password' },
+        { address: 'smb://DOMAIN%5CTest%20User@test/docs', password: 'wrong-password' },
         { address: 'smb://test/docs', password: 'fixture-password' }
     ]);
     await expect(network.getByLabel('Password (optional)')).toBeEmpty();

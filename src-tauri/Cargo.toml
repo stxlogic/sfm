@@ -25,6 +25,7 @@ tokio = { version = "1", features = ["sync", "time", "process", "io-util", "macr
 flate2 = "1"
 gdk-pixbuf = "0.18"
 gio = "0.18"
+percent-encoding = "2"
 gtk = "0.18"
 rustix = { version = "1", features = ["fs"] }
 

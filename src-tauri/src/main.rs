@@ -4,6 +4,8 @@ mod common;
 use common::filesystem::{self, FsError, FsErrorCode};
 #[cfg(target_os = "linux")]
 mod workers;
+#[cfg(target_os = "linux")]
+mod smb;
 
 #[cfg(target_os = "linux")]
 use workers::{delete_worker, trash};
@@ -2060,10 +2062,27 @@ async fn connect_network(
     {
         use gio::prelude::*;
         let reconnect = reconnect.unwrap_or(false);
+        let is_smb = uri.scheme() == "smb";
+        let username = if is_smb {
+            percent_encoding::percent_decode_str(uri.username())
+                .decode_utf8().map_err(|_| "Invalid SMB username.")?.into_owned()
+        } else {
+            String::new()
+        };
         run_device_operation(window, move |parent, sender, permit| {
             let file = gio::File::for_uri(uri.as_str());
+            let auth = std::rc::Rc::new(std::cell::Cell::new(smb::Auth::Initial));
             let operation = if reconnect {
                 None
+            } else if is_smb {
+                let password = password.filter(|value| !value.is_empty());
+                let operation = if password.is_some() {
+                    gio::MountOperation::new()
+                } else {
+                    gtk::MountOperation::new(Some(&parent)).upcast()
+                };
+                smb::configure(&operation, &username, password, auth.clone());
+                Some(operation)
             } else if let Some(password) = password.filter(|value| !value.is_empty()) {
                 let operation = gio::MountOperation::new();
                 let password = std::cell::Cell::new(Some(password));
@@ -2112,6 +2131,8 @@ async fn connect_network(
                         .unwrap_or_else(|| target.uri().to_string())))
                         .map_err(|error| if cancellable.is_cancelled() {
                             "Connection timed out.".to_owned()
+                        } else if is_smb {
+                            smb::message(auth.get(), &error)
                         } else {
                             error.message().to_string()
                         });
