@@ -4,7 +4,7 @@ SFM is a native desktop file manager built with Tauri 2 and Rust. It provides a
 familiar tabbed, multi-view interface for browsing local and network files,
 managing filesystem operations, and organizing frequently used folders.
 
-![SFM file manager showing the Home directory](screenshots/main.png)
+![SFM grid view in Obsidian, Dark and Light themes, followed by list view in Light](screenshots/showcase.gif)
 
 ## Features
 

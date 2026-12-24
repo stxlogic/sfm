@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [0.1.5] - 2026-12-24
+
 ### Added
 
 - Collapse the sidebar to give files more room. Detail panels also adapt to narrow windows.
@@ -11,11 +13,13 @@
 
 - Grid columns now follow the file pane's width, so more cards fit side by side when the sidebar is narrow or collapsed.
 - Added gradient backgrounds to the file pane in Obsidian and Smoked Glass.
+- Mouse wheel scrolling no longer waits for the icon resize handler. Ctrl+wheel still changes icon size.
 - SFM no longer checks remote folders for changes on a timer.
 
 ### Fixed
 
-- SMB share names now match even when capitalization differs.
+- On Linux, SFM recognizes saved SMB shares when GVfs changes the capitalization of the share name. Folder names still match case-sensitively.
+- Linux SMB connections now distinguish a cancelled sign-in from a failed authentication attempt.
 - On Linux, SFM reports when KDE holds the phone’s USB connection instead of repeatedly retrying the mount.
 - Disk usage stays visible when a refresh fails.
 - Packaged builds now load the available themes correctly.
@@ -64,7 +68,8 @@ First published release for Linux and Windows.
 - Create folders, rename files and manage copies, moves and deletions with progress and cancellation controls.
 - Work with archives and save frequently used locations as Workspace shortcuts.
 
-[Unreleased]: https://github.com/stxlogic/sfm/compare/sfm-0.1.4...main
+[Unreleased]: https://github.com/stxlogic/sfm/compare/sfm-0.1.5...main
+[0.1.5]: https://github.com/stxlogic/sfm/compare/sfm-0.1.4...sfm-0.1.5
 [0.1.4]: https://github.com/stxlogic/sfm/compare/sfm-0.1.3...sfm-0.1.4
 [0.1.3]: https://github.com/stxlogic/sfm/compare/sfm-0.1.0...sfm-0.1.3
 [0.1.0]: https://github.com/stxlogic/sfm/releases/tag/sfm-0.1.0

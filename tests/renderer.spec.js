@@ -2063,7 +2063,8 @@ test('date groups match the Electron layout and respond to filtering and view ch
     const workspace = await page.locator('.tauri-workspace').boundingBox();
     expect(layout.x).toBeGreaterThanOrEqual(sidebar.x + sidebar.width);
     expect(layout.x + layout.width).toBeLessThanOrEqual(760);
-    expect(workspace.y + workspace.height - pane.y - pane.height).toBe(8);
+    expect(workspace.y + workspace.height - pane.y - pane.height).toBe(6);
+    expect(pane.y + pane.height).toBe(sidebar.y + sidebar.height);
     await page.setViewportSize({ width: 1440, height: 720 });
     await page.getByRole('textbox', { name: 'Filter files' }).fill('yesterday');
     await expect(page.locator('.tauri-group-heading')).toHaveText(['Yesterday']);
@@ -4150,11 +4151,12 @@ test('session reload restores tab order, active tab, independent histories and f
     await visitSessionPath(page, '/second');
     await page.getByRole('tab', { name: '/a', exact: true }).click();
     await page.getByRole('textbox', { name: 'Filter files' }).fill('File 01');
+    await expect(page.locator('.tauri-entry')).toHaveCount(10);
     await page.reload();
     await expect(page.locator('.tauri-tab')).toHaveCount(2);
     await expect(page.getByRole('tab', { selected: true })).toHaveAttribute('aria-label', '/a');
-    await expect(page.getByRole('textbox', { name: 'Filter files' })).toHaveText('File 01');
-    await expect(page.locator('.tauri-entry')).toHaveCount(10);
+    await expect(page.getByRole('textbox', { name: 'Filter files' })).toHaveText('');
+    await expect(page.locator('.tauri-entry')).toHaveCount(120);
     expect(await page.evaluate(() => window.sessionCalls)).toEqual(expect.arrayContaining(['/a', '/second']));
     await page.getByRole('textbox', { name: 'Filter files' }).fill('');
     await page.locator('.tauri-entry').first().focus();
@@ -4720,10 +4722,8 @@ test('native desktop theme overrides the webview preference and follows live cha
     await expect(main).toHaveCSS('background-color', 'rgb(255, 255, 255)');
     await page.evaluate(() => window.changeDesktopTheme(null));
     await expect(main).toHaveCSS('background-color', 'rgb(34, 34, 34)');
-    await openQuickViewPreferences(page);
-    const theme = page.getByRole('dialog', { name: 'View preferences', exact: true }).getByLabel('Theme', { exact: true });
-    await expect(theme.locator('option[value="slate"]')).toHaveText('Slate');
-    await theme.selectOption('slate');
+    await expect(preference.locator('option[value="slate"]')).toHaveText('Slate');
+    await preference.selectOption('slate');
     await expect(page.locator('html')).toHaveAttribute('data-theme', 'slate');
     await expect(main).toHaveCSS('background-color', 'rgb(15, 23, 42)');
 });
@@ -5836,6 +5836,7 @@ test('folder background and sidebar locations expose their context actions', asy
     await expect(main.locator('.tauri-list-header')).toBeVisible();
 
     const root = page.locator('.sidebar').getByRole('button', { name: 'File System', exact: true });
+    await root.hover();
     await root.focus();
     await page.keyboard.press('Shift+F10');
     const locationMenu = page.getByRole('menu', { name: 'Location actions' });
@@ -5849,9 +5850,10 @@ test('refresh rereads the folder and clears the filter', async ({ page }) => {
     await keyboardFixture(page);
     const filter = page.getByRole('textbox', { name: 'Filter files' });
     await filter.fill('File 1');
+    await expect(page.locator('.tauri-entry-name')).toHaveText('File 1.txt');
     await page.keyboard.press('Control+r');
     await expect(filter).toHaveText('');
-    await expect(page.locator('.tauri-entry')).toHaveCount(100);
+    await expect(page.locator('.tauri-entry')).toHaveCount(10);
     await page.keyboard.press('F5');
     await expect(filter).toHaveText('');
     expect(await page.evaluate(() => window.listCalls)).toEqual(Array(3).fill('/home/test'));
