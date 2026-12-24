@@ -4644,7 +4644,8 @@ test('packaged security policy allows loading and selecting manifest themes', as
     for (const [theme, color] of [['obsidian', 'rgb(9, 11, 14)'], ['smoked-glass', 'rgb(20, 24, 33)']]) {
         await select.selectOption(theme);
         await expect(pane).toHaveCSS('background-color', color);
-        await expect(pane).toHaveCSS('background-image', 'none');
+        const gradient = theme === 'obsidian' ? /^linear-gradient\(155deg/ : /^radial-gradient.*linear-gradient\(150deg/;
+        await expect(pane).toHaveCSS('background-image', gradient);
         await expect(pane).toHaveCSS('box-shadow', 'none');
         await expect(pane).toHaveCSS('backdrop-filter', 'none');
         await expect(page.locator('.titlebar')).not.toHaveCSS('background-image', 'none');
@@ -5861,7 +5862,11 @@ test('Ctrl+wheel changes only the current view icon size and persists it', async
     const main = page.locator('.main');
     const icon = main.locator('.tauri-entry-icon').first();
     await expect(icon).toHaveCSS('width', '48px');
-    await main.dispatchEvent('wheel', { ctrlKey: true, deltaY: -100, cancelable: true });
+    const wheel = ctrlKey => main.evaluate((pane, ctrlKey) =>
+        pane.dispatchEvent(new WheelEvent('wheel', { ctrlKey, deltaY: -100, cancelable: true })), ctrlKey);
+    expect(await wheel(false)).toBe(true);
+    await expect(icon).toHaveCSS('width', '48px');
+    expect(await wheel(true)).toBe(true);
     await expect(icon).toHaveCSS('width', '64px');
     await page.getByRole('button', { name: 'List View', exact: true }).click();
     await expect(icon).toHaveCSS('width', '24px');

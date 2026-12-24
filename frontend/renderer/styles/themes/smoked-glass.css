@@ -93,6 +93,12 @@
     border-color: rgb(184 202 222 / 20%);
 }
 
+:root[data-theme="smoked-glass"] .tauri-workspace .main:not(.tauri-search-results) {
+    background-image:
+        radial-gradient(ellipse at 12% 0%, rgb(101 129 158 / 13%), transparent 54%),
+        linear-gradient(150deg, rgb(31 38 50 / 78%), rgb(20 24 33 / 92%));
+}
+
 :root[data-theme="smoked-glass"] .menu-dropdown,
 :root[data-theme="smoked-glass"] .menu-subdropdown {
     background: linear-gradient(145deg, rgb(54 64 80 / 96%), rgb(29 35 46 / 97%));

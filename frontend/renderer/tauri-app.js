@@ -5944,12 +5944,11 @@ for (const key of Object.keys(extraPreferenceDefaults)) {
 applyExtraPreferences();
 main.addEventListener('wheel', event => {
     if (!extraPreferences.wheelResize || !event.ctrlKey || !event.deltaY || activeTab()?.status !== 'ready' || document.querySelector('dialog[open]')) return;
-    event.preventDefault();
     const key = viewMode === 'list' ? 'listSize' : 'gridSize';
     const current = viewMode === 'list' ? listIconSize : gridIconSize;
     const next = iconSizes[iconSizes.indexOf(current) - Math.sign(event.deltaY)];
     if (next) setAppearancePreference(key, next);
-}, { passive: false });
+}, { passive: true });
 function openViewPreferences() {
     if (settingsButton.disabled || viewDialog.open) return;
     applyViewPreferences(); viewDialog.showModal(); updateActionButtons(); themeSelect.focus();

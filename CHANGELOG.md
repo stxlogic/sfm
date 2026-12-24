@@ -10,7 +10,7 @@
 ### Changed
 
 - Grid columns now follow the file pane's width, so more cards fit side by side when the sidebar is narrow or collapsed.
-- Simplified the backgrounds in Obsidian and Smoked Glass to reduce work while scrolling.
+- Added gradient backgrounds to the file pane in Obsidian and Smoked Glass.
 - SFM no longer checks remote folders for changes on a timer.
 
 ### Fixed

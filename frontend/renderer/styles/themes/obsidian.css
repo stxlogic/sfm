@@ -66,6 +66,10 @@
     box-shadow: inset 0 1px rgb(255 255 255 / 15%), inset 0 -1px rgb(0 0 0 / 60%);
 }
 
+:root[data-theme="obsidian"] .tauri-workspace .main:not(.tauri-search-results) {
+    background-image: linear-gradient(155deg, rgb(27 31 37 / 92%), rgb(10 12 15 / 98%) 68%);
+}
+
 :root[data-theme="obsidian"] .tauri-entry.highlight_select,
 :root[data-theme="obsidian"] .tauri-workspace-card.highlight_select {
     background: linear-gradient(100deg, rgb(132 165 201 / 24%), rgb(78 98 121 / 12%));
