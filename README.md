@@ -46,6 +46,7 @@ On Ubuntu 24.04, install the Linux build dependencies with:
 ```bash
 sudo apt-get install -y \
   libwebkit2gtk-4.1-dev \
+  gvfs gvfs-backends \
   libxdo-dev \
   libssl-dev \
   libayatana-appindicator3-dev \
@@ -190,6 +191,13 @@ APPIMAGE_EXTRACT_AND_RUN=1 npm run build:linux
 Use `npm run build:deb`, `npm run build:rpm`, or
 `APPIMAGE_EXTRACT_AND_RUN=1 npm run build:appimage` for an individual format.
 Packages are written under `src-tauri/target/release/bundle/`.
+
+The AppImage uses the system WebKitGTK 4.1 and JavaScriptCore pair so the
+WebKit sandbox can find its system helpers. On Ubuntu, install
+`libwebkit2gtk-4.1-0` and `gvfs-backends` on the desktop. Build with `gvfs`
+installed so linuxdeploy includes the GIO network and volume monitor modules.
+Run `bash scripts/test-packaged-desktop.sh appimage src-tauri/target/release/bundle/appimage/*.AppImage`
+to check the packaged sandbox and network integration.
 
 ## Project layout
 

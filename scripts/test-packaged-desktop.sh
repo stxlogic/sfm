@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Linux DEB acceptance. Each invocation has a fresh display, D-Bus, keyring and HOME.
+# Linux package acceptance. Each invocation has a fresh display, D-Bus, keyring and HOME.
 set -euo pipefail
-mode=${1:?choose security, prompt, speech or policy}
+mode=${1:?choose security, prompt, speech, policy or appimage}
 base=$(mktemp -d)
 cleanup() {
     for _ in {1..50}; do
@@ -21,9 +21,14 @@ if [[ $mode == policy ]]; then
     CARGO_TARGET_DIR="$base/target" npm run build:linux -- --bundles deb --config "{\"build\":{\"frontendDist\":\"$base/frontend\"}}"
     package="$base/target/release/bundle/deb/$(basename "${2:?supply the original DEB path}")"
 else
-    package=${2:?supply the DEB path}
+    package=${2:?supply the package path}
 fi
-dpkg-deb -x "$package" "$base"
+if [[ $mode == appimage ]]; then
+    package=$(realpath "$package")
+    (cd "$base" && "$package" --appimage-extract >/dev/null)
+else
+    dpkg-deb -x "$package" "$base"
+fi
 export HOME=$base/home XDG_CONFIG_HOME=$base/config XDG_DATA_HOME=$base/data
 export XDG_CACHE_HOME=$base/cache XDG_RUNTIME_DIR=$base/runtime XDG_STATE_HOME=$base/state
 mkdir -m700 "$HOME" "$XDG_CONFIG_HOME" "$XDG_DATA_HOME" "$XDG_CACHE_HOME" "$XDG_RUNTIME_DIR" "$XDG_STATE_HOME"

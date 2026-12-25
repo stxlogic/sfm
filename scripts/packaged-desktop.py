@@ -185,14 +185,23 @@ if __name__ == "__main__":
         orca = sp.Popen(["orca", "--debug", "--debug-file", str(Path.cwd() / "speech.log")])
         time.sleep(15)
     with open("app.log", "wb") as log:
-        app = sp.Popen(["usr/bin/sfm"], stdout=log, stderr=log)
+        launcher = "squashfs-root/AppRun" if mode == "appimage" else "usr/bin/sfm"
+        app = sp.Popen([launcher], stdout=log, stderr=log)
     try:
         window = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(app.pid),
                      "--name", ".+").splitlines()[0]
         run("xdotool", "windowfocus", window)
         time.sleep(5)
         sandbox()
-        if mode == "policy":
+        if mode == "appimage":
+            maps = Path(f"/proc/{app.pid}/maps").read_text()
+            for module in ("libgvfsdbus.so", "libgioremote-volume-monitor.so"):
+                assert f"/squashfs-root/usr/lib/gio/modules/{module}" in maps, module
+            for library in ("libwebkit2gtk-4.1", "libjavascriptcoregtk-4.1"):
+                paths = [line for line in maps.splitlines() if f"/{library}.so" in line]
+                assert paths and all("/squashfs-root/" not in line for line in paths), library
+            print("PASS AppImage system WebKit and bundled GVFS modules")
+        elif mode == "policy":
             results = [name for name in accessible_names(Atspi.get_desktop(0)) if name.startswith("SFM ")]
             assert "SFM PASS app-info window-permission frame popup navigation" in results, results
             print(results)

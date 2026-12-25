@@ -7,7 +7,7 @@
     "tauri": "node scripts/tauri.cjs",
     "dev": "node scripts/tauri.cjs dev",
     "build": "tauri build",
-    "build:linux": "npm run build -- --config src-tauri/tauri.linux.conf.json",
+    "build:linux": "LINUXDEPLOY_EXCLUDED_LIBRARIES='libwebkit2gtk-4.1.so.*;libjavascriptcoregtk-4.1.so.*' npm run build -- --config src-tauri/tauri.linux.conf.json",
     "build:deb": "npm run build:linux -- --bundles deb",
     "build:rpm": "npm run build:linux -- --bundles rpm",
     "build:appimage": "npm run build:linux -- --bundles appimage",
