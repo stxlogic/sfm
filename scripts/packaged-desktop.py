@@ -3,7 +3,9 @@
 import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import json
 import secrets
+import socket
 import subprocess as sp
 import sys
 import threading
@@ -144,6 +146,40 @@ def credentials(prompt):
     print("PASS WebDAV authentication and password-free profile", "GTK" if prompt else "supplied")
 
 
+def stalled_reconnect(listener, settings):
+    # Accept TCP but never send the SSH banner. Navigation must finish while
+    # the silent mount is still pending, before the eight-second deadline.
+    def wait_for_folder(folder):
+        for _ in range(80):
+            session = json.loads(settings.read_text()).get("sfm.session.v1", {})
+            if isinstance(session, str):
+                session = json.loads(session)
+            if session.get("tabs") and session["tabs"][0]["path"] == str(folder):
+                return
+            time.sleep(.05)
+        raise AssertionError(f"Folder did not load: {folder}")
+
+    connection, _ = listener.accept()
+    with connection:
+        started = time.monotonic()
+        wait_for_folder(Path.home())
+        target = Path.home() / "Navigation"
+        key("ctrl+l")
+        key("ctrl+a")
+        run("xdotool", "type", str(target))
+        key("Return")
+        wait_for_folder(target)
+        assert time.monotonic() - started < 7
+        connection.settimeout(.2)
+        try:
+            while connection.recv(1024):
+                pass
+            raise AssertionError("SFTP disconnected before navigation finished")
+        except socket.timeout:
+            pass
+    print("PASS Home and local navigation during pending SFTP automount")
+
+
 def speech():
     folder = Path("src/TestFolder")
     folder.mkdir(parents=True)
@@ -184,6 +220,16 @@ if __name__ == "__main__":
     if mode == "speech":
         orca = sp.Popen(["orca", "--debug", "--debug-file", str(Path.cwd() / "speech.log")])
         time.sleep(15)
+    if mode == "automount":
+        listener = socket.socket()
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        listener.settimeout(10)
+        address = f"sftp://127.0.0.1:{listener.getsockname()[1]}/"
+        settings = Path("config/com.stxlogic.sfm/settings.json")
+        settings.parent.mkdir(parents=True, exist_ok=True)
+        settings.write_text(json.dumps({"sfm.network.profiles": {address: True}}))
+        (Path.home() / "Navigation").mkdir()
     with open("app.log", "wb") as log:
         launcher = "squashfs-root/AppRun" if mode == "appimage" else "usr/bin/sfm"
         app = sp.Popen([launcher], stdout=log, stderr=log)
@@ -191,7 +237,11 @@ if __name__ == "__main__":
         window = run("xdotool", "search", "--sync", "--onlyvisible", "--pid", str(app.pid),
                      "--name", ".+").splitlines()[0]
         run("xdotool", "windowfocus", window)
-        time.sleep(5)
+        if mode == "automount":
+            with listener:
+                stalled_reconnect(listener, settings)
+        else:
+            time.sleep(5)
         sandbox()
         if mode == "appimage":
             maps = Path(f"/proc/{app.pid}/maps").read_text()
@@ -210,7 +260,7 @@ if __name__ == "__main__":
         elif mode in ("security", "prompt"):
             homepage()
             credentials(mode == "prompt")
-        else:
+        elif mode != "automount":
             raise ValueError(mode)
     finally:
         app.terminate()

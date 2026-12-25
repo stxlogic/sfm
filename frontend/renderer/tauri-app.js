@@ -3148,7 +3148,11 @@ function makeFileIcon(entry, workspaceShortcut = false) {
         type = providerVideoTypes.get(extension) || type;
     }
     let icon;
-    if (entry.isDirectory || type.startsWith('image/') || !type || type === 'application/octet-stream') {
+    // Loading the bundled folder SVG can stall WebKitGTK before the native icon arrives.
+    if (entry.isDirectory && nativeConfig && !windowsNetwork()) {
+        icon = document.createElement('i');
+        icon.className = 'bi bi-folder-fill';
+    } else if (entry.isDirectory || type.startsWith('image/') || !type || type === 'application/octet-stream') {
         icon = document.createElement('img');
         icon.src = entry.isDirectory ? 'icons/folder.svg' : type.startsWith('image/') ? 'icons/image-generic.svg' : 'icons/file.png';
         icon.alt = '';

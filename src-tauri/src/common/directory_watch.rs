@@ -40,18 +40,23 @@ pub fn sync(window: &WebviewWindow, paths: Vec<String>, revision: std::sync::Arc
     let app = window.app_handle().clone();
     let label = window.label().to_owned();
     let request = revision.fetch_add(1, Ordering::AcqRel) + 1;
-    let mut paths = Some(paths);
-    post(move || {
-        if request == revision.load(Ordering::Acquire) && app.get_webview_window(&label).is_some() {
-            update(
-                &app,
-                &label,
-                paths.take().unwrap_or_default(),
-                request,
-                &revision,
-            );
-        }
-    });
+    let needs_mounts = paths.iter().any(|path| is_gvfs_path(Path::new(path)));
+    let schedule = move |mounts| {
+        let mut input = Some((paths, mounts));
+        post(move || {
+            if request == revision.load(Ordering::Acquire)
+                && app.get_webview_window(&label).is_some()
+            {
+                let (paths, mounts) = input.take().unwrap();
+                update(&app, &label, paths, mounts, request, &revision);
+            }
+        });
+    };
+    if needs_mounts {
+        let _ = window.run_on_main_thread(move || schedule(super::devices::mount_files()));
+    } else {
+        schedule(Vec::new());
+    }
 }
 
 pub fn clear(label: &str, revision: std::sync::Arc<AtomicU64>) {
@@ -88,18 +93,23 @@ fn is_gvfs_path(path: &Path) -> bool {
         || path.starts_with(glib::home_dir().join(".gvfs"))
 }
 
-fn update(app: &AppHandle, label: &str, paths: Vec<String>, request: u64, revision: &AtomicU64) {
+fn update(
+    app: &AppHandle,
+    label: &str,
+    paths: Vec<String>,
+    files: Vec<super::devices::MountFiles>,
+    request: u64,
+    revision: &AtomicU64,
+) {
     let paths: HashSet<_> = paths.into_iter().collect();
     let mut mounts = Vec::new();
-    if paths.iter().any(|path| is_gvfs_path(Path::new(path))) {
-        for mount in gio::VolumeMonitor::get().mounts() {
-            let root = mount.root();
-            if root.has_uri_scheme("file") {
-                continue;
-            }
-            if let Some(path) = root.path().or_else(|| mount.default_location().path()) {
-                mounts.push((path, root));
-            }
+    for mount in files {
+        let root = mount.root;
+        if root.has_uri_scheme("file") {
+            continue;
+        }
+        if let Some(path) = root.path().or_else(|| mount.default.path()) {
+            mounts.push((path, root));
         }
     }
     MONITORS.with(|state| {

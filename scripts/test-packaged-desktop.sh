@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Linux package acceptance. Each invocation has a fresh display, D-Bus, keyring and HOME.
 set -euo pipefail
-mode=${1:?choose security, prompt, speech, policy or appimage}
+mode=${1:?choose security, prompt, speech, policy, automount or appimage}
 base=$(mktemp -d)
 cleanup() {
     for _ in {1..50}; do

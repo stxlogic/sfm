@@ -982,6 +982,9 @@ test('icon theme changes refresh visible icons and ignore previous theme replies
     await page.goto(`${origin}/renderer/index.html`);
     const folder = page.getByRole('button', { name: 'Folder', exact: true });
     const song = page.getByRole('button', { name: 'Song', exact: true });
+    if (process.platform === 'linux') {
+        await expect(folder.locator('.tauri-entry-icon.bi-folder-fill')).toBeVisible();
+    }
     await folder.click();
     await expect.poll(() => page.evaluate(() => window.iconRequests.length)).toBe(2);
     await page.evaluate(icon => window.iconRequests.find(request => request.type === 'audio/mpeg').resolve(icon), oldIcon);

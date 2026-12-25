@@ -8,7 +8,7 @@ mod workers;
 mod smb;
 
 #[cfg(target_os = "linux")]
-use workers::{delete_worker, trash};
+use workers::{delete_worker, device_worker, trash};
 #[cfg(windows)]
 #[path = "workers/windows_trash.rs"]
 mod trash;
@@ -1482,7 +1482,10 @@ async fn list_devices(window: WebviewWindow) -> Result<Vec<common::devices::Devi
         let (sender, receiver) = std::sync::mpsc::sync_channel(1);
         window
             .run_on_main_thread(move || {
-                let _ = sender.send(common::devices::discover());
+                let snapshot = common::devices::snapshot();
+                device_worker::post(move || {
+                    let _ = sender.send(Ok(common::devices::discover(snapshot)));
+                });
             })
             .map_err(|error| error.to_string())?;
         tauri::async_runtime::spawn_blocking(move || {
@@ -1523,20 +1526,22 @@ async fn device_disk_space(
         let cancellable = {
             let cancellable = gio::Cancellable::new();
             let worker_cancel = cancellable.clone();
-            window
-                .run_on_main_thread(move || match devices::filesystem_uri(&path, is_home) {
-                    Ok(uri) => {
-                        tauri::async_runtime::spawn_blocking(move || {
-                            let result = devices::disk_space(&uri, &worker_cancel);
-                            drop(permit);
-                            let _ = sender.send(result);
-                        });
-                    }
-                    Err(error) => {
-                        let _ = sender.send(Err(error));
-                    }
-                })
-                .map_err(|error| error.to_string())?;
+            let local = is_home || path == "/";
+            let probe = move |mounts: Vec<devices::MountFiles>| {
+                // Keep slow capacity queries independent of each other and the device loop.
+                tauri::async_runtime::spawn_blocking(move || {
+                    let result = devices::filesystem_uri(&path, is_home, &mounts)
+                        .and_then(|uri| devices::disk_space(&uri, &worker_cancel));
+                    drop(permit);
+                    let _ = sender.send(result);
+                });
+            };
+            if local {
+                probe(Vec::new());
+            } else {
+                window.run_on_main_thread(move || probe(devices::mount_files()))
+                    .map_err(|error| error.to_string())?;
+            }
             cancellable
         };
 
@@ -1573,26 +1578,12 @@ async fn run_device_operation<T: Send + 'static>(
         ) + Send
         + 'static,
 ) -> Result<T, String> {
-    use common::operation_queue::OperationQueue;
-    static OPERATIONS: std::sync::OnceLock<OperationQueue> = std::sync::OnceLock::new();
-    let permit = OPERATIONS
-        .get_or_init(OperationQueue::default)
-        .try_start()
-        .map_err(|_| "Another device operation is in progress.".to_owned())?;
-    let (sender, mut receiver) = tauri::async_runtime::channel(1);
-    let app_window = window.clone();
-    window
-        .run_on_main_thread(move || match app_window.gtk_window() {
-            Ok(parent) => operation(parent, sender, permit),
-            Err(error) => {
-                let _ = sender.try_send(Err(error.to_string()));
-            }
-        })
-        .map_err(|error| error.to_string())?;
-    receiver
-        .recv()
-        .await
-        .ok_or_else(|| "The device operation did not finish.".to_owned())?
+    device_worker::run(move |sender, permit| {
+        device_worker::with_parent(window, sender, move |parent, sender| {
+            operation(parent, sender, permit)
+        });
+    })
+    .await
 }
 
 #[tauri::command]
@@ -1709,8 +1700,13 @@ async fn format_device(window: WebviewWindow, id: String) -> Result<(), String> 
     validate_device_id(&id)?;
     #[cfg(target_os = "linux")]
     {
-        run_device_operation(window, move |_, sender, _permit| {
-            let _ = sender.try_send(common::devices::open_device_formatter(&id));
+        run_device_operation(window, move |_, sender, permit| {
+            let candidate = common::devices::formatter_candidate(&id);
+            device_worker::post(move || {
+                let result = candidate.and_then(common::devices::open_device_formatter);
+                drop(permit);
+                let _ = sender.try_send(result);
+            });
         })
         .await
     }
@@ -2060,87 +2056,7 @@ async fn connect_network(
     }
     #[cfg(target_os = "linux")]
     {
-        use gio::prelude::*;
-        let reconnect = reconnect.unwrap_or(false);
-        let is_smb = uri.scheme() == "smb";
-        let username = if is_smb {
-            percent_encoding::percent_decode_str(uri.username())
-                .decode_utf8().map_err(|_| "Invalid SMB username.")?.into_owned()
-        } else {
-            String::new()
-        };
-        run_device_operation(window, move |parent, sender, permit| {
-            let file = gio::File::for_uri(uri.as_str());
-            let auth = std::rc::Rc::new(std::cell::Cell::new(smb::Auth::Initial));
-            let operation = if reconnect {
-                None
-            } else if is_smb {
-                let password = password.filter(|value| !value.is_empty());
-                let operation = if password.is_some() {
-                    gio::MountOperation::new()
-                } else {
-                    gtk::MountOperation::new(Some(&parent)).upcast()
-                };
-                smb::configure(&operation, &username, password, auth.clone());
-                Some(operation)
-            } else if let Some(password) = password.filter(|value| !value.is_empty()) {
-                let operation = gio::MountOperation::new();
-                let password = std::cell::Cell::new(Some(password));
-                operation.connect_ask_password(move |operation, _, user, domain, flags| {
-                    if let Some(password) = password.take().filter(|_| {
-                        flags.contains(gio::AskPasswordFlags::NEED_PASSWORD)
-                            && (!flags.contains(gio::AskPasswordFlags::NEED_USERNAME) || !user.is_empty())
-                    }) {
-                        operation.set_username(Some(user));
-                        operation.set_domain(Some(domain));
-                        operation.set_password(Some(&password));
-                        operation.set_password_save(gio::PasswordSave::Never);
-                        operation.reply(gio::MountOperationResult::Handled);
-                    } else {
-                        operation.reply(gio::MountOperationResult::Aborted);
-                    }
-                });
-                Some(operation)
-            } else {
-                Some(gtk::MountOperation::new(Some(&parent)).upcast())
-            };
-            let cancellable = gio::Cancellable::new();
-            let deadline = cancellable.clone();
-            let timeout = gtk::glib::timeout_add_local_once(
-                std::time::Duration::from_secs(if reconnect { 8 } else { 60 }),
-                move || deadline.cancel(),
-            );
-            let target = file.clone();
-            let cancel_mount = cancellable.clone();
-            file.mount_enclosing_volume(
-                gio::MountMountFlags::NONE,
-                operation.as_ref(),
-                Some(&cancel_mount),
-                move |result| {
-                    if !cancellable.is_cancelled() {
-                        timeout.remove();
-                    }
-                    let result = result.or_else(|error| {
-                        if error.matches(gio::IOErrorEnum::AlreadyMounted) {
-                            Ok(())
-                        } else {
-                            Err(error)
-                        }
-                    }).map(|()| Some(target.path()
-                        .and_then(|path| path.into_os_string().into_string().ok())
-                        .unwrap_or_else(|| target.uri().to_string())))
-                        .map_err(|error| if cancellable.is_cancelled() {
-                            "Connection timed out.".to_owned()
-                        } else if is_smb {
-                            smb::message(auth.get(), &error)
-                        } else {
-                            error.message().to_string()
-                        });
-                    drop(permit);
-                    let _ = sender.try_send(result);
-                },
-            );
-        }).await
+        device_worker::connect(window, uri, reconnect.unwrap_or(false), password).await
     }
     #[cfg(windows)]
     {
@@ -2169,11 +2085,13 @@ async fn resolve_mounted_location(
     #[cfg(target_os = "linux")]
     {
         use gio::prelude::FileExt;
-        static RESOLVER: Mutex<()> = Mutex::new(());
-        tauri::async_runtime::spawn_blocking(move || {
-            let _permit = RESOLVER
-                .try_lock()
-                .map_err(|_| "Another network location is being resolved.".to_owned())?;
+        static RESOLVER: std::sync::LazyLock<common::operation_queue::OperationQueue> =
+            std::sync::LazyLock::new(Default::default);
+        let permit = RESOLVER
+            .try_start()
+            .map_err(|_| "Another network location is being resolved.".to_owned())?;
+        device_worker::resolve(move || {
+            let _permit = permit;
             let file = gio::File::for_uri(uri.as_str());
             let path = file
                 .path()
@@ -2186,8 +2104,7 @@ async fn resolve_mounted_location(
                 None => Ok(uri.to_string()),
             }
         })
-        .await
-        .map_err(|error| error.to_string())?
+        .await?
     }
     #[cfg(windows)]
     {
