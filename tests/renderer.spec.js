@@ -4681,7 +4681,19 @@ test('packaged security policy allows loading and selecting manifest themes', as
     }
 });
 
-test('theme backgrounds leave window corners transparent until maximized', async ({ page }) => {
+test('Windows outer corners stay square after maximizing and restoring', async ({ page }) => {
+    await windowsPropertyFixture(page);
+    for (const maximized of [false, true, false]) {
+        await page.evaluate(value => document.documentElement.classList.toggle('window-maximized', value), maximized);
+        for (const selector of ['body', '.titlebar', 'body > .container']) {
+            await expect(page.locator(selector)).toHaveCSS('border-radius', '0px');
+        }
+    }
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('border-radius', '0px 0px 8px 8px');
+});
+
+test('Linux theme backgrounds leave window corners transparent until maximized', async ({ page }) => {
+    await page.addInitScript(() => Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' }));
     await statusFixture(page);
     await expect(page.locator('.tauri-entry')).toHaveCount(3);
     const corners = async () => {

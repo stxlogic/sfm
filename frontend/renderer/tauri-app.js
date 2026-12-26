@@ -5205,6 +5205,7 @@ async function submitDelete(event) {
 let draggingOutsideApp = false;
 
 async function start() {
+    if (navigator.platform.startsWith('Win')) document.documentElement.style.setProperty('--window-radius', '0px');
     try {
         if (nativeConfig) {
             void watchSystemTheme().catch(() => {});
