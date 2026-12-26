@@ -43,7 +43,8 @@
                         <div class="menu-dropdown-item" data-action="paste" data-requires="clipboard">Paste<span class="menu-shortcut">Ctrl+V</span></div>
                         <hr />
                         <div class="menu-dropdown-item" data-action="rename" data-requires="single">Rename<span class="menu-shortcut">F2</span></div>
-                        <div class="menu-dropdown-item" data-action="delete" data-requires="selection">Delete<span class="menu-shortcut">Del</span></div>
+                        <div class="menu-dropdown-item" role="button" tabindex="0" data-action="trash" hidden>Move to Trash<span class="menu-shortcut">Del</span></div>
+                        <div class="menu-dropdown-item" role="button" tabindex="0" data-action="delete">Delete Permanently<span class="menu-shortcut">Shift+Del</span></div>
                         <hr />
                         <div class="menu-dropdown-item" data-action="select-all">Select All<span class="menu-shortcut">Ctrl+A</span></div>
                         <div class="menu-dropdown-item disabled" role="button" tabindex="0" aria-disabled="true" data-action="find">Find<span class="menu-shortcut">Ctrl+F</span></div>
@@ -170,7 +171,7 @@
                     <button class="toolbar-btn tauri-paste" type="button" title="Paste" aria-label="Paste" disabled><i class="bi bi-clipboard-check" aria-hidden="true"></i></button>
                     <span class="toolbar-sep" aria-hidden="true"></span>
                     <button class="toolbar-btn tauri-rename" type="button" title="Rename" aria-label="Rename" disabled><i class="bi bi-pencil" aria-hidden="true"></i></button>
-                    <button class="toolbar-btn tauri-delete" type="button" title="Delete" aria-label="Delete" disabled><i class="bi bi-trash" aria-hidden="true"></i></button>
+                    <button class="toolbar-btn tauri-trash" type="button" title="Move to Trash" aria-label="Move to Trash" disabled><i class="bi bi-trash" aria-hidden="true"></i></button>
                     <span class="toolbar-sep" aria-hidden="true"></span>
                     <button class="toolbar-btn tauri-compress" type="button" title="Compress to Zip" aria-label="Compress" disabled><i class="bi bi-file-earmark-zip" aria-hidden="true"></i></button>
                     <button class="toolbar-btn tauri-extract" type="button" title="Extract archive" aria-label="Extract" disabled><i class="bi bi-box-arrow-in-down" aria-hidden="true"></i></button>
@@ -381,12 +382,11 @@
         </dialog>
         <dialog class="tauri-delete-dialog" aria-labelledby="tauri-delete-title" aria-describedby="tauri-delete-description">
             <form class="tauri-delete-form">
-                <h2 id="tauri-delete-title">Delete items?</h2>
+                <h2 id="tauri-delete-title">Delete permanently?</h2>
                 <p id="tauri-delete-description"></p>
                 <div class="tauri-delete-actions">
                     <button class="tauri-delete-cancel" type="button">Cancel</button>
                     <button class="tauri-delete-confirm" type="button">Delete Permanently</button>
-                    <button class="tauri-trash" type="button" hidden>Move to Trash</button>
                 </div>
             </form>
         </dialog>
@@ -429,6 +429,9 @@
                             <tr><td><kbd>Ctrl+X</kbd></td><td>Cut selection</td></tr>
                             <tr><td><kbd>Ctrl+C</kbd></td><td>Copy selection</td></tr>
                             <tr><td><kbd>Ctrl+V</kbd></td><td>Paste</td></tr>
+                            <tr><td><kbd>Delete</kbd></td><td>Move to Trash or Recycle Bin</td></tr>
+                            <tr><td><kbd>Ctrl+Z</kbd></td><td>Undo the last move to Trash or Recycle Bin</td></tr>
+                            <tr><td><kbd>Shift+Delete</kbd></td><td>Delete permanently with confirmation</td></tr>
                             <tr><td><kbd>F2</kbd></td><td>Rename selection</td></tr>
                             <tr><td><kbd>Ctrl+B</kbd></td><td>Collapse or expand sidebar</td></tr>
                             <tr><td><kbd>F5</kbd> / <kbd>Ctrl+R</kbd></td><td>Refresh folder</td></tr>

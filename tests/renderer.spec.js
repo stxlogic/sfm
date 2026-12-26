@@ -299,7 +299,7 @@ test('move updates both open folders without relisting either one', async ({ pag
 test('Move to Trash and Undo restore the listing without permanent deletion', async ({ page }) => {
     await page.addInitScript(() => {
         Object.defineProperty(navigator, 'platform', { value: 'Linux x86_64' });
-        const entry = { name: 'Alpha', path: '/home/test/Alpha', size: 2 };
+        const entry = { name: 'Alpha', path: '/home/test/Alpha', isDirectory: true };
         window.trashCalls = [];
         window.__TAURI__ = { core: { invoke: async (command, args = {}) => {
             if (command === 'home_directory') return '/home/test';
@@ -318,24 +318,30 @@ test('Move to Trash and Undo restore the listing without permanent deletion', as
     });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     const alpha = page.locator('.tauri-entry-name').filter({ hasText: 'Alpha' });
-    await alpha.click();
+    await alpha.click({ button: 'right' });
+    await page.keyboard.press('Escape');
     await page.keyboard.press('Delete');
-    const trash = page.getByRole('button', { name: 'Move to Trash', exact: true });
-    await trash.click();
+    await expect(page.locator('.tauri-delete-dialog')).toBeHidden();
     await expect(page.locator('.footer .msg')).toContainText('Trash unavailable');
     await expect(alpha).toBeVisible();
-    await page.keyboard.press('Delete');
-    await trash.click();
+    await alpha.click({ button: 'right' });
+    const actions = page.getByRole('menuitem').filter({ hasText: /^(Move to Trash|Delete Permanently)$/ });
+    await expect(actions).toHaveText(['Move to Trash', 'Delete Permanently']);
+    await actions.last().click();
+    await expect(page.getByRole('dialog')).toContainText('Permanently delete "Alpha"?');
+    await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await alpha.click({ button: 'right' });
+    await actions.first().click();
     await expect(alpha).toHaveCount(0);
     await page.keyboard.press('Control+z');
     await expect(alpha).toBeVisible();
     expect(await page.evaluate(() => window.trashCalls)).toEqual([['/home/test/Alpha'], ['/home/test/Alpha'], []]);
 });
 
-async function windowsPropertyFixture(page) {
-    await page.addInitScript(() => {
+async function windowsPropertyFixture(page, isSymlink = false) {
+    await page.addInitScript(isSymlink => {
         Object.defineProperty(navigator, 'platform', { value: 'Win32' });
-        const entry = { name: 'Alpha', path: 'C:\\Alpha', size: 2 };
+        const entry = { name: 'Alpha', path: 'C:\\Alpha', size: 2, isSymlink };
         window.operations = [];
         window.__TAURI__ = { core: { invoke: async (command, args) => {
             if (command === 'home_directory' || command === 'filesystem_root') return 'C:\\';
@@ -357,14 +363,28 @@ async function windowsPropertyFixture(page) {
             }
             return null;
         } } };
-    });
+    }, isSymlink);
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     await page.locator('.tauri-entry').click();
 }
 
+test('Delete never falls back to permanent deletion when Recycle Bin is unavailable', async ({ page }) => {
+    await windowsPropertyFixture(page, true);
+    await expect(page.locator('.tauri-trash')).toBeDisabled();
+    await page.keyboard.press('Delete');
+    await expect(page.locator('.tauri-delete-dialog')).toBeHidden();
+    await page.locator('.tauri-entry').click({ button: 'right' });
+    await expect(page.getByRole('menuitem', { name: 'Move to Recycle Bin' })).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await page.locator('.menu-item').filter({ hasText: /^Edit/ }).click();
+    await expect(page.locator('[data-action="trash"]')).toBeHidden();
+    await page.locator('[data-action="delete"]').press('Enter');
+    await expect(page.getByRole('dialog', { name: 'Delete permanently?' })).toBeVisible();
+    expect(await page.evaluate(() => window.operations)).toEqual([]);
+});
+
 test('Windows Recycle Bin and Undo restore a drive-root card without permanent deletion', async ({ page }) => {
     await windowsPropertyFixture(page);
-    await page.keyboard.press('Delete');
     await page.getByRole('button', { name: 'Move to Recycle Bin', exact: true }).click();
     await expect(page.locator('.tauri-entry')).toHaveCount(0);
     await page.keyboard.press('Control+z');
@@ -415,14 +435,16 @@ test('delete requires confirmation and removes completed cards in place', async 
     const filter = page.getByRole('textbox', { name: 'Filter files' });
     await filter.fill('a');
     await page.locator('.tauri-entry').filter({ hasText: 'Alpha' }).click();
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
-    await page.keyboard.press('Delete');
-    const dialog = page.getByRole('dialog', { name: 'Delete items?' });
+    await expect(page.locator('.tauri-trash')).toBeEnabled();
+    await page.keyboard.press('Shift+Delete');
+    const dialog = page.getByRole('dialog', { name: 'Delete permanently?' });
     await expect(dialog).toContainText('"Alpha"');
+    await expect(dialog.getByRole('button', { name: 'Cancel' })).toBeFocused();
+    await expect(dialog.getByRole('button')).toHaveCount(2);
     await dialog.getByRole('button', { name: 'Cancel' }).click();
     expect(await page.evaluate(() => window.deleteCalls)).toEqual([]);
     await page.evaluate(() => { window.retainedCard = document.querySelector('.tauri-entry[data-path="/home/test/Beta"]'); });
-    await page.getByRole('button', { name: 'Delete', exact: true }).click();
+    await page.keyboard.press('Shift+Delete');
     await dialog.getByRole('button', { name: 'Delete Permanently', exact: true }).click();
     await expect(page.locator('.tauri-entry-name')).toHaveText('Beta');
     expect(await page.evaluate(() => window.retainedCard === document.querySelector('.tauri-entry[data-path="/home/test/Beta"]'))).toBe(true);
@@ -460,9 +482,9 @@ for (const outcome of ['cancellation', 'partial failure', 'partial failure with 
         await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
         await expect(page.locator('.tauri-entry')).toHaveCount(2);
         await page.keyboard.press('Control+a');
-        await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
-        await page.getByRole('button', { name: 'Delete', exact: true }).click();
-        await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+        await expect(page.locator('.tauri-trash')).toBeEnabled();
+        await page.keyboard.press('Shift+Delete');
+        await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
         await expect(page.locator('.progress_status')).toHaveText('Deleting: 1 of 2');
         const filter = page.getByRole('textbox', { name: 'Filter files' });
         const changedFocus = outcome.endsWith('filter focused');
@@ -517,13 +539,13 @@ test('early cancellation failure keeps delete active and allows retry', async ({
     });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     await page.locator('.tauri-entry').click();
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
-    await page.getByRole('button', { name: 'Delete', exact: true }).click();
-    await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+    await expect(page.locator('.tauri-trash')).toBeEnabled();
+    await page.keyboard.press('Shift+Delete');
+    await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
     await page.locator('.progress_cancel').click();
     await page.evaluate(() => window.resolveDelete());
     await expect(page.locator('.progress_status')).toHaveText('Could not cancel: Temporary IPC failure');
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
+    await expect(page.locator('.tauri-trash')).toBeDisabled();
     await expect(page.locator('.progress_cancel')).toBeEnabled();
     await page.locator('.progress_cancel').click();
     await expect(page.locator('.progress')).toBeHidden();
@@ -550,9 +572,9 @@ test('delete completion does not change a newer navigation', async ({ page }) =>
     });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     await page.locator('.tauri-entry').click();
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeEnabled();
-    await page.getByRole('button', { name: 'Delete', exact: true }).click();
-    await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+    await expect(page.locator('.tauri-trash')).toBeEnabled();
+    await page.keyboard.press('Shift+Delete');
+    await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
     await page.keyboard.press('Control+l');
     await page.locator('.location').fill('/new');
     await page.locator('.location').press('Enter');
@@ -1281,8 +1303,8 @@ test('Recent and Dashboard mutate selected entries by their real paths', async (
     await same.first().click({ button: 'right' });
     await page.keyboard.press('Escape');
     await same.nth(1).click({ modifiers: ['Control'] });
-    await page.keyboard.press('Delete');
-    const dialog = page.getByRole('dialog', { name: 'Delete items?' });
+    await page.keyboard.press('Shift+Delete');
+    const dialog = page.getByRole('dialog', { name: 'Delete permanently?' });
     await expect(dialog).toContainText('2 selected items');
     await dialog.getByRole('button', { name: 'Delete Permanently', exact: true }).click();
     await expect(same).toHaveCount(0);
@@ -3246,6 +3268,7 @@ test('sidebar minibar keeps its icons navigable and restores the full sidebar', 
     const iconLeft = icon => icon.evaluate(element => element.getBoundingClientRect().left);
 
     await expect(firstRow).toHaveAccessibleName('Home');
+    await expect(sidebar).toHaveCSS('border-radius', '0px 0px 8px 8px');
     await expect(label).toBeVisible();
     const homeIconLeft = await iconLeft(homeIcon);
     const rootIconLeft = await iconLeft(rootIcon);
@@ -3253,6 +3276,7 @@ test('sidebar minibar keeps its icons navigable and restores the full sidebar', 
     await handle.focus();
     await page.keyboard.press('Control+b');
     await expect(firstRow).toHaveAccessibleName('Home');
+    await expect(sidebar).toHaveCSS('border-radius', '0px 0px 8px 8px');
     await expect(firstRow).toBeFocused();
     await expect(sidebar).toHaveCSS('width', '56px');
     await expect(handle).toBeHidden();
@@ -3718,8 +3742,8 @@ for (const operation of ['copy', 'delete']) {
             await page.keyboard.press('Control+c');
             await page.keyboard.press('Control+v');
         } else {
-            await page.getByRole('button', { name: 'Delete', exact: true }).click();
-            await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+            await page.keyboard.press('Shift+Delete');
+            await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
         }
         await page.keyboard.press('Control+l');
         await page.locator('.location').fill('/empty');
@@ -3785,14 +3809,14 @@ test('loading and unreadable listing states expose live status and busy state', 
     await page.locator('.location').press('Enter');
     await page.getByRole('button', { name: 'Read me', exact: true }).click();
     await expect(page.getByRole('button', { name: 'New Folder', exact: true })).toBeDisabled();
-    await expect(page.getByRole('button', { name: 'Delete', exact: true })).toBeDisabled();
+    await expect(page.locator('.tauri-trash')).toBeDisabled();
 });
 
 test('overlapping actions are blocked while independent copy, move and delete run together', async ({ page }) => {
     await statusFixture(page, true);
     const paste = page.getByRole('button', { name: 'Paste', exact: true });
     const cut = page.getByRole('button', { name: 'Cut', exact: true });
-    const remove = page.getByRole('button', { name: 'Delete', exact: true });
+    const remove = page.locator('.tauri-trash');
     const copy = page.getByRole('button', { name: 'Copy', exact: true });
     const location = page.getByRole('combobox', { name: 'Location' });
     const open = async path => {
@@ -3825,8 +3849,8 @@ test('overlapping actions are blocked while independent copy, move and delete ru
     await open('/delete-source');
     await page.locator('.tauri-entry[data-path="/delete-source/Alpha"]').click();
     await expect(remove).toBeEnabled();
-    await remove.click();
-    await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+    await page.keyboard.press('Shift+Delete');
+    await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
     const third = page.getByRole('group', { name: 'Delete from /delete-source', exact: true });
     await expect(third).toBeVisible();
     await expect(first).toBeVisible();
@@ -3861,13 +3885,13 @@ test('Delete remains available for a sibling in the Copy destination', async ({ 
     const copying = page.getByRole('group', { name: 'Copy to /mnt/share', exact: true });
     await expect(copying).toBeVisible();
 
-    const remove = page.getByRole('button', { name: 'Delete', exact: true });
+    const remove = page.locator('.tauri-trash');
     await page.locator('.tauri-entry[data-path="/mnt/share/Alpha"]').click();
     await expect(remove).toBeDisabled();
     await page.locator('.tauri-entry[data-path="/mnt/share/Beta"]').click();
     await expect(remove).toBeEnabled();
-    await remove.click();
-    await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+    await page.keyboard.press('Shift+Delete');
+    await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
     await expect(page.getByRole('group', { name: 'Delete from /mnt/share', exact: true })).toBeVisible();
     await page.evaluate(() => window.operationChannels[1].onmessage({ phase: 'finished', result: {
         completed: ['Beta'], failures: [], cancelled: false, removed: 1, total: 1
@@ -4657,6 +4681,32 @@ test('packaged security policy allows loading and selecting manifest themes', as
     }
 });
 
+test('theme backgrounds leave window corners transparent until maximized', async ({ page }) => {
+    await statusFixture(page);
+    await expect(page.locator('.tauri-entry')).toHaveCount(3);
+    const corners = async () => {
+        const png = await page.screenshot({ omitBackground: true });
+        return page.evaluate(async data => {
+            const image = await createImageBitmap(new Blob([new Uint8Array(data)], { type: 'image/png' }));
+            const canvas = document.createElement('canvas');
+            canvas.width = image.width;
+            canvas.height = image.height;
+            const ctx = canvas.getContext('2d');
+            ctx.drawImage(image, 0, 0);
+            const alpha = (x, y) => ctx.getImageData(x, y, 1, 1).data[3];
+            return [alpha(0, 0), alpha(image.width - 1, 0), alpha(0, image.height - 1),
+                alpha(image.width - 1, image.height - 1)];
+        }, [...png]);
+    };
+    for (const theme of require('../frontend/renderer/styles/themes.json')) {
+        await page.addStyleTag({ path: path.join(__dirname, '../frontend/renderer', theme.path) });
+        await page.evaluate(id => document.documentElement.dataset.theme = id, theme.id);
+        expect(await corners(), theme.name).toEqual([0, 0, 0, 0]);
+    }
+    await page.evaluate(() => document.documentElement.classList.add('window-maximized'));
+    expect(await corners()).toEqual([255, 255, 255, 255]);
+});
+
 test('system theme follows media changes and explicit palettes keep their chosen colors', async ({ page }) => {
     await page.emulateMedia({ colorScheme: 'dark' });
     await statusFixture(page);
@@ -5225,8 +5275,8 @@ test('large lists mount a bounded range and preserve selection, previews and tab
     await expect(inlineName).toHaveValue('File 1000');
     await inlineName.press('Escape');
     await expect(last).toBeFocused();
-    await page.keyboard.press('Delete');
-    await page.getByRole('dialog', { name: 'Delete items?' }).getByRole('button', { name: 'Delete' }).click();
+    await page.keyboard.press('Shift+Delete');
+    await page.getByRole('dialog', { name: 'Delete permanently?' }).getByRole('button', { name: 'Delete' }).click();
     await expect(page.locator('.footer .msg')).toHaveText('Deleted 1 item.');
     await expect(last).toHaveCount(0);
     await expect(beforeLast).toBeVisible();
@@ -5923,7 +5973,7 @@ test('Help shortcut reference traps focus, blocks file shortcuts and restores th
     const before = await page.locator('.tauri-tab').count();
     await page.keyboard.press('Control+t');
     await page.keyboard.press('Control+a');
-    await page.keyboard.press('Delete');
+    await page.keyboard.press('Shift+Delete');
     await page.keyboard.press('F5');
     await expect(page.locator('.tauri-tab')).toHaveCount(before);
     await expect(page.locator('.highlight_select')).toHaveCount(0);
@@ -6285,7 +6335,7 @@ test('archive actions select formats, preserve unrelated actions, and patch the 
     await formats.getByRole('menuitem', { name: 'tar.gz' }).click();
     await expect.poll(() => page.evaluate(() => window.archiveCalls.at(-1).mode)).toBe('compress-tar-gz');
     await entry('report.txt').click();
-    await expect(page.getByRole('button', { name: 'Delete', exact: true }).filter({ visible: true })).toBeEnabled();
+    await expect(page.locator('.tauri-trash').filter({ visible: true })).toBeEnabled();
     await page.evaluate(() => window.finishArchive());
     await expect(entry('notes.tar.gz')).toHaveCount(1);
     await chooseToolbarViewOption(page, 'Group By', 'Date Modified');

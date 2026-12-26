@@ -49,7 +49,8 @@ const newFolderButton = document.querySelector('.tauri-new-folder');
 const renameButton = document.querySelector('.tauri-rename');
 const renameTemplate = document.querySelector('#tauri-inline-rename-template');
 let renameEditorId = 0;
-const deleteButton = document.querySelector('.tauri-delete');
+const deleteMenu = document.querySelector('[data-action="delete"]');
+const trashMenu = document.querySelector('[data-action="trash"]');
 const deleteDialog = document.querySelector('.tauri-delete-dialog');
 const deleteForm = document.querySelector('.tauri-delete-form');
 const deleteDescription = document.querySelector('#tauri-delete-description');
@@ -1086,7 +1087,15 @@ function updateActionButtons() {
     const canDelete = canMutateSelection && !tab?.search && !!selectedEntries?.length
         && !operationConflicts(operationPaths(selectedEntries, 'delete'));
     renameButton.disabled = !canDelete;
-    deleteButton.disabled = !deleteSupported || !canDelete;
+    const deleteDisabled = !deleteSupported || !canDelete || trashBusy;
+    deleteMenu.classList.toggle('disabled', deleteDisabled);
+    deleteMenu.setAttribute('aria-disabled', String(deleteDisabled));
+    trashMenu.hidden = !!selectedEntries?.length && (windowsNetwork()
+        ? selectedEntries.some(entry => !/^[A-Za-z]:[\\/]/.test(entry.path) || entry.isSymlink)
+        : !navigator.platform.startsWith('Linux') || selectedEntries.some(entry => !entry.path.startsWith('/')));
+    trashButton.disabled = deleteDisabled || trashMenu.hidden;
+    trashMenu.classList.toggle('disabled', trashButton.disabled);
+    trashMenu.setAttribute('aria-disabled', String(trashButton.disabled));
     const canTransferSelection = copySupported && Boolean(selectedEntries?.length);
     copyButton.disabled = !canTransferSelection;
     cutButton.disabled = !canTransferSelection || !deleteSupported || !canDelete;
@@ -2768,7 +2777,8 @@ function renderFileMenu() {
             archiveActions.compress.button.disabled ? ['Compress'] : flyoutLink('Compress'),
             ...(isArchiveEntry(entry) ? [['Extract', !archiveActions.extract.button.disabled && (() => archiveSelected('extract'))]] : []),
             null,
-            ['Delete Permanently', !deleteButton.disabled && requestDelete],
+            ...(!trashMenu.hidden ? [[trashButton.title, !trashButton.disabled && moveToTrash]] : []),
+            ['Delete Permanently', !deleteMenu.classList.contains('disabled') && requestDelete],
             ...(entry.isDirectory ? [
                 null, ['Open in Terminal', localEntry && !entry.isLossy && canActivateEntry(tab) && (() => void openFolderTool(tab, entry.path))],
                 ...diskUsageItems(entry.path, localEntry && !entry.isLossy && canActivateEntry(tab), true)
@@ -5004,18 +5014,23 @@ const undoTrash = document.querySelector('[data-action="undo-trash"]');
 const trashButton = document.querySelector('.tauri-trash');
 const trashName = navigator.platform.startsWith('Win') ? 'Recycle Bin' : 'Trash';
 if (trashName === 'Recycle Bin') {
-    trashButton.textContent = 'Move to Recycle Bin';
+    trashMenu.firstChild.textContent = 'Move to Recycle Bin';
+    trashButton.title = 'Move to Recycle Bin';
+    trashButton.setAttribute('aria-label', trashButton.title);
     undoTrash.firstChild.textContent = 'Undo Move to Recycle Bin';
 }
 let trashBusy = false;
 
-async function runTrash(undo) {
+function moveToTrash() {
+    if (trashButton.disabled || deleteDialog.open) return;
+    const entries = selectedSafeEntries(activeTab());
+    if (entries?.length) void runTrash(false, entries.map(entry => entry.path));
+}
+
+async function runTrash(undo, paths = []) {
     if (trashBusy || (undo && undoTrash.hidden)) return;
-    const selection = deleteConfirmation;
-    if (!undo && (!selection || !ownsRequest(selection.tab, selection.path, selection.requestId))) return;
-    const paths = undo ? [] : selection.entries.map(entry => entry.path);
-    if (!undo) deleteDialog.close();
     trashBusy = true;
+    updateActionButtons();
     showMessage(undo ? `Restoring from ${trashName}…` : `Moving to ${trashName}…`);
     try {
         const { completed, errors, canUndo } = await invoke('trash_action', { paths, undo });
@@ -5056,15 +5071,10 @@ async function runTrash(undo) {
 function requestDelete() {
     const tab = activeTab();
     const entries = tab && selectedSafeEntries(tab);
-    if (deleteButton.disabled || !entries?.length || deleteDialog.open) return;
+    if (deleteMenu.classList.contains('disabled') || !entries?.length || deleteDialog.open) return;
     deleteConfirmation = { tab, path: tab.path, requestId: tab.requestId, entries: [...entries], returnFocus: document.activeElement };
-    trashButton.hidden = windowsNetwork()
-        ? entries.some(entry => !/^[A-Za-z]:[\\/]/.test(entry.path) || entry.isSymlink)
-        : !navigator.platform.startsWith('Linux') || entries.some(entry => !entry.path.startsWith('/'));
     const target = entries.length === 1 ? `"${entries[0].name}"` : `${entries.length} selected items`;
-    deleteDescription.textContent = trashButton.hidden
-        ? `Permanently delete ${target}? This cannot be undone.`
-        : `Move ${target} to ${trashName}? Permanent deletion cannot be undone.`;
+    deleteDescription.textContent = `Permanently delete ${target}? This cannot be undone.`;
     deleteDialog.showModal();
     document.querySelector('.tauri-delete-cancel').focus();
 }
@@ -5265,7 +5275,7 @@ async function start() {
             deleteSupported = supported === true;
             updateActionButtons();
         }).catch(error => {
-            deleteButton.title = `Delete unavailable: ${error?.message || String(error)}`;
+            deleteMenu.title = `Delete unavailable: ${error?.message || String(error)}`;
         });
         invoke('zip_compression_supported').then(supported => {
             zipCompressionSupported = supported === true;
@@ -5500,9 +5510,11 @@ document.addEventListener('keydown', async event => {
         const item = workspaceItems[Number(shortcut?.dataset.workspaceIndex)];
         if (item) renameWorkspace(item, shortcut);
         else renameSelected();
-    } else if (!editable && event.key === 'Delete') {
+    } else if (!editable && !event.ctrlKey && !event.metaKey && !event.altKey && event.key === 'Delete') {
         event.preventDefault();
-        requestDelete();
+        if (event.repeat) return;
+        if (event.shiftKey) requestDelete();
+        else moveToTrash();
     } else if (!editable && event.ctrlKey && !event.shiftKey && !event.altKey && event.key.toLowerCase() === 'z' && !undoTrash.hidden) {
         event.preventDefault();
         if (!event.repeat) void runTrash(true);
@@ -5824,7 +5836,6 @@ document.addEventListener('pointerdown', event => {
 window.addEventListener('resize', () => closeToolbarViewMenu(true));
 newFolderButton.addEventListener('click', createFolder);
 renameButton.addEventListener('click', renameSelected);
-deleteButton.addEventListener('click', requestDelete);
 cutButton.addEventListener('click', () => { if (!cutButton.disabled) copySelected('move'); });
 copyButton.addEventListener('click', () => copySelected());
 pasteButton.addEventListener('click', pasteCopied);
@@ -5868,14 +5879,23 @@ conflictDialog.addEventListener('close', () => {
 });
 deleteForm.addEventListener('submit', event => event.preventDefault());
 document.querySelector('.tauri-delete-confirm').addEventListener('click', submitDelete);
-trashButton.addEventListener('click', () => runTrash(false));
-undoTrash.addEventListener('click', () => runTrash(true));
-undoTrash.addEventListener('keydown', event => {
-    if (event.key === 'Enter' || event.key === ' ') {
-        event.preventDefault();
-        undoTrash.click();
-    }
-});
+trashButton.addEventListener('click', moveToTrash);
+for (const [item, action] of [[undoTrash, () => runTrash(true)], [trashMenu, moveToTrash], [deleteMenu, requestDelete]]) {
+    item.addEventListener('click', event => {
+        event.stopPropagation();
+        if (item.classList.contains('disabled')) return;
+        const menu = item.closest('.menu-item');
+        menu.classList.remove('open');
+        menu.focus();
+        action();
+    });
+    item.addEventListener('keydown', event => {
+        if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            item.click();
+        }
+    });
+}
 document.querySelector('.tauri-delete-cancel').addEventListener('click', () => deleteDialog.close());
 deleteDialog.addEventListener('close', () => {
     if (deleteDialog.open) return;
@@ -6830,7 +6850,6 @@ for (const item of [propertiesMenu, openFolderInTabMenu, refreshMenu, closeTabMe
         }
     });
 }
-document.querySelector('[data-action="delete"]').addEventListener('click', requestDelete);
 document.querySelector('[data-action="cut"]').addEventListener('click', () => { if (!cutButton.disabled) copySelected('move'); });
 document.querySelector('[data-action="copy"]').addEventListener('click', () => copySelected());
 document.querySelector('[data-action="paste"]').addEventListener('click', pasteCopied);

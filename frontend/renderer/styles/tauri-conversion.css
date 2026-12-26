@@ -8,6 +8,9 @@ html {
 }
 
 body {
+    /* Keep theme backgrounds on the rounded body instead of the page canvas. */
+    contain: paint;
+    border-radius: var(--window-radius);
     display: flex;
     flex-direction: column;
     height: 100%;
@@ -245,7 +248,7 @@ html.window-maximized {
     max-width: 400px;
     margin: 0 0 6px;
     padding: 12px 8px;
-    border-radius: 0;
+    border-radius: 0 0 8px 8px;
     box-shadow: none;
 }
 
@@ -1811,4 +1814,4 @@ input.tauri-spoken-status {
 
 .tauri-delete-form .tauri-delete-actions { flex-wrap: wrap; }
 .tauri-delete-confirm { color: var(--error, #c63838); }
-[data-action="undo-trash"][hidden], .tauri-trash[hidden] { display: none; }
+[data-action="undo-trash"][hidden], [data-action="trash"][hidden] { display: none; }

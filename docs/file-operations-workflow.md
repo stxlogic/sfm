@@ -54,7 +54,7 @@ Linux estimates peak space before writing new entries and regular-file replaceme
 
 ### Move to Trash and Undo
 
-Choose **Move to Trash** in the Linux Delete dialog. **Edit → Undo Move to Trash** or **Ctrl+Z** restores the latest action in that window. The [Trash worker](../src-tauri/src/workers/trash.rs) matches new GIO Trash records by original path and file ID, then checks the Trash URI, deletion time and parent identity on restore. Undo retains failed items for retry. Closing the window ends its history. The system Trash retains the files.
+Press **Delete**, click the toolbar trash icon, or choose **Move to Trash** from Edit or the context menu to move items without confirmation. **Shift+Delete** or **Delete Permanently** opens a confirmation dialog. **Edit → Undo Move to Trash** or **Ctrl+Z** restores the latest action in that window. The [Trash worker](../src-tauri/src/workers/trash.rs) matches new GIO Trash records by original path and file ID, then checks the Trash URI, deletion time and parent identity on restore. Undo retains failed items for retry. Closing the window ends its history. The system Trash retains the files.
 
 Trash needs metadata space and a working GIO Trash backend. Failed attempts never trigger permanent deletion. If a successful move cannot be uniquely matched, restore that item from the system Trash. The isolated D-Bus test used a temporary home and verified that a folder restores while an occupied filename remains in Trash, then succeeds on retry.
 
