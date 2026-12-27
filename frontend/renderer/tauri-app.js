@@ -2691,6 +2691,7 @@ function renderFileMenu() {
     const localEntry = validSessionPath(entry?.path);
     const canOpen = entry && (entry.isDirectory || localEntry) && !entry.isLossy
         && tab.selected.size === 1 && canActivateEntry(tab);
+    const folderApp = canOpen && localEntry && entry.isDirectory && folderApps()[entry.path];
     const flyouts = {
         'New Document': async () => {
             const { folder, names } = await invoke('list_document_templates');
@@ -2707,8 +2708,14 @@ function renderFileMenu() {
             const apps = await invoke('open_with', { path: entry.path });
             if (!Array.isArray(apps)) return [['Open With is unavailable on this platform']];
             return [
-                ...apps.map(app => [app.name, () => void launchAssociatedApp(context, app.id)]),
-                ['Open With Other…', () => void launchAssociatedApp(context)]
+                ...(folderApp ? [
+                    [`Open in ${folderApp.name}`, () => void launchAssociatedApp(context, folderApp.id)],
+                    null
+                ] : []),
+                ...apps.filter(app => app.id !== folderApp?.id)
+                    .map(app => [app.name, () => void launchAssociatedApp(context, app.id)]),
+                ['Open With Other…', () => void launchAssociatedApp(context)],
+                ...(folderApp ? [['Forget App for This Folder', () => void forgetFolderApp(entry.path)]] : [])
             ];
         },
         Sort: () => Array.from(sortSelect.options, option => [
@@ -2855,7 +2862,12 @@ function openFileMenuFlyout(trigger, options, focus) {
         const populate = items => {
             const focusOption = document.activeElement === trigger || dropdown.contains(document.activeElement);
             dropdown.replaceChildren();
-            for (const [label, action, checked] of items) {
+            for (const item of items) {
+                if (!item) {
+                    dropdown.append(document.createElement('hr'));
+                    continue;
+                }
+                const [label, action, checked] = item;
                 const option = document.createElement('button');
                 option.type = 'button';
                 option.tabIndex = -1;
@@ -2912,10 +2924,36 @@ async function openFolderTool(tab, path, command = 'open_terminal') {
     }
 }
 
+function folderApps() {
+    return JSON.parse(configValue('sfm.folderApps') ?? '{}');
+}
+
+function cacheFolderApp(path, app) {
+    const apps = folderApps();
+    if (app) apps[path] = app;
+    else delete apps[path];
+    const value = JSON.stringify(apps);
+    if (nativeConfig) configValues.set('sfm.folderApps', value);
+    else localStorage.setItem('sfm.folderApps', value);
+}
+
+async function forgetFolderApp(path) {
+    try {
+        await invoke('open_with_other', { path, forget: true });
+        cacheFolderApp(path, null);
+    } catch (error) {
+        showMessage(`Could not forget folder preference: ${error?.message || error}`, 'error');
+    }
+}
+
 async function launchAssociatedApp({ tab, entry, path, requestId }, appId) {
     try {
-        if (appId === undefined) await invoke('open_with_other', { path: entry.path });
-        else await invoke('open_with', { path: entry.path, appId });
+        if (appId === undefined) {
+            const app = await invoke('open_with_other', { path: entry.path });
+            if (app && entry.isDirectory) cacheFolderApp(entry.path, app);
+        } else {
+            await invoke('open_with', { path: entry.path, appId });
+        }
     } catch (error) {
         if (activeTab() === tab && ownsRequest(tab, path, requestId)) {
             showMessage(`Could not open ${entry.name}: ${error?.message || String(error)}`, 'error');

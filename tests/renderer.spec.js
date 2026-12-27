@@ -4938,14 +4938,14 @@ async function keyboardFixture(page, delayFolderSizes = false) {
             }
             if (command === 'open_with_other') {
                 window.otherAppPath = args.path;
-                return null;
+                return window.rememberedApp ?? null;
             }
             if (command === 'open_with') {
                 if (args.appId) {
                     window.associatedLaunch = args;
                     return [];
                 }
-                return window.noAssociatedApps ? [] : [{ id: 'editor.desktop', name: 'Editor <local>' }];
+                return window.noAssociatedApps ? [] : [{ id: 'editor.desktop', name: 'Editor <local>' }, ...(window.extraApps ?? [])];
             }
             if (command === 'open_entry') {
                 window.opens.push(args.path);
@@ -5670,6 +5670,48 @@ test('Folder Open With supports associated apps and the system picker', async ({
     await other.press('Enter');
     expect(await page.evaluate(() => window.otherAppPath)).toBe('/home/test/Folder A');
     await expect(folder).toBeFocused();
+});
+
+test('Folder Open With remembers only the chosen path and can forget it', async ({ page }) => {
+    await keyboardFixture(page);
+    const folder = name => page.getByRole('button', { name, exact: true });
+    const item = name => page.getByRole('menuitem', { name, exact: true });
+    const menu = name => folder(name).click({ button: 'right' });
+    const choices = page.getByRole('menu', { name: 'Open With', exact: true });
+    const shortcut = item('Open in Visual Studio Code');
+    await page.evaluate(() => {
+        window.rememberedApp = { id: 'code.desktop', name: 'Visual Studio Code' };
+    });
+    await menu('Folder A');
+    await item('Open With').click();
+    await item('Open With Other…').click();
+    await page.evaluate(() => { window.extraApps = [window.rememberedApp]; });
+    await menu('Folder B');
+    await item('Open With').click();
+    await expect(item('Visual Studio Code')).toBeVisible();
+    await expect(choices.getByRole('separator')).toHaveCount(0);
+    await expect(shortcut).toHaveCount(0);
+    await page.keyboard.press('Escape');
+    await page.keyboard.press('Escape');
+    await menu('Folder A');
+    await expect(shortcut).toHaveCount(0);
+    await item('Open With').click();
+    await expect(choices.getByRole('menuitem')).toHaveText([
+        'Open in Visual Studio Code', 'Editor <local>', 'Open With Other…', 'Forget App for This Folder'
+    ]);
+    await expect(choices.locator(':scope > hr:nth-child(2)')).toBeVisible();
+    await shortcut.click();
+    expect(await page.evaluate(() => window.associatedLaunch)).toEqual({
+        path: '/home/test/Folder A', appId: 'code.desktop'
+    });
+    await menu('Folder A');
+    await item('Open With').click();
+    await item('Forget App for This Folder').click();
+    await menu('Folder A');
+    await item('Open With').click();
+    await expect(item('Visual Studio Code')).toBeVisible();
+    await expect(shortcut).toHaveCount(0);
+    await expect(choices.getByRole('separator')).toHaveCount(0);
 });
 
 test('Folder background Group By and View submenus expand on hover', async ({ page }) => {

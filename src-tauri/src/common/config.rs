@@ -51,6 +51,7 @@ const KEYS: &[&str] = &[
     "sfm.session.v1",
     "sfm.workspace.v1",
     "sfm.deviceLabels",
+    "sfm.folderApps",
     "sfm.import.electron",
     "sfm.network.profiles",
 ];
@@ -67,6 +68,9 @@ fn valid(key: &str, value: &str) -> bool {
             .is_ok_and(|value| value["version"] == 1 && value["tabs"].is_array()),
         "sfm.workspace.v1" | "sfm.view.gridColumns" | "sfm.view.listColumns" => {
             serde_json::from_str::<serde_json::Value>(value).is_ok_and(|value| value.is_array())
+        }
+        "sfm.folderApps" => {
+            serde_json::from_str::<BTreeMap<String, crate::AssociatedApp>>(value).is_ok()
         }
         "sfm.deviceLabels" => serde_json::from_str::<BTreeMap<String, String>>(value).is_ok(),
         "sfm.network.profiles" => network_profiles(value)
@@ -133,6 +137,7 @@ fn write(path: &Path, values: &Values) -> io::Result<()> {
                 "sfm.session.v1"
                 | "sfm.workspace.v1"
                 | "sfm.deviceLabels"
+                | "sfm.folderApps"
                 | "sfm.network.profiles"
                 | "sfm.view.gridColumns"
                 | "sfm.view.listColumns" => {
@@ -164,6 +169,46 @@ fn write_document(path: &Path, document: &BTreeMap<String, serde_json::Value>) -
 }
 
 impl Config {
+    #[cfg(target_os = "linux")]
+    pub fn folder_app(
+        &self,
+        settings: &Path,
+        folder: &str,
+    ) -> io::Result<Option<crate::AssociatedApp>> {
+        let _lock = self.0.lock().unwrap();
+        let values = read(settings)?;
+        let Some(apps) = values.get("sfm.folderApps") else {
+            return Ok(None);
+        };
+        Ok(serde_json::from_str::<BTreeMap<String, crate::AssociatedApp>>(apps)?.remove(folder))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn set_folder_app(
+        &self,
+        settings: &Path,
+        folder: &str,
+        app: Option<&crate::AssociatedApp>,
+    ) -> io::Result<()> {
+        let _lock = self.0.lock().unwrap();
+        let mut values = read(settings)?;
+        let mut apps: BTreeMap<String, crate::AssociatedApp> =
+            serde_json::from_str(values.get("sfm.folderApps").map_or("{}", String::as_str))?;
+        if let Some(app) = app {
+            apps.insert(folder.to_owned(), app.clone());
+        } else {
+            apps.remove(folder);
+        }
+        let value = serde_json::to_string(&apps)?;
+        if !valid("sfm.folderApps", &value) {
+            return Err(io::Error::other(
+                "Folder preferences exceed the settings limit",
+            ));
+        }
+        values.insert("sfm.folderApps".into(), value);
+        write(settings, &values)
+    }
+
     pub fn load(
         &self,
         path: &Path,
@@ -193,7 +238,7 @@ impl Config {
     }
 
     pub fn save(&self, path: &Path, key: String, value: String) -> io::Result<()> {
-        if !valid(&key, &value) {
+        if key == "sfm.folderApps" || !valid(&key, &value) {
             return Err(io::Error::other("Invalid settings value"));
         }
         let _lock = self.0.lock().unwrap();

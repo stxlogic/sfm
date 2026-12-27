@@ -2183,7 +2183,7 @@ fn shell_open(target: &str) -> Result<(), isize> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct AssociatedApp {
     id: String,
     name: String,
@@ -2223,11 +2223,28 @@ async fn open_with(
     }
     #[cfg(target_os = "linux")]
     {
+        let settings = window
+            .path()
+            .app_config_dir()
+            .map_err(|e| e.to_string())?
+            .join("settings.json");
         tauri::async_runtime::spawn_blocking(move || {
             use gio::prelude::*;
 
             let content_type = app_content_type(&path)?;
             let file = gio::File::for_path(&path);
+            if content_type == "inode/directory" {
+                if let Some(id) = app_id.as_deref() {
+                    let saved = window
+                        .state::<common::config::Config>()
+                        .folder_app(&settings, &path)
+                        .map_err(|e| e.to_string())?;
+                    if saved.is_some_and(|app| app.id == id) {
+                        launch_folder_app(id, file)?;
+                        return Ok(Some(Vec::new()));
+                    }
+                }
+            }
             let mut seen = std::collections::HashSet::new();
             let mut choices = Vec::new();
             for app in gio::AppInfo::all_for_type(&content_type) {
@@ -2261,7 +2278,9 @@ async fn open_with(
     }
     #[cfg(windows)]
     {
-        tauri::async_runtime::spawn_blocking(move || common::windows_shell::open_with(&path, app_id.as_deref()))
+        tauri::async_runtime::spawn_blocking(move || {
+            common::windows_shell::open_with(&path, app_id.as_deref())
+        })
         .await
         .map_err(|error| format!("Open With task failed: {error}"))?
     }
@@ -2272,12 +2291,83 @@ async fn open_with(
     }
 }
 
+#[cfg(target_os = "linux")]
+fn launch_folder_app(id: &str, file: gio::File) -> Result<(), String> {
+    use gio::prelude::*;
+
+    let app = gio::DesktopAppInfo::new(id)
+        .filter(|app| app.supports_files() || app.supports_uris())
+        .ok_or("Saved application unavailable. Choose another with Open With.")?;
+    app.launch(&[file], gio::AppLaunchContext::NONE)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn default_app_checkbox(content_type: &str) -> gtk::CheckButton {
+    use gtk::prelude::*;
+
+    let button = gtk::CheckButton::with_label(if content_type == "inode/directory" {
+        "Remember for this folder in SFM"
+    } else {
+        "Set as default for this file type"
+    });
+    button.set_margin_start(12);
+    button.set_tooltip_text(Some(content_type));
+    button
+}
+
+#[cfg(target_os = "linux")]
+fn launch_chosen_app(
+    app: &gio::AppInfo,
+    path: &str,
+    content_type: &str,
+    remember: bool,
+) -> Result<Option<AssociatedApp>, String> {
+    use gio::prelude::*;
+
+    app.launch(&[gio::File::for_path(path)], gio::AppLaunchContext::NONE)
+        .map_err(|error| error.to_string())?;
+    if remember && content_type == "inode/directory" {
+        let id = app
+            .id()
+            .ok_or("Opened folder, but the application has no saved identifier")?;
+        validate_application_id(&id)?;
+        return Ok(Some(AssociatedApp {
+            id: id.to_string(),
+            name: app.display_name().to_string(),
+        }));
+    }
+    if remember {
+        app.set_as_default_for_type(content_type).map_err(|error| {
+            format!("Opened item, but could not set the default application: {error}")
+        })?;
+    }
+    Ok(None)
+}
+
 #[tauri::command]
-async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), String> {
+async fn open_with_other(
+    window: WebviewWindow,
+    path: String,
+    forget: Option<bool>,
+) -> Result<Option<AssociatedApp>, String> {
     validate_caller(&window)?;
     validate_filesystem_location(&path)?;
     #[cfg(target_os = "linux")]
     {
+        let settings = window
+            .path()
+            .app_config_dir()
+            .map_err(|e| e.to_string())?
+            .join("settings.json");
+        let config = window.state::<common::config::Config>();
+        if forget == Some(true) {
+            config
+                .set_folder_app(&settings, &path, None)
+                .map_err(|e| e.to_string())?;
+            return Ok(None);
+        }
+        let folder = path.clone();
         let target = path.clone();
         let content_type = tauri::async_runtime::spawn_blocking(move || app_content_type(&target))
             .await
@@ -2295,7 +2385,6 @@ async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), Stri
                         return;
                     }
                 };
-                // The chooser widget can launch an app without changing associations.
                 let dialog = gtk::Dialog::with_buttons(
                     Some("Open With Other Application"),
                     Some(&parent),
@@ -2311,6 +2400,11 @@ async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), Stri
                 chooser.set_show_all(true);
                 dialog.content_area().pack_start(&chooser, true, true, 0);
                 chooser.show();
+                let set_default = default_app_checkbox(&content_type);
+                dialog
+                    .content_area()
+                    .pack_start(&set_default, false, false, 8);
+                set_default.show();
                 dialog.set_response_sensitive(
                     gtk::ResponseType::Ok,
                     chooser
@@ -2341,32 +2435,35 @@ async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), Stri
                     let app = chooser
                         .app_info()
                         .filter(|app| app.supports_files() || app.supports_uris());
+                    let remember = set_default.is_active();
                     dialog.close();
                     let result = if response == gtk::ResponseType::Ok {
                         app.ok_or_else(|| "Select an application".to_owned())
-                            .and_then(|app| {
-                                app.launch(
-                                    &[gio::File::for_path(path)],
-                                    gio::AppLaunchContext::NONE,
-                                )
-                                .map_err(|error| error.to_string())
-                            })
+                            .and_then(|app| launch_chosen_app(&app, &path, &content_type, remember))
                     } else {
-                        Ok(())
+                        Ok(None)
                     };
                     let _ = sender.try_send(result);
                 });
             })
             .map_err(|error| error.to_string())?;
-        receiver
+        let choice = receiver
             .recv()
             .await
-            .ok_or("The application chooser closed unexpectedly")?
+            .ok_or("The application chooser closed unexpectedly")??;
+        if let Some(app) = &choice {
+            config
+                .set_folder_app(&settings, &folder, Some(app))
+                .map_err(|e| format!("Opened folder, but could not save its application: {e}"))?;
+        }
+        Ok(choice)
     }
     #[cfg(windows)]
     {
         use windows_sys::Win32::Foundation::ERROR_CANCELLED;
-        use windows_sys::Win32::UI::Shell::{SHOpenWithDialog, OAIF_EXEC, OPENASINFO};
+        use windows_sys::Win32::UI::Shell::{
+            SHOpenWithDialog, OAIF_ALLOW_REGISTRATION, OAIF_EXEC, OPENASINFO,
+        };
 
         let target = tauri::async_runtime::spawn_blocking(move || {
             let metadata = std::fs::metadata(&path).map_err(|error| error.to_string())?;
@@ -2379,22 +2476,31 @@ async fn open_with_other(window: WebviewWindow, path: String) -> Result<(), Stri
         .map_err(|error| format!("Open With task failed: {error}"))??;
         let owner = window.hwnd().map_err(|error| error.to_string())?.0 as isize;
         let (sender, mut receiver) = tauri::async_runtime::channel(1);
-        window.run_on_main_thread(move || {
-            let options = OPENASINFO {
-                pcszFile: target.as_ptr(),
-                pcszClass: std::ptr::null(),
-                oaifInFlags: OAIF_EXEC,
-            };
-            let result = unsafe { SHOpenWithDialog(owner as _, &options) };
-            let cancelled = (0x8007_0000 | ERROR_CANCELLED) as i32;
-            let outcome = if result >= 0 || result == cancelled {
-                Ok(())
-            } else {
-                Err(format!("The Windows app picker failed (0x{:08X})", result as u32))
-            };
-            let _ = sender.try_send(outcome);
-        }).map_err(|error| error.to_string())?;
-        receiver.recv().await.ok_or("The Windows app picker closed unexpectedly")?
+        window
+            .run_on_main_thread(move || {
+                let options = OPENASINFO {
+                    pcszFile: target.as_ptr(),
+                    pcszClass: std::ptr::null(),
+                    oaifInFlags: OAIF_EXEC | OAIF_ALLOW_REGISTRATION,
+                };
+                let result = unsafe { SHOpenWithDialog(owner as _, &options) };
+                let cancelled = (0x8007_0000 | ERROR_CANCELLED) as i32;
+                let outcome = if result >= 0 || result == cancelled {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "The Windows app picker failed (0x{:08X})",
+                        result as u32
+                    ))
+                };
+                let _ = sender.try_send(outcome);
+            })
+            .map_err(|error| error.to_string())?;
+        receiver
+            .recv()
+            .await
+            .ok_or("The Windows app picker closed unexpectedly")?
+            .map(|_| None)
     }
     #[cfg(not(any(target_os = "linux", windows)))]
     Err("The system application chooser is unavailable on this platform".into())
@@ -3094,6 +3200,8 @@ fn load_config(
         .path()
         .app_config_dir()
         .map_err(|error| error.to_string())?;
+    let mut legacy = legacy;
+    legacy.remove("sfm.folderApps");
     let mut imported_size = None;
     let settings = config
         .load(&directory.join("settings.json"), legacy, |current| {
@@ -3667,6 +3775,111 @@ fn main() {
 
 #[cfg(test)]
 mod security_tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "requires a GTK display (run under xvfb-run)"]
+    fn open_with_default_is_opt_in() {
+        use super::*;
+        use gtk::prelude::*;
+
+        // GIO caches XDG paths, so isolate them before GTK starts.
+        if std::env::var_os("SFM_TEST_CHOOSER").is_none() {
+            let root = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--ignored",
+                    "--exact",
+                    "security_tests::open_with_default_is_opt_in",
+                ])
+                .env("SFM_TEST_CHOOSER", "1")
+                .env("XDG_CONFIG_HOME", root.path())
+                .env("XDG_DATA_HOME", root.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        gtk::init().unwrap();
+        let mime = "application/x-sfm-test";
+        let button = default_app_checkbox(mime);
+        assert!(!button.is_active());
+        let root = gio::glib::user_data_dir();
+        let apps = root.join("applications");
+        std::fs::create_dir_all(&apps).unwrap();
+        let id = "sfm-test.desktop";
+        std::fs::write(
+            apps.join(id),
+            "[Desktop Entry]\nName=SFM Test\nType=Application\nExec=/bin/true %f\n",
+        )
+        .unwrap();
+        let app = gio::DesktopAppInfo::new(id).unwrap().upcast();
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let path = file.path().to_str().unwrap();
+        launch_chosen_app(&app, path, mime, button.is_active()).unwrap();
+        assert!(gio::AppInfo::default_for_type(mime, false).is_none());
+        button.clicked();
+        let executable = root.join("missing-app");
+        std::os::unix::fs::symlink("/bin/true", &executable).unwrap();
+        let broken = gio::AppInfo::create_from_commandline(
+            &executable,
+            Some("Missing app"),
+            gio::AppInfoCreateFlags::NONE,
+        )
+        .unwrap();
+        std::fs::remove_file(executable).unwrap();
+        assert!(launch_chosen_app(&broken, path, mime, button.is_active()).is_err());
+        assert!(gio::AppInfo::default_for_type(mime, false).is_none());
+
+        launch_chosen_app(&app, path, mime, button.is_active()).unwrap();
+        let default = gio::AppInfo::default_for_type(mime, false).unwrap();
+        assert_eq!(default.id().as_deref(), Some(id));
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().to_str().unwrap();
+        let mime = app_content_type(path).unwrap();
+        let button = default_app_checkbox(&mime);
+        assert_eq!(
+            button.label().as_deref(),
+            Some("Remember for this folder in SFM")
+        );
+        assert!(!button.is_active());
+        let folder_default =
+            || gio::AppInfo::default_for_type(&mime, false).and_then(|app| app.id());
+        let original = folder_default();
+        assert!(launch_chosen_app(&app, path, &mime, button.is_active())
+            .unwrap()
+            .is_none());
+        button.clicked();
+        let saved = launch_chosen_app(&app, path, &mime, button.is_active())
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.id, id);
+        launch_folder_app(&saved.id, gio::File::for_path(path)).unwrap();
+        assert!(launch_folder_app("sfm-missing.desktop", gio::File::for_path(path)).is_err());
+        assert_eq!(folder_default(), original);
+
+        let settings = root.join("settings.json");
+        let config = common::config::Config::default();
+        config
+            .load(&settings, Default::default(), |_| Ok(()))
+            .unwrap();
+        config
+            .set_folder_app(&settings, path, Some(&saved))
+            .unwrap();
+        assert_eq!(config.folder_app(&settings, path).unwrap().unwrap().id, id);
+        assert!(config.folder_app(&settings, "/other").unwrap().is_none());
+        config
+            .set_folder_app(&settings, "/other", Some(&saved))
+            .unwrap();
+        config.set_folder_app(&settings, path, None).unwrap();
+        assert!(config.folder_app(&settings, path).unwrap().is_none());
+        assert_eq!(
+            config.folder_app(&settings, "/other").unwrap().unwrap().id,
+            id
+        );
+    }
+
     #[test]
     fn closing_one_window_cancels_only_its_own_jobs() {
         use super::*;
