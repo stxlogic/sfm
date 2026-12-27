@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-12-27
+
+### Added
+
+- Choose the Harbor theme.
+- Ctrl+click a sidebar folder to open it in a new tab.
+- Remember an Open With choice for a specific folder and forget it later.
+
+### Changed
+
+- Delete moves items to Trash without asking. Shift+Delete asks for confirmation before permanently deleting items. If Trash or the Recycle Bin is unavailable, Delete never permanently deletes files.
+- Open With changes the default app only when you select that option.
+- Adjusted pane spacing and rounded the sidebar corners.
+
+### Fixed
+
+- On Linux, device checks and folder icons no longer stall the interface during startup.
+- The Linux AppImage now uses the system WebKitGTK 4.1 and includes GVfs modules for network locations and volume monitoring. On Ubuntu, install `libwebkit2gtk-4.1-0` and `gvfs-backends`.
+- Restored transparent window corners on Linux and kept outer corners square on Windows.
+
 ## [0.1.5] - 2026-12-24
 
 ### Added
@@ -68,7 +88,8 @@ First published release for Linux and Windows.
 - Create folders, rename files and manage copies, moves and deletions with progress and cancellation controls.
 - Work with archives and save frequently used locations as Workspace shortcuts.
 
-[Unreleased]: https://github.com/stxlogic/sfm/compare/sfm-0.1.5...main
+[Unreleased]: https://github.com/stxlogic/sfm/compare/sfm-0.1.6...main
+[0.1.6]: https://github.com/stxlogic/sfm/compare/sfm-0.1.5...sfm-0.1.6
 [0.1.5]: https://github.com/stxlogic/sfm/compare/sfm-0.1.4...sfm-0.1.5
 [0.1.4]: https://github.com/stxlogic/sfm/compare/sfm-0.1.3...sfm-0.1.4
 [0.1.3]: https://github.com/stxlogic/sfm/compare/sfm-0.1.0...sfm-0.1.3

@@ -1,6 +1,6 @@
 [package]
 name = "sfm"
-version = "0.1.5"
+version = "0.1.6"
 description = "SFM file manager"
 authors = ["Michael Vanderford"]
 edition = "2021"
