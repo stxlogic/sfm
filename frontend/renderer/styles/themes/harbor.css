@@ -1,0 +1,80 @@
+:root[data-theme="harbor"] {
+    color-scheme: light;
+    --main: #f5f7fb;
+    --titlebar-background: var(--main);
+    --titlebar-text: var(--text);
+    --titlebar-hover: #e4ebf7;
+    --menu: #fff;
+    --sidebar: #e8eef8;
+    --tabs: var(--main);
+    --dialog: #fff;
+    --input: #fff;
+    --input-focus: var(--blue);
+    --border: #dbe5f4;
+    --shadow: rgb(20 33 56 / 14%);
+    --text: #202d44;
+    --active: #fff;
+
+    --button: #fff;
+    --button-text: #344460;
+    --button-active: var(--blue);
+    --button-hover: #e6efff;
+    --button-nav: #fff;
+    --button-nav-hover: var(--button-hover);
+    --button-nav-text: var(--text);
+    --button-connect: #fff;
+    --button-connect-hover: var(--button-hover);
+
+    --location: #fff;
+    --location-border: #cad8ef;
+    --location-border-bottom: var(--location-border);
+    --blue: #315bcb;
+    --link: var(--blue);
+    --lightblue: #96caff;
+    --highlight: #ebf1fc;
+    --highlight-select: #dce9ff;
+    --highlight-select-border: var(--blue);
+    --highlight-target: #cbdfff;
+    --grey: #566c92;
+    --light: #344460;
+    --lighter: #293953;
+    --lightest: var(--text);
+}
+
+:root[data-theme="harbor"] #tauri-sidebar {
+    color-scheme: dark;
+    --sidebar: #142138;
+    --minibar: var(--sidebar);
+    --text: #c3cee0;
+    --border: #30415d;
+    --highlight-select: #243e6b;
+    --blue: #96caff;
+    color: var(--text);
+}
+
+:root[data-theme="harbor"] .sidebar .tauri-place {
+    min-height: 32px;
+    border-radius: 7px;
+    font-size: 13px;
+}
+
+:root[data-theme="harbor"] .sidebar .tauri-place[aria-current="page"] {
+    color: white;
+    font-weight: 600;
+}
+
+:root[data-theme="harbor"] .tauri-sidebar-section {
+    opacity: 0.85;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+}
+
+:root[data-theme="harbor"] .tauri-workspace > .main {
+    --main: #fff;
+    border-radius: 12px;
+    box-shadow: 0 2px 5px rgb(20 33 56 / 4%);
+}
+
+:root[data-theme="harbor"] .navigation {
+    background-color: var(--titlebar-background);
+}

@@ -18,5 +18,10 @@
         "id": "vscode-dark",
         "name": "VS Code Modern Dark",
         "path": "styles/themes/vscode-dark.css"
+    },
+    {
+        "id": "harbor",
+        "name": "Harbor",
+        "path": "styles/themes/harbor.css"
     }
 ]

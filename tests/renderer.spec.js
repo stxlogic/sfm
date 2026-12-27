@@ -1042,7 +1042,12 @@ test('sidebar uses platform folder paths and marks unported views unavailable', 
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
     await expect(page.getByRole('button', { name: 'Dashboard', exact: true })).toBeEnabled();
     await expect(page.getByRole('button', { name: 'Recent', exact: true })).toBeDisabled();
-    await page.getByRole('button', { name: 'Documents', exact: true }).click();
+    const documents = page.getByRole('button', { name: 'Documents', exact: true });
+    await documents.click({ modifiers: ['Control'] });
+    await expect(page.getByRole('tab', { selected: true })).toHaveAccessibleName('/custom/documents');
+    await page.getByRole('tab', { name: '/home/test', exact: true }).click();
+    await documents.click();
+    await expect(page.getByRole('tab')).toHaveCount(2);
     await expect(page.locator('.tauri-entry-name')).toHaveText('Document.txt');
     await expect(page.locator('.location')).toHaveValue('/custom/documents');
     const sidebar = page.locator('#tauri-sidebar');
@@ -3268,7 +3273,9 @@ test('sidebar minibar keeps its icons navigable and restores the full sidebar', 
     const iconLeft = icon => icon.evaluate(element => element.getBoundingClientRect().left);
 
     await expect(firstRow).toHaveAccessibleName('Home');
-    await expect(sidebar).toHaveCSS('border-radius', '0px 0px 8px 8px');
+    await expect(sidebar).toHaveCSS('margin', '0px 0px 2px 2px');
+    await expect(page.locator('.main')).toHaveCSS('margin', '0px 2px 2px');
+    await expect(sidebar).toHaveCSS('border-radius', '10px');
     await expect(label).toBeVisible();
     const homeIconLeft = await iconLeft(homeIcon);
     const rootIconLeft = await iconLeft(rootIcon);
@@ -3276,7 +3283,7 @@ test('sidebar minibar keeps its icons navigable and restores the full sidebar', 
     await handle.focus();
     await page.keyboard.press('Control+b');
     await expect(firstRow).toHaveAccessibleName('Home');
-    await expect(sidebar).toHaveCSS('border-radius', '0px 0px 8px 8px');
+    await expect(sidebar).toHaveCSS('border-radius', '10px');
     await expect(firstRow).toBeFocused();
     await expect(sidebar).toHaveCSS('width', '56px');
     await expect(handle).toBeHidden();
@@ -3346,7 +3353,7 @@ test('sidebar dragging saves its width and clamps it when the window narrows', a
     await handle.press('End');
     await expect(sidebar).toHaveCSS('width', '400px');
     await page.setViewportSize({ width: 760, height: 520 });
-    await expect(sidebar).toHaveCSS('width', '398px');
+    await expect(sidebar).toHaveCSS('width', '396px');
     await expect(page.locator('.tauri-workspace')).toHaveCSS('width', '360px');
     await page.setViewportSize({ width: 1280, height: 800 });
     await expect(sidebar).toHaveCSS('width', '400px');
@@ -4230,9 +4237,11 @@ test('saved session filters are cleared when the app reloads', async ({ page }) 
 test('active and inactive tabs have rounded corners', async ({ page }) => {
     await installSessionFixture(page, { version: 1, activeIndex: 0, tabs: [savedTab('/a'), savedTab('/b')] });
     await page.goto(pathToFileURL(path.resolve(__dirname, '../frontend/renderer/index.html')).href);
-    for (const selected of [true, false]) {
-        await expect(page.locator(`.tauri-tab-wrap[aria-selected="${selected}"]`)).toHaveCSS('border-radius', '5px 5px 0px 0px');
-    }
+    await expect(page.locator('.tauri-tab-wrap[aria-selected="true"]')).toHaveCSS('border-radius', '5px 5px 0px 0px');
+    const inactive = page.locator('.tauri-tab-wrap[aria-selected="false"]');
+    await expect(inactive).toHaveCSS('border-radius', '5px 5px 0px 0px');
+    await expect(inactive).toHaveCSS('margin', '0px');
+    await expect(inactive).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
 });
 
 test('keyboard tab switching reuses views and Ctrl+W closes the active tab', async ({ page }) => {
@@ -4667,6 +4676,12 @@ test('packaged security policy allows loading and selecting manifest themes', as
     for (const theme of require('../frontend/renderer/styles/themes.json')) {
         await expect(select.locator(`option[value="${theme.id}"]`)).toHaveText(theme.name);
     }
+    await select.selectOption('harbor');
+    await expect(page.locator('.titlebar')).toHaveCSS('background-color', 'rgb(245, 247, 251)');
+    await expect(page.locator('.navigation')).toHaveCSS('background-color', 'rgb(245, 247, 251)');
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('background-color', 'rgb(20, 33, 56)');
+    await expect(page.locator('#tauri-sidebar .tauri-place[aria-current="false"]').first()).toHaveCSS('color', 'rgb(195, 206, 224)');
+    await expect(page.locator('.main')).toHaveCSS('background-color', 'rgb(255, 255, 255)');
     await select.selectOption('obsidian');
     await expect(page.locator('.titlebar')).toHaveCSS('border-bottom-color', 'rgb(48, 54, 63)');
     const pane = page.locator('.main');
@@ -4689,7 +4704,7 @@ test('Windows outer corners stay square after maximizing and restoring', async (
             await expect(page.locator(selector)).toHaveCSS('border-radius', '0px');
         }
     }
-    await expect(page.locator('#tauri-sidebar')).toHaveCSS('border-radius', '0px 0px 8px 8px');
+    await expect(page.locator('#tauri-sidebar')).toHaveCSS('border-radius', '10px');
 });
 
 test('Linux theme backgrounds leave window corners transparent until maximized', async ({ page }) => {

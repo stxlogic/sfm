@@ -11,3 +11,9 @@ Cross-pane drag and drop, independent tab groups, and restoring the split layout
 ### Sort-aligned grouping
 
 Keep the current Group By behavior for now. Later, replace the separate grouping criteria with a global on/off toggle that groups by the active sort field and direction, following Dolphin's sort-aligned grouping model. Group headings should follow the selected sort order, while items within each group retain the same sort.
+
+### Tear-away tabs
+
+[Draft plan](docs/tear-away-tabs.md) for reordering tabs, dragging a tab into a new window, and moving tabs between SFM windows.
+
+**Review before implementation.** The author plans to revise the proposal before work begins.

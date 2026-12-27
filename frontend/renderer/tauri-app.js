@@ -1841,7 +1841,10 @@ function appendSidebarPlace(container, { label, path, icon, hint, mount, activat
     button.append(glyph, text);
     if (path) {
         button.dataset.path = path;
-        button.addEventListener('click', activate || (() => navigate(path)));
+        button.addEventListener('click', activate || (event => {
+            if (event.ctrlKey || event.metaKey) createTab(path);
+            else navigate(path);
+        }));
     } else if (mount) {
         button.addEventListener('click', mount);
     } else if (actions.length) {
@@ -1922,10 +1925,6 @@ function renderDevices() {
             label: mounting ? `${name} (mounting…)` : name, path,
             icon: icons[device.kind] || icons.disk,
             hint: device.mounted ? 'No filesystem path is available' : device.mountId ? 'Mount device' : 'Not mounted',
-            activate: event => {
-                if (event.ctrlKey || event.metaKey) createTab(path);
-                else navigate(path);
-            },
             mount: !device.mounted && device.mountId && available
                 ? event => void mountSidebarDevice(device, event.ctrlKey || event.metaKey) : null,
             actions
@@ -6655,8 +6654,9 @@ function readSidebarWidth() {
 }
 
 function clampSidebarWidth(width) {
+    const inset = parseFloat(getComputedStyle(sidebar).marginLeft);
     const max = Math.max(MIN_SIDEBAR_WIDTH, Math.min(MAX_SIDEBAR_WIDTH,
-        sidebar.parentElement.clientWidth - sidebarHandle.offsetWidth - MIN_WORKSPACE_WIDTH));
+        sidebar.parentElement.clientWidth - inset - sidebarHandle.offsetWidth - MIN_WORKSPACE_WIDTH));
     return Math.round(Math.max(MIN_SIDEBAR_WIDTH, Math.min(max, width)));
 }
 

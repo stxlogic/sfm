@@ -246,9 +246,9 @@ html.window-maximized {
     width: var(--sidebar-width, 220px);
     min-width: 180px;
     max-width: 400px;
-    margin: 0 0 6px;
+    margin: 0 0 2px 2px;
     padding: 12px 8px;
-    border-radius: 0 0 8px 8px;
+    border-radius: 10px;
     box-shadow: none;
 }
 
@@ -313,7 +313,7 @@ html.window-maximized {
     flex: 0 0 2px;
     align-self: stretch;
     height: auto;
-    margin-bottom: 6px;
+    margin-bottom: 2px;
     touch-action: none;
 }
 
@@ -543,7 +543,7 @@ html.window-maximized {
     scroll-behavior: auto;
     min-height: 0;
     height: auto;
-    margin: 0 6px 6px;
+    margin: 0 2px 2px;
     border: 1px solid var(--border);
     border-radius: 6px;
 }
