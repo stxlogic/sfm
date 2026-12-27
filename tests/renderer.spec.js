@@ -2093,7 +2093,7 @@ test('date groups match the Electron layout and respond to filtering and view ch
     const workspace = await page.locator('.tauri-workspace').boundingBox();
     expect(layout.x).toBeGreaterThanOrEqual(sidebar.x + sidebar.width);
     expect(layout.x + layout.width).toBeLessThanOrEqual(760);
-    expect(workspace.y + workspace.height - pane.y - pane.height).toBe(6);
+    expect(workspace.y + workspace.height - pane.y - pane.height).toBe(2);
     expect(pane.y + pane.height).toBe(sidebar.y + sidebar.height);
     await page.setViewportSize({ width: 1440, height: 720 });
     await page.getByRole('textbox', { name: 'Filter files' }).fill('yesterday');

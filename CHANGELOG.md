@@ -88,8 +88,8 @@ First published release for Linux and Windows.
 - Create folders, rename files and manage copies, moves and deletions with progress and cancellation controls.
 - Work with archives and save frequently used locations as Workspace shortcuts.
 
-[Unreleased]: https://github.com/stxlogic/sfm/compare/sfm-0.1.6...main
-[0.1.6]: https://github.com/stxlogic/sfm/compare/sfm-0.1.5...sfm-0.1.6
+[Unreleased]: https://github.com/stxlogic/sfm/compare/v0.1.6...main
+[0.1.6]: https://github.com/stxlogic/sfm/compare/sfm-0.1.5...v0.1.6
 [0.1.5]: https://github.com/stxlogic/sfm/compare/sfm-0.1.4...sfm-0.1.5
 [0.1.4]: https://github.com/stxlogic/sfm/compare/sfm-0.1.3...sfm-0.1.4
 [0.1.3]: https://github.com/stxlogic/sfm/compare/sfm-0.1.0...sfm-0.1.3
